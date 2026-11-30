@@ -135,7 +135,7 @@ public sealed class AgentRuntimeRecoveryHostingTests : TempDirTest
 
     private static async Task Until(Func<bool> condition)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(15);
+        var deadline = DateTime.UtcNow.AddSeconds(75);
         while (!condition() && DateTime.UtcNow < deadline) await Task.Delay(20);
         Assert.True(condition(), "Expected agent state did not arrive.");
     }

@@ -6,6 +6,10 @@ jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, hosting, desktop]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
@@ -14,14 +18,21 @@ jobs:
       - run: dotnet restore TalavineCode.Cli.slnx
       - run: dotnet build TalavineCode.Cli.slnx --no-restore
       - run: dotnet test SwarmCode.Tests/SwarmCode.Tests.csproj --no-build --logger trx
-      - run: dotnet test SwarmCode.Hosting.Tests/SwarmCode.Hosting.Tests.csproj --no-build --logger trx
-      - run: dotnet test SwarmCode.App.Tests/SwarmCode.App.Tests.csproj --no-build --logger trx
+        if: matrix.suite == 'core'
+      - run: dotnet test SwarmCode.Hosting.Tests/SwarmCode.Hosting.Tests.csproj --no-build --logger trx -- xUnit.MaxParallelThreads=2
+        if: matrix.suite == 'hosting'
+      - run: dotnet test SwarmCode.App.Tests/SwarmCode.App.Tests.csproj --no-build --logger trx -- xUnit.MaxParallelThreads=2
+        if: matrix.suite == 'desktop'
       - run: dotnet test SwarmCore/SwarmCore.Coding.Tests/SwarmCore.Coding.Tests.csproj --no-build --logger trx
+        if: matrix.suite == 'core'
       - run: dotnet test SwarmCore/SwarmCore.RemoteControl.Tests/SwarmCore.RemoteControl.Tests.csproj --no-build --logger trx
+        if: matrix.suite == 'core'
       - run: dotnet test SwarmCore/SwarmCore.RemoteControl.Agent.Tests/SwarmCore.RemoteControl.Agent.Tests.csproj --no-build --logger trx
+        if: matrix.suite == 'core'
       - run: dotnet test SwarmCore/SwarmCore.RemoteControl.Mac.Tests/SwarmCore.RemoteControl.Mac.Tests.csproj --no-build --logger trx
+        if: matrix.suite == 'core'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: test-results
+          name: test-results-${{ matrix.suite }}
           path: '**/TestResults/*.trx'

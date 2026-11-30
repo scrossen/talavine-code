@@ -102,6 +102,7 @@ public sealed class ConnectedAppsSessionTests : TempDirTest
         private readonly HttpListener _listener = new();
         private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false });
         private readonly Task _loop;
+        private volatile bool _stopping;
         public string Url { get; }
         public int Initializes;
         public CounterProxy(string target)
@@ -135,10 +136,20 @@ public sealed class ConnectedAppsSessionTests : TempDirTest
                         var bytes = await response.Content.ReadAsByteArrayAsync(); request.Response.ContentLength64 = bytes.Length;
                         await request.Response.OutputStream.WriteAsync(bytes); request.Response.Close();
                     }
-                    catch { request.Response.Abort(); }
+                    catch
+                    {
+                        try { request.Response.Abort(); }
+                        catch (ObjectDisposedException) when (_stopping) { }
+                    }
                 }
             });
         }
-        public async ValueTask DisposeAsync() { _listener.Close(); _http.Dispose(); await _loop; }
+        public async ValueTask DisposeAsync()
+        {
+            _stopping = true;
+            _listener.Close();
+            _http.Dispose();
+            await _loop;
+        }
     }
 }

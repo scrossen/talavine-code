@@ -359,7 +359,8 @@ public sealed class StarInvitationTests : TempDirTest
             while (jobsStore.Load(conversationId)?.Entries.Any(e => e.Kind == "assistant" && e.Text == "Write finished") != true)
                 await Task.Delay(10, deadline.Token);
             var jobs = Path.Combine(Paths.SessionsDirectory, "jobs");
-            Directory.Move(jobs, jobs + "-held");
+            SwarmCore.Abstractions.Storage.TransientFileLock.Retry(
+                () => Directory.Move(jobs, jobs + "-held"), accessDeniedIsTransient: true);
             await File.WriteAllTextAsync(jobs, "Owned fixture blocks the final job save");
         }
     }

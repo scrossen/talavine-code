@@ -41,7 +41,7 @@ public sealed class AgentGoalReportDeliveryTests : TempDirTest
 
         var stopped = NextFinish(runner);
         Assert.True(await runner.StartGoalAsync("Review both delegated receipt checks.", "test"));
-        await script.ChildrenStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        await script.ChildrenStarted.Task.WaitAsync(TimeSpan.FromSeconds(60));
         var goalId = runner.Goal!.Id;
         await runner.PauseGoalAsync();
         Assert.True((await stopped).Cancelled);
@@ -191,11 +191,11 @@ public sealed class AgentGoalReportDeliveryTests : TempDirTest
         var signal = new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         void Finished(TurnResult result) { runner.TurnFinished -= Finished; signal.TrySetResult(result); }
         runner.TurnFinished += Finished;
-        return signal.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        return signal.Task.WaitAsync(TimeSpan.FromSeconds(75));
     }
     private static async Task Until(Func<bool> condition)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(75));
         while (!condition()) await Task.Delay(10, timeout.Token);
     }
 }

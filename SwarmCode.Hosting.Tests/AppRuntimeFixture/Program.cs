@@ -98,6 +98,11 @@ public static class Program
                     await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 302 Found\r\nLocation: {args[4]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
                     continue;
                 }
+                if (target?.Split('?', 2)[0] == "/fixture-unavailable")
+                {
+                    await stream.WriteAsync("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray());
+                    continue;
+                }
                 var worker = target == "/sw.js" && File.Exists("sw.js");
                 var media = worker ? "application/javascript" : "text/html";
                 var body = worker ? await File.ReadAllTextAsync("sw.js") : args.Length > 3 ? await File.ReadAllTextAsync(args[3])

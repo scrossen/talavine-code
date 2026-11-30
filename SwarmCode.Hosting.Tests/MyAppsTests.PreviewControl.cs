@@ -102,6 +102,7 @@ public sealed partial class MyAppsTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var visits = new ConcurrentQueue<string>();
+        using var shutdown = new CancellationTokenSource();
         var serve = Task.Run(async () =>
         {
             try
@@ -123,7 +124,8 @@ public sealed partial class MyAppsTests
                     hit.Response.Close();
                 }
             }
-            catch (Exception ex) when (!receiver.IsListening || ex is OperationCanceledException) { }
+            catch (Exception ex) when (shutdown.IsCancellationRequested && (ex is HttpListenerException or ObjectDisposedException)
+                || ex is OperationCanceledException && ct.IsCancellationRequested) { }
         });
         File.WriteAllText(Path.Combine(app.Root, "page.html"), $$"""
             <style>*{margin:0}button{position:fixed;top:0;width:90px;height:50px}</style>
@@ -211,6 +213,6 @@ public sealed partial class MyAppsTests
             await Assert.ThrowsAsync<ObjectDisposedException>(() => waitingForClose);
             Assert.Equal(["/held", "/human", "/resumed"], visits.ToArray());
         }
-        finally { resume.TrySetResult(); receiver.Stop(); await serve; }
+        finally { shutdown.Cancel(); resume.TrySetResult(); receiver.Stop(); await serve; }
     }
 }

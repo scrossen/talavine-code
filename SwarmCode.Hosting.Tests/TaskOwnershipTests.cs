@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SwarmCode.Hosting.Agents;
 using SwarmCode.Ui;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Abstractions.Scheduling;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Agent.ToolUseEngine;
 using SwarmCore.Coding.Tools.BackgroundShell;
@@ -62,6 +63,14 @@ public sealed class TaskOwnershipTests : TempDirTest
             await child.WaitForExitAsync(deadline.Token);
             if (crash)
             {
+                // Process exit can be observed before its exclusive file handle is released.
+                var leasePath = Path.Combine(Paths.SessionsDirectory, "owners", task.Id + ".lock");
+                while (true)
+                {
+                    using var released = ExclusiveFileLease.TryAcquire(leasePath);
+                    if (released is not null) break;
+                    await Task.Delay(25, deadline.Token);
+                }
                 await Assert.ThrowsAsync<TaskRecoveryRequiredException>(() => pool.GetRunnerAsync(task.Id));
                 await Assert.ThrowsAsync<TaskRecoveryRequiredException>(() => cli.SelectTaskAsync(task.Id));
                 using var retry = services.GetRequiredService<FileTaskOwnership>().Open(task.Id, services);

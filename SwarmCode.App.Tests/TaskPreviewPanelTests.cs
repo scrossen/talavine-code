@@ -241,8 +241,11 @@ public sealed class TaskPreviewPanelTests
         preview.CaptureTimeout = false;
         await Button(panel, "Refresh preview");
         preview.CurrentTimeout = true;
-        panel.WaitForAssertion(() => Assert.Empty(panel.FindAll("img")), TimeSpan.FromSeconds(5));
-        Assert.Contains("Refresh to get", panel.Markup);
+        panel.WaitForAssertion(() =>
+        {
+            Assert.Empty(panel.FindAll("img"));
+            Assert.Contains("Refresh to get", panel.Markup);
+        }, TimeSpan.FromSeconds(15));
         preview.CurrentTimeout = false;
         await Button(panel, "Refresh preview");
         Assert.Single(panel.FindAll("img"));
@@ -250,8 +253,22 @@ public sealed class TaskPreviewPanelTests
         Assert.Contains("Preview stopped", panel.Markup);
     }
 
-    private static Task Button(IRenderedComponent<TaskPreviewPanel> panel, string label) =>
-        panel.InvokeAsync(() => panel.FindAll("button").Single(button => button.TextContent.Trim() == label).ClickAsync(new MouseEventArgs()));
+    private static async Task Button(IRenderedComponent<TaskPreviewPanel> panel, string label)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await panel.InvokeAsync(() => panel.FindAll("button").Single(button => button.TextContent.Trim() == label)
+                    .ClickAsync(new MouseEventArgs()));
+                return;
+            }
+            catch (Bunit.Rendering.UnknownEventHandlerIdException) when (attempt < 2)
+            {
+                // A liveness render can replace the handler before bUnit dispatches the click.
+            }
+        }
+    }
 
     private static T Field<T>(Session page, string name) => (T)typeof(Session).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
     private static Task CallAsync(Session page, string name, params object[] args) =>

@@ -1,4 +1,3 @@
-using System.Net;
 using SwarmCode.Hosting.Projects;
 using SwarmCore.Coding.Projects;
 
@@ -71,17 +70,13 @@ public sealed partial class MyAppsTests
         var ct = deadline.Token;
         var app = App();
         var port = Port();
-        using var secondary = new HttpListener();
-        var errorOrigin = $"http://127.0.0.1:{Port()}";
-        secondary.Prefixes.Add(errorOrigin + "/");
-        secondary.Start();
         var failedOrigin = $"http://127.0.0.1:{Port()}";
         var file = Path.Combine(app.Root, "page.html");
         File.WriteAllText(file, $$"""
             <!doctype html><script>
             console.warn('Fixture warning https://fixture-user:fixture-pass@example.invalid/list?query=private-query#private-fragment');
             console.error('Fixture console error password=fixture-secret');
-            fetch('{{errorOrigin}}/unavailable?query=private-request', {mode:'no-cors'}).catch(()=>{});
+            fetch('/fixture-unavailable?query=private-request').catch(()=>{});
             fetch('{{failedOrigin}}/failed?query=private-failed', {mode:'no-cors'}).catch(()=>{});
             throw new Error('Fixture page error');
             </script>
@@ -92,9 +87,7 @@ public sealed partial class MyAppsTests
         var task = await sessions.CreateAsync(app.Root);
         await using var service = new TaskPreviewService(runtime, sessions, Paths, () => true);
         var plan = await service.ReviewAsync(task.Id, app.Root, ct);
-        var response = RespondAsync();
         var run = await service.OpenAsync(plan, _ => Task.CompletedTask, ct);
-        await response;
 
         var diagnosticsWait = System.Diagnostics.Stopwatch.StartNew();
         TaskPreviewDiagnosticsSnapshot snapshot;
@@ -117,7 +110,7 @@ public sealed partial class MyAppsTests
         Assert.Contains(snapshot.Entries, entry => entry.Kind == TaskPreviewDiagnosticKind.PageError
             && entry.Message!.Contains("Fixture page error", StringComparison.Ordinal));
         Assert.Contains(snapshot.Entries, entry => entry.Kind == TaskPreviewDiagnosticKind.HttpError
-            && entry.Location == errorOrigin + "/unavailable" && entry.HttpStatus == 503);
+            && entry.Location == run.Origin + "/fixture-unavailable" && entry.HttpStatus == 503);
         Assert.Contains(snapshot.Entries, entry => entry.Kind == TaskPreviewDiagnosticKind.RequestFailed
             && entry.Location == failedOrigin + "/failed");
         Assert.Equal(warning, await service.SelectDiagnosticAsync(run, warning.Sequence, ct));
@@ -133,11 +126,5 @@ public sealed partial class MyAppsTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.ReadDiagnosticsAsync(run, ct));
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.ClearDiagnosticsAsync(run, ct));
 
-        async Task RespondAsync()
-        {
-            var request = await secondary.GetContextAsync().WaitAsync(ct);
-            request.Response.StatusCode = 503;
-            request.Response.Close();
-        }
     }
 }

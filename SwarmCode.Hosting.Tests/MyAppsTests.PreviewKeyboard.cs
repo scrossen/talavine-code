@@ -19,6 +19,7 @@ public sealed partial class MyAppsTests
         receiver.Prefixes.Add(endpoint);
         receiver.Start();
         var states = new ConcurrentQueue<(string? Active, string? Value, string? Submits, string? Submitted)>();
+        using var shutdown = new CancellationTokenSource();
         async Task ReceiveAsync()
         {
             try
@@ -36,7 +37,8 @@ public sealed partial class MyAppsTests
                     hit.Response.Close();
                 }
             }
-            catch (Exception ex) when (!receiver.IsListening || ex is OperationCanceledException) { }
+            catch (Exception ex) when (shutdown.IsCancellationRequested && (ex is HttpListenerException or ObjectDisposedException)
+                || ex is OperationCanceledException && ct.IsCancellationRequested) { }
         }
         File.WriteAllText(Path.Combine(app.Root, "page.html"), $$"""
             <!doctype html><html lang="en"><meta charset="utf-8">
@@ -106,6 +108,7 @@ public sealed partial class MyAppsTests
         }
         finally
         {
+            shutdown.Cancel();
             receiver.Stop();
             await receiving;
         }

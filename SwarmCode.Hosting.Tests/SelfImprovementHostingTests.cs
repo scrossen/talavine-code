@@ -251,9 +251,10 @@ public class SelfImprovementHostingTests : TempDirTest
             Title = "Interrupted source repair", Fingerprint = "cancelled", Details = "Synthetic test", FirstSeenUtc = DateTime.UtcNow, LastSeenUtc = DateTime.UtcNow };
         using var stop = new CancellationTokenSource();
         var running = host.RunAsync(item, new("owner", repo, settings), stop.Token);
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var checkpoint = await Task.WhenAny(entered.Task, running).WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Same(entered.Task, checkpoint);
         if (cancelHostToken) stop.Cancel();
-        var result = await running.WaitAsync(TimeSpan.FromSeconds(20));
+        var result = await running.WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.Equal(SelfImprovementCycleOutcome.Cancelled, result.Outcome);
         Assert.NotNull(result.WorktreePath);

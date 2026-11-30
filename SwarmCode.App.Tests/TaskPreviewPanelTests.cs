@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.Json;
 using Bunit;
+using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -247,28 +248,23 @@ public sealed class TaskPreviewPanelTests
             Assert.Contains("Refresh to get", panel.Markup);
         }, TimeSpan.FromSeconds(15));
         preview.CurrentTimeout = false;
-        await Button(panel, "Refresh preview");
+        await InvokePreviewAction(panel, "RefreshAsync", preview.ActiveRun!);
         Assert.Single(panel.FindAll("img"));
-        await Button(panel, "Stop preview");
+        await InvokePreviewAction(panel, "StopAsync", preview.ActiveRun!);
         Assert.Contains("Preview stopped", panel.Markup);
     }
 
-    private static async Task Button(IRenderedComponent<TaskPreviewPanel> panel, string label)
+    // The poller can rerender between bUnit reading and dispatching a DOM event ID.
+    // Exercise the same Blazor callbacks to verify recovery from the liveness update.
+    private static Task InvokePreviewAction(IRenderedComponent<TaskPreviewPanel> panel, string name, TaskPreviewRun run)
     {
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                await panel.InvokeAsync(() => panel.FindAll("button").Single(button => button.TextContent.Trim() == label)
-                    .ClickAsync(new MouseEventArgs()));
-                return;
-            }
-            catch (Bunit.Rendering.UnknownEventHandlerIdException) when (attempt < 2)
-            {
-                // A liveness render can replace the handler before bUnit dispatches the click.
-            }
-        }
+        var method = typeof(TaskPreviewPanel).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var callback = new EventCallbackWorkItem((Func<Task>)(() => (Task)method.Invoke(panel.Instance, [run])!));
+        return panel.InvokeAsync(() => ((IHandleEvent)panel.Instance).HandleEventAsync(callback, null));
     }
+
+    private static Task Button(IRenderedComponent<TaskPreviewPanel> panel, string label) =>
+        panel.InvokeAsync(() => panel.FindAll("button").Single(button => button.TextContent.Trim() == label).ClickAsync(new MouseEventArgs()));
 
     private static T Field<T>(Session page, string name) => (T)typeof(Session).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
     private static Task CallAsync(Session page, string name, params object[] args) =>

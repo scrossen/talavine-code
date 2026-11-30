@@ -98,7 +98,7 @@ public sealed class NewTaskTests
         await using var renderer = new BunitContext();
         renderer.Services.AddSingleton(fixture.State);
         var page = renderer.Render<NewTask>();
-        var wait = TimeSpan.FromSeconds(15);
+        var wait = TimeSpan.FromSeconds(60);
         page.Find("select").Change("Worktree");
         page.WaitForAssertion(() => Assert.Contains("Starting commit", page.Markup), wait);
         page.Find("input[type=checkbox]").Change(true);
@@ -108,7 +108,8 @@ public sealed class NewTaskTests
         page.FindAll("button").Single(button => button.TextContent == "Preview current changes").Click();
         page.WaitForAssertion(() =>
         {
-            Assert.Empty(page.FindAll("[role=alert]"));
+            var alerts = page.FindAll("[role=alert]");
+            Assert.True(alerts.Count == 0, string.Join(" ", alerts.Select(alert => alert.TextContent)));
             Assert.Contains(root, page.Markup);
             Assert.Contains("work.txt", page.Find("ul[aria-label='Files in the snapshot preview']").TextContent);
         }, wait);

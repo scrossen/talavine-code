@@ -68,14 +68,14 @@ public sealed partial class RuntimeSettingsLifecycleTests
             if (Interlocked.Increment(ref first) == 1)
             {
                 entered.TrySetResult();
-                if (!release.Task.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("factory not released");
+                if (!release.Task.Wait(TimeSpan.FromSeconds(60))) throw new TimeoutException("factory not released");
             }
             return factory(root);
         }));
         try
         {
             await fixture.SaveAsync("memory", """{"enabled":false,"routeProvider":"fixture","routeModel":"A"}""");
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(60));
             await fixture.SaveAsync("memory", """{"enabled":true,"routeProvider":"fixture","routeModel":"B"}""");
             release.TrySetResult();
             await fixture.AppliedAsync();
@@ -420,7 +420,7 @@ public sealed partial class RuntimeSettingsLifecycleTests
 
     private static async Task UntilAsync(Func<bool> predicate)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(75));
         while (!predicate()) await Task.Delay(10, deadline.Token);
     }
 

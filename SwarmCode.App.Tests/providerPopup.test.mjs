@@ -33,3 +33,22 @@ test('only Escape inside an open provider menu cancels the browser default and s
         assert.equal(prevented, expected);
     }
 });
+
+test('task-preview input keys bypass the global task shortcuts', () => {
+    const listeners = [];
+    const calls = [];
+    const document = { addEventListener: (...args) => listeners.push(args) };
+    const window = {};
+    vm.runInNewContext(readFileSync(new URL('../SwarmCode.App/wwwroot/js/swarmcode.js', import.meta.url), 'utf8'), { window, document });
+    window.swarmcode.registerShortcuts({ invokeMethodAsync: (...args) => calls.push(args) });
+    const [, shortcut] = listeners.findLast(([name]) => name === 'keydown');
+    const previewControl = { closest: selector => { assert.equal(selector, '[data-preview-input]'); return {}; } };
+    for (const key of ['Enter', 'n', ',']) {
+        shortcut({ key, target: previewControl, ctrlKey: true, preventDefault: () => assert.fail('Preview keeps the key') });
+    }
+    assert.deepEqual(calls, []);
+    let prevented = false;
+    shortcut({ key: 'n', target: { closest: () => null }, ctrlKey: true, preventDefault: () => prevented = true });
+    assert.equal(prevented, true);
+    assert.deepEqual(calls, [['OnShortcut', 'new-session']]);
+});

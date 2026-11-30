@@ -187,19 +187,24 @@ public class CodingPermissionTests
     }
 
     [Fact]
-    public async Task Profile_withholds_denied_read_only_tools_and_names_the_rules()
+    public async Task Api_profile_withholds_denied_tools_and_native_bridge_retains_guarded_fixed_effects()
     {
         var catalog = new InMemoryCapabilityCatalog();
         catalog.Register(Tool("grep", ToolSideEffect.ReadOnly));
         catalog.Register(Tool("shell.exec", ToolSideEffect.Exec));
         catalog.Register(Tool("glob", ToolSideEffect.ReadOnly));
         var options = new CodingOptions { Permissions = new CodingPermissionRules { Deny = ["grep", "shell.exec"] } };
-        var profile = await new CodingProfileResolver(catalog, Options.Create(options)).ResolveAsync("c");
+        var resolver = new CodingProfileResolver(catalog, Options.Create(options));
+        var profile = await resolver.ResolveAsync("c");
         var ids = profile.Tools.Select(t => t.ToolId).ToList();
         Assert.DoesNotContain("grep", ids); // read-only: the guard would never see it, so it is not offered
-        Assert.Contains("shell.exec", ids); // side effect: offered, and the guard refuses it with a reason
+        Assert.DoesNotContain("shell.exec", ids);
         Assert.Contains("glob", ids);
         Assert.Contains("Coding:Permissions:Deny", profile.Snapshot.SystemPrompt);
+        using var native = SwarmCore.Coding.Native.HostToolBridgeScope.Begin();
+        var bridge = await resolver.ResolveAsync("c");
+        Assert.Contains(bridge.Tools, t => t.ToolId == "shell.exec");
+        Assert.DoesNotContain(bridge.Tools, t => t.ToolId == "grep");
     }
 
     private static ToolDescriptor Tool(string id, ToolSideEffect effect)

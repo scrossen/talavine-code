@@ -13,6 +13,15 @@ namespace SwarmCode.Tests;
 /// <summary>Console flags and commands added for Claude Code parity: resume, plan, model, permission mode, compact, mentions, usage.</summary>
 public sealed class ConsoleParityTests : IDisposable
 {
+    [Fact]
+    public void Serve_accepts_only_an_exact_task_checkout_and_rejects_permission_overrides()
+    {
+        Assert.Equal("task123", CliOptions.Parse(["--serve", "--repo", "work", "--task", "task123"]).ServeTask);
+        Assert.NotNull(CliOptions.Parse(["--serve", "--task", "task123"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--repo", "work", "--task", "task123", "--serve", "--yes"]).Error);
+        Assert.NotNull(CliOptions.Parse(["--serve", "--repo", "work", "--task", "../wrong"]).Error);
+    }
+
     private readonly string _repo = Path.Combine(Path.GetTempPath(), "swarmcode-parity-" + Guid.NewGuid().ToString("N"));
 
     public ConsoleParityTests()
@@ -102,7 +111,7 @@ public sealed class ConsoleParityTests : IDisposable
         var orchestrator = new RecordingOrchestrator();
         var runner = new TurnRunner(orchestrator,
             new ConsoleRenderer(new() { Quiet = true }, new StringWriter(), new StringWriter()), false)
-        { Services = services, MaxIterations = maxTurns };
+        { Services = services, RepositoryRoot = _repo, MaxIterations = maxTurns };
 
         await runner.RunAsync("limits", "Explain this program", null, default);
 

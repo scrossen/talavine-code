@@ -30,8 +30,17 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
     /// <summary>Runtime keys whose SetValue stores a reformatted value ("5" shown as "5.00").</summary>
     public Dictionary<string, Func<string?, string?>> ReformatOnSet { get; } = [];
     public bool RefuseFocus { get; set; }
+    public bool ReportFocusWithoutActivation { get; set; }
     public ScreenPoint MousePosition { get; set; } = new(10, 10);
     public string? FocusedKey { get; set; }
+    public bool ClickTakesFocus { get; set; } = true;
+    public Action? AfterClick { get; set; }
+    public Action<string>? AfterKeys { get; set; }
+    public Action? AfterType { get; set; }
+    public Func<ControlInfo?>? FocusReader { get; set; }
+    public Action? BeforeFocusRead { get; set; }
+    public int FocusReads { get; private set; }
+    public bool NativeAncestrySupported { get; set; } = true;
     public int GetControlsCalls { get; private set; }
     /// <summary>Thrown from the next call to <see cref="PerformAction"/> when set.</summary>
     public DesktopAutomationException? NextActionException { get; set; }
@@ -43,6 +52,9 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
     /// <summary>After FocusWindow, this many GetWindow reads still report the window as not in the foreground.</summary>
     public int StaleForegroundReads { get; set; }
     public int RefreshCalls { get; private set; }
+    public Action? BeforeRefresh { get; set; }
+    public Action? BeforeBoundAction { get; set; }
+    public Action? AfterBoundAction { get; set; }
     private readonly Dictionary<string, (ControlInfo Old, int Remaining)> staleControls = [];
     private readonly Dictionary<long, int> staleForeground = [];
 
@@ -56,7 +68,7 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
 
     public static ControlInfo Control(string key, string type, string name, ScreenRect bounds, string? value = null,
         int depth = 1, params ControlAction[] actions) =>
-        new(key, type, name, null, null, value, true, false, false, bounds, depth, actions);
+        new(key, type, name, null, null, value, true, false, false, bounds, depth, actions) { InstanceId = Guid.NewGuid().ToString("N") };
 
     public WindowInfo AddWindow(long handle, string process, string title, ScreenRect? bounds = null, bool foreground = false, params ControlInfo[] controls)
     {
@@ -105,6 +117,7 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
         Calls.Add($"FocusWindow {handle}");
         FocusRequests.Add(handle);
         if (RefuseFocus) return false;
+        if (ReportFocusWithoutActivation) return true;
         if (GetWindow(handle) is null) throw new DesktopAutomationException($"Window {handle} is gone.", FailureCategories.WindowGone);
         for (var i = 0; i < Windows.Count; i++) Windows[i] = Windows[i] with { IsForeground = Windows[i].Handle == handle };
         if (StaleForegroundReads > 0) staleForeground[handle] = StaleForegroundReads;
@@ -155,6 +168,7 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
     public ControlInfo? RefreshControl(long windowHandle, string runtimeKey)
     {
         RefreshCalls++;
+        BeforeRefresh?.Invoke();
         if (staleControls.TryGetValue(runtimeKey, out var stale))
         {
             if (stale.Remaining > 0)
@@ -180,8 +194,38 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
         return null;
     }
 
-    public ControlInfo? GetFocusedControl() =>
-        FocusedKey is null ? null : ControlTrees.Values.SelectMany(x => x).FirstOrDefault(c => c.RuntimeKey == FocusedKey);
+    public ControlInfo? GetFocusedControl()
+    {
+        FocusReads++;
+        BeforeFocusRead?.Invoke();
+        var current = FocusReader is not null ? FocusReader() :
+            FocusedKey is null ? null : ControlTrees.Values.SelectMany(x => x).FirstOrDefault(c => c.RuntimeKey == FocusedKey);
+        return current is null ? null : current with { HasKeyboardFocus = true };
+    }
+
+    public bool IsControlDescendant(long windowHandle, string ancestorRuntimeKey, string descendantRuntimeKey)
+    {
+        if (!NativeAncestrySupported || !ControlTrees.TryGetValue(windowHandle, out var controls)) return false;
+        var current = controls.FirstOrDefault(c => c.RuntimeKey == descendantRuntimeKey);
+        var seen = new HashSet<string>();
+        while (current?.ParentRuntimeKey is { } parent && seen.Add(parent))
+        {
+            current = controls.FirstOrDefault(c => c.RuntimeKey == parent);
+            if (current?.RuntimeKey == ancestorRuntimeKey) return true;
+        }
+        return false;
+    }
+
+    public ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+    {
+        BeforeBoundAction?.Invoke();
+        var current = RefreshControl(windowHandle, runtimeKey);
+        if (current is null || !string.Equals(instanceId, current.InstanceId, StringComparison.Ordinal))
+            throw new DesktopAutomationException("Native instance changed at action admission.", FailureCategories.ControlGone);
+        var result = PerformAction(windowHandle, runtimeKey, action, value);
+        AfterBoundAction?.Invoke();
+        return result;
+    }
 
     public ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null)
     {
@@ -242,7 +286,8 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
         ClickModifiers.Add(modifiers);
         MousePosition = point;
         var target = GetControlAt(point);
-        if (target is not null) FocusedKey = target.RuntimeKey;
+        if (ClickTakesFocus && target is not null) FocusedKey = target.RuntimeKey;
+        AfterClick?.Invoke();
     }
 
     public void Scroll(ScreenPoint point, int deltaX, int deltaY) => Scrolls.Add((point, deltaX, deltaY));
@@ -250,12 +295,15 @@ public sealed class FakeDesktopAutomation : IDesktopAutomation
     public void TypeText(string text)
     {
         TypedText.Add(text);
-        ReplaceFocused(current => selectAllPending ? text : (current ?? "") + text);
+        var replace = selectAllPending;
+        ReplaceFocused(current => replace ? text : (current ?? "") + text);
+        AfterType?.Invoke();
     }
 
     public void PressKeys(string chord)
     {
         KeyChords.Add(chord);
+        AfterKeys?.Invoke(chord);
         if (chord == "primary+a") { selectAllPending = true; return; }
         if (chord == "delete" && selectAllPending) ReplaceFocused(_ => "");
     }

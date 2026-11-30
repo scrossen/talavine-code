@@ -2,6 +2,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using SwarmCore.Coding.Extensions;
+using SwarmCore.Coding.Ide;
+using SwarmCore.Coding.Routing;
 
 namespace SwarmCore.Coding.Permissions;
 
@@ -84,6 +86,45 @@ public sealed class InMemoryCodingRepositorySettingsApprovalStore : ICodingRepos
 /// </summary>
 public static class RepositoryPermissionRules
 {
+    /// <summary>Bind the repository rules and the execution workspace to the same checked directory.</summary>
+    public static async Task<CodingTurnRequest> BindTurnAsync(CodingTurnRequest request, CodingWorkspace? workspace,
+        CodingPermissionMode mode, CodingPermissionRules? userRules, ICodingRepositorySettingsApprovalStore? approvals, CancellationToken ct,
+        Func<CancellationToken, Task>? validateWorkspaceOwnerAsync = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (workspace is null)
+            throw new InvalidOperationException("The task's working folder is unavailable. Reopen the task.");
+        var policy = await ReadForWorkspaceAsync(workspace.RepositoryRoot, mode, userRules, approvals, ct, validateWorkspaceOwnerAsync).ConfigureAwait(false);
+        if (request.Permissions?.WorkspaceIdentity is { } priorIdentity && priorIdentity != policy.WorkspaceIdentity
+            || request.Workspace is { } expected && (expected.TaskWorktree != workspace.TaskWorktree
+                || !MatchesWorkspace(policy.WorkspaceIdentity!, expected.FullRoot)))
+            throw new InvalidOperationException("The task's working folder changed. Reopen the task.");
+        ct.ThrowIfCancellationRequested();
+        return request with { Workspace = workspace with { RepositoryRoot = workspace.FullRoot }, Permissions = policy };
+    }
+
+    public static async Task<CodingPermissionPolicy> ReadForWorkspaceAsync(string? root, CodingPermissionMode mode,
+        CodingPermissionRules? userRules, ICodingRepositorySettingsApprovalStore? approvals, CancellationToken ct,
+        Func<CancellationToken, Task>? validateWorkspaceOwnerAsync = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root) || !Directory.Exists(root))
+            throw new InvalidOperationException("The task's working folder is unavailable. Reopen the task.");
+        var identity = TaskCreationIdentity.Capture(root);
+        var repository = await InspectAsync(root, approvals, ct).ConfigureAwait(false);
+        if (validateWorkspaceOwnerAsync is not null) await validateWorkspaceOwnerAsync(ct).ConfigureAwait(false);
+        if (!MatchesWorkspace(identity, root)) throw new InvalidOperationException("The task's working folder changed while checking its permissions.");
+        ct.ThrowIfCancellationRequested();
+        return CodingPermissionPolicy.From(mode, Merge(userRules, repository)) with
+        { WorkspaceIdentity = identity, ValidateWorkspaceOwnerAsync = validateWorkspaceOwnerAsync };
+    }
+
+    internal static bool MatchesWorkspace(string identity, string root)
+    {
+        try { return Directory.Exists(root) && TaskCreationIdentity.Capture(root) == identity; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public const long MaxFileBytes = 256 * 1024;
     public const string SettingsFileName = "settings.json";
 

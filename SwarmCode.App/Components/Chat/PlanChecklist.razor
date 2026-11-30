@@ -26,7 +26,7 @@
         {
             <div class="sess-plan__approve">
                 <span class="sess-muted">Plan proposed. Approve to implement it, or keep chatting to refine it.</span>
-                <button type="button" class="sess-btn sess-btn--primary" @onclick="() => OnApprove.InvokeAsync()">Approve plan</button>
+                <button type="button" class="sess-btn sess-btn--primary" disabled="@ApprovalDisabled" @onclick="() => OnApprove.InvokeAsync()">Approve plan</button>
             </div>
         }
     </div>
@@ -35,6 +35,7 @@
 @code {
     [Parameter] public ConversationPlan Plan { get; set; } = ConversationPlan.Empty;
     [Parameter] public bool AwaitingApproval { get; set; }
+    [Parameter] public bool ApprovalDisabled { get; set; }
     [Parameter] public EventCallback OnApprove { get; set; }
 
     private bool _open;

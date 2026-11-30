@@ -55,9 +55,15 @@ public static class NativeHostContext
             }
             if (string.IsNullOrWhiteSpace(text)) continue;
             text = text.Trim();
-            if (text.Length > budget) text = text[..Math.Max(0, budget - TruncationMarker.Length)].TrimEnd() + TruncationMarker;
+            int? retained = null;
+            if (text.Length > budget)
+            {
+                var prefix = text[..Math.Max(0, budget - TruncationMarker.Length)].TrimEnd();
+                retained = prefix.Length;
+                text = prefix + TruncationMarker[..Math.Min(TruncationMarker.Length, budget - prefix.Length)];
+            }
             budget -= text.Length;
-            blocks.Add(new NativeHostContextBlock(injector.Name, text));
+            blocks.Add(new NativeHostContextBlock(injector.Name, text) { RetainedCharacters = retained });
         }
         return blocks;
     }

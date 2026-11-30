@@ -66,9 +66,11 @@ public sealed class ScratchLease : IDisposable
 /// reclaims directories whose owner is gone, honoring an explicit retain-until deadline, and
 /// reclaims unmarked directories only by age. Reparse points are never traversed.
 /// </summary>
+public enum ScratchOwnerState { NoMarker, ThisProcess, OtherProcessAlive, OwnerGone, Retained }
+
 public static class ManagedScratch
 {
-    internal const string MarkerFileName = ".scratch-owner.json";
+    public const string MarkerFileName = ".scratch-owner.json";
     private static readonly TimeSpan DeleteRetryWindow = TimeSpan.FromSeconds(2);
 
     internal sealed record Marker(int ProcessId, long StartedUtcTicks, DateTime CreatedUtc, DateTime? RetainUntilUtc = null);
@@ -223,6 +225,21 @@ public static class ManagedScratch
         var temp = path + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(marker));
         File.Move(temp, path, overwrite: true);
+    }
+
+    /// <summary>Who owns a managed scratch directory now: no marker, retained on purpose, this process (any component of it), a live other process, or an owner that is gone.</summary>
+    public static ScratchOwnerState InspectOwner(string directory)
+    {
+        var markerPath = System.IO.Path.Combine(directory, MarkerFileName);
+        if (!File.Exists(markerPath)) return ScratchOwnerState.NoMarker;
+        Marker? marker;
+        try { marker = JsonSerializer.Deserialize<Marker>(File.ReadAllText(markerPath)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return ScratchOwnerState.NoMarker; }
+        if (marker is null) return ScratchOwnerState.NoMarker;
+        if (marker.RetainUntilUtc is { } until && until > DateTime.UtcNow) return ScratchOwnerState.Retained;
+        using var self = Process.GetCurrentProcess();
+        if (marker.ProcessId == self.Id && marker.StartedUtcTicks == self.StartTime.ToUniversalTime().Ticks) return ScratchOwnerState.ThisProcess;
+        return OwnerMayBeAlive(marker) ? ScratchOwnerState.OtherProcessAlive : ScratchOwnerState.OwnerGone;
     }
 
     /// <summary>Retrying recursive delete that never follows a link; false when something stays locked.</summary>

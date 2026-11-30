@@ -223,6 +223,127 @@ public class FileConversationStoreTests : TempDirTest
     }
 
     [Fact]
+    public async Task HeaderReads_PreserveWebPropertyMatching_AndHeterogeneousState()
+    {
+        const string header = """
+            {
+              "INFO": {
+                "ID": "web", "Title": "A saved title", "ProfileId": null,
+                "CreatedUtc": "2024-01-01T00:00:00Z", "LASTACTIVITYUTC": "2024-01-02T00:00:00Z",
+                "IsPinned": false, "unknownInfo": "ignored"
+              },
+              "STATE": {
+                "CaseSensitiveKey": "kept", "casesensitivekey": "separate",
+                "null": null, "false": false, "integer": 42, "decimal": 1.25,
+                "array": ["text", 3, null], "object": {"NestedKey": true}
+              },
+              "TURNS": null, "unknownHeader": {"ignored": true}
+            }
+            """;
+        File.WriteAllText(HeaderPath("web"), header);
+        var store = new FileConversationStore(Paths);
+
+        var info = Assert.Single(await store.ListRecentAsync());
+        Assert.Equal("web", info.Id);
+        Assert.Equal("A saved title", info.Title);
+        Assert.Null(info.ProfileId);
+        Assert.False(info.IsPinned);
+        Assert.Equal(new DateTime(2024, 1, 2, 0, 0, 0, DateTimeKind.Utc), info.LastActivityUtc);
+        var state = await store.GetStateAsync("web");
+        Assert.Equal(8, state.Count);
+        Assert.Equal("kept", Assert.IsType<JsonElement>(state["CaseSensitiveKey"]).GetString());
+        Assert.Equal("separate", Assert.IsType<JsonElement>(state["casesensitivekey"]).GetString());
+        Assert.Equal(JsonValueKind.Null, Assert.IsType<JsonElement>(state["null"]).ValueKind);
+        Assert.False(Assert.IsType<JsonElement>(state["false"]).GetBoolean());
+        Assert.Equal(42, Assert.IsType<JsonElement>(state["integer"]).GetInt32());
+        Assert.Equal(1.25m, Assert.IsType<JsonElement>(state["decimal"]).GetDecimal());
+        Assert.Equal("[\"text\", 3, null]", Assert.IsType<JsonElement>(state["array"]).GetRawText());
+        Assert.True(Assert.IsType<JsonElement>(state["object"]).GetProperty("NestedKey").GetBoolean());
+        Assert.Equal(header, File.ReadAllText(HeaderPath("web")));
+        Assert.False(File.Exists(JournalPath("web")));
+
+        // A normal header rewrite must retain all state values and keep null Turns omitted.
+        await store.RenameAsync("web", "Renamed");
+        AssertHeaderHasNoTurns(File.ReadAllText(HeaderPath("web")));
+        var reloadedState = await new FileConversationStore(Paths).GetStateAsync("web");
+        Assert.Equal(state.Keys.Order(), reloadedState.Keys.Order());
+        foreach (var key in state.Keys)
+            Assert.True(JsonElement.DeepEquals(Assert.IsType<JsonElement>(state[key]), Assert.IsType<JsonElement>(reloadedState[key])), $"State changed at {key}");
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("{\"info\":null}")]
+    [InlineData("{not json")]
+    public async Task HeaderReads_IgnoreMissingNullOrMalformedInfo_WithoutWriting(string header)
+    {
+        File.WriteAllText(HeaderPath("invalidheader"), header);
+        var store = new FileConversationStore(Paths);
+        Assert.Null(await store.GetAsync("invalidheader"));
+        Assert.Empty(await store.ListRecentAsync());
+        Assert.Equal(header, File.ReadAllText(HeaderPath("invalidheader")));
+        Assert.False(File.Exists(JournalPath("invalidheader")));
+    }
+
+    [Fact]
+    public async Task LegacyDocument_WithQuotedSequenceAndNullEntries_PreservesMigrationAndJournalWrites()
+    {
+        var turnId = Guid.NewGuid();
+        var header = $$$"""
+            {
+              "Info": {
+                "Id": "quoted", "Title": "Legacy", "ProfileId": null,
+                "CreatedUtc": "2024-01-01T00:00:00Z", "LastActivityUtc": "2024-01-02T00:00:00Z"
+              },
+              "Turns": [null, {
+                "ID": "{{{turnId}}}", "ConversationId": "quoted", "SEQUENCE": "0",
+                "UserText": "old question", "AssistantText": null, "ProfileId": null,
+                "CreatedUtc": "2024-01-01T00:00:00Z", "CompletedUtc": null,
+                "UserImages": [{"Base64Data": "aW1hZ2U=", "MediaType": "image/png", "FileName": "old.png"}],
+                "UserFiles": [{"FileName": "old.txt", "MediaType": "text/plain", "TextContent": "saved text"}],
+                "unknownTurn": "ignored"
+              }, null],
+              "State": {"kept": {"value": 2}}
+            }
+            """;
+        File.WriteAllText(HeaderPath("quoted"), header);
+        var store = new FileConversationStore(Paths);
+
+        Assert.Equal("Legacy", (await store.GetAsync("quoted"))!.Title);
+        Assert.Equal(header, File.ReadAllText(HeaderPath("quoted")));
+        Assert.False(File.Exists(JournalPath("quoted")));
+        var migrated = Assert.Single(await store.LoadTurnsAsync("quoted"));
+        Assert.Equal(turnId, migrated.Id);
+        Assert.Equal(0, migrated.Sequence);
+        Assert.Null(migrated.AssistantText);
+        Assert.Null(migrated.ReasoningContent);
+        Assert.False(migrated.IsContinuation);
+        Assert.Equal("old.png", Assert.Single(migrated.AllUserImages).FileName);
+        Assert.Equal("saved text", Assert.Single(migrated.AllUserFiles).TextContent);
+        AssertHeaderHasNoTurns(File.ReadAllText(HeaderPath("quoted")));
+        Assert.Single(File.ReadAllLines(JournalPath("quoted")));
+
+        // Reading generated header metadata must not replace the reflection options used by the journal.
+        await store.CompleteAssistantTurnAsync(turnId, "old answer", null, TimeSpan.FromSeconds(2), "reason", metadataJson: "{\"answer\":true}");
+        var appended = await store.AppendUserTurnAsync("quoted", "new question");
+        await store.CompleteAssistantTurnAsync(appended.Id, "new answer", null, TimeSpan.Zero);
+        var restarted = new FileConversationStore(Paths);
+        var turns = await restarted.LoadTurnsAsync("quoted");
+        Assert.Equal(2, turns.Count);
+        Assert.Equal(turnId, turns[0].Id);
+        Assert.Equal("old answer", turns[0].AssistantText);
+        Assert.Equal("reason", turns[0].ReasoningContent);
+        Assert.Equal("{\"answer\":true}", turns[0].MetadataJson);
+        Assert.Equal(appended.Id, turns[1].Id);
+        Assert.Equal(1, turns[1].Sequence);
+        Assert.Equal("new question", turns[1].UserText);
+        Assert.Equal("new answer", turns[1].AssistantText);
+        Assert.Equal(4, File.ReadAllLines(JournalPath("quoted")).Length);
+        Assert.Equal(2, Assert.IsType<JsonElement>((await restarted.GetStateAsync("quoted"))["kept"]).GetProperty("value").GetInt32());
+    }
+
+    [Fact]
     public async Task CorruptJournalLines_AreSkipped()
     {
         var store = new FileConversationStore(Paths);

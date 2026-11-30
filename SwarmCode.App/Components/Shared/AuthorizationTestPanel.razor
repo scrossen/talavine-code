@@ -1,0 +1,92 @@
+@namespace SwarmCode.App.Components.Shared
+@implements IDisposable
+@using SwarmCore.RemoteControl.Agent
+@using Microsoft.Extensions.DependencyInjection
+@inject IServiceProvider Services
+
+@if (_test is not null)
+{
+    <section class="sc-card" aria-label="macOS authorization test">
+        <h2 class="sc-card__title">Authorization test</h2>
+        <p class="sc-card__copy">Check whether this app can enter your saved Mac password and confirm a real authorization prompt. The test runs a read-only administrator check.</p>
+        <p class="sc-muted">Leave the keyboard and mouse idle while it runs. Your password stays private. This checks the administrator prompt; other macOS permission prompts may behave differently.</p>
+        <div class="sc-row">
+            <button type="button" class="sc-btn sc-btn--primary" disabled="@_running" @onclick="RunAsync">@(_running ? "Testing authorization…" : "Run authorization test")</button>
+            @if (_running)
+            {
+                <button type="button" class="sc-btn" @onclick="Cancel">Cancel test</button>
+            }
+        </div>
+        <p role="status" aria-live="polite" class="sc-muted">@_status</p>
+        @if (_result is not null)
+        {
+            <p role="status"><strong>@_result.Outcome:</strong> @_result.Message</p>
+            <details>
+                <summary>Test details</summary>
+                <ul>
+                    <li>Test prompt found: @YesNo(_result.PromptObserved)</li>
+                    <li>Password input issued: @YesNo(_result.PasswordDispatched)</li>
+                    <li>Confirmation step attempted: @YesNo(_result.ConfirmationAttempted)</li>
+                    <li>Administrator check verified: @YesNo(_result.AdministratorCheckVerified)</li>
+                    @if (_result.PromptObservation != AuthorizationPromptObservation.None)
+                    {
+                        <li>Last prompt check: @DescribeObservation(_result.PromptObservation)</li>
+                    }
+                    @if (_result.ProcessExitCode is { } exitCode) { <li>Request exit code: @exitCode</li> }
+                    @if (_result.SystemErrorCode is { } errorCode) { <li>macOS error code: @errorCode</li> }
+                </ul>
+            </details>
+        }
+    </section>
+}
+
+@code {
+    private IDesktopAuthorizationTest? _test;
+    private CancellationTokenSource? _cancellation;
+    private AuthorizationTestResult? _result;
+    private string _status = "Ready. The test stops after 90 seconds.";
+    private bool _running;
+    private bool _disposed;
+    protected override void OnInitialized() => _test = Services.GetService<IDesktopAuthorizationTest>();
+    private static string YesNo(bool value) => value ? "Yes" : "No";
+    private static string DescribeObservation(AuthorizationPromptObservation observation) => observation switch
+    {
+        AuthorizationPromptObservation.NoWindow => "No authorization window was exposed to this app.",
+        AuthorizationPromptObservation.ControlReadFailed => "An authorization window was found, but reading its controls failed.",
+        AuthorizationPromptObservation.NoControls => "An authorization window was found, but it exposed no accessible controls.",
+        AuthorizationPromptObservation.MarkerMissing => "An authorization window was found, but its accessible text did not identify this test.",
+        AuthorizationPromptObservation.Ambiguous => "More than one window matched this test.",
+        AuthorizationPromptObservation.PasswordUnavailable => "The test window was found, but a single writable password field was unavailable.",
+        AuthorizationPromptObservation.ConfirmationUnavailable => "The password field was found, but the native confirmation button was unavailable.",
+        AuthorizationPromptObservation.WaitingForConfirmation => "Waiting for the same confirmation button to become enabled after password entry.",
+        AuthorizationPromptObservation.Ready => "The test window, password field and confirmation button were identified.",
+        _ => "No observation recorded."
+    };
+    private async Task RunAsync()
+    {
+        if (_running || _test is null) return;
+        _running = true; _result = null;
+        using var cancellation = new CancellationTokenSource();
+        _cancellation = cancellation;
+        var progress = new Progress<AuthorizationTestStage>(stage =>
+        {
+            if (_disposed || !_running || cancellation.IsCancellationRequested) return;
+            _status = stage switch
+            {
+                AuthorizationTestStage.Checking => "Checking computer access and the saved credential…",
+                AuthorizationTestStage.OpeningPrompt => "Opening the macOS authorization prompt…",
+                AuthorizationTestStage.WaitingForPrompt => "Waiting for the test's password field and confirmation button…",
+                AuthorizationTestStage.EnteringPassword => "Entering the saved password into the verified prompt…",
+                AuthorizationTestStage.Confirming => "Confirming the test prompt…",
+                _ => "Verifying that macOS authorized the read-only check…"
+            };
+            _ = InvokeAsync(StateHasChanged);
+        });
+        try { _result = await Task.Run(() => _test.RunAsync(progress, cancellation.Token)); }
+        catch (OperationCanceledException) { _result = new(AuthorizationTestOutcome.Cancelled, "Test cancelled."); }
+        catch { _result = new(AuthorizationTestOutcome.Failed, "The test could not finish. Try again when the app is idle."); }
+        finally { _running = false; _cancellation = null; _status = "Test finished."; }
+    }
+    private void Cancel() { _status = "Cancelling the test…"; _cancellation?.Cancel(); }
+    public void Dispose() { _disposed = true; _cancellation?.Cancel(); }
+}

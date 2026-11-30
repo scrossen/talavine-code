@@ -45,6 +45,26 @@ public sealed record CodingPermissionDecision(CodingPermissionVerdict Verdict, s
 /// </summary>
 public sealed record CodingPermissionPolicy
 {
+    /// <summary>Physical checkout which supplied this turn's repository rules. Rebuilt when preparing a new turn.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? WorkspaceIdentity { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Func<CancellationToken, Task>? ValidateWorkspaceOwnerAsync { get; init; }
+
+    internal async Task<string?> CheckWorkspaceAdmissionAsync(string root, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (WorkspaceIdentity is null) return null;
+        try
+        {
+            if (ValidateWorkspaceOwnerAsync is { } validate) await validate(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (RepositoryPermissionRules.MatchesWorkspace(WorkspaceIdentity, root)) return null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or TimeoutException)
+        { ct.ThrowIfCancellationRequested(); }
+        return "The checkout that supplied this task's permissions is unavailable or changed. Reopen the task.";
+    }
     public static CodingPermissionPolicy AutoNoRules { get; } = new();
 
     public CodingPermissionMode Mode { get; init; } = CodingPermissionMode.Auto;
@@ -74,7 +94,8 @@ public sealed record CodingPermissionPolicy
     /// <summary>The verdict for one call of <paramref name="toolId"/> whose resolved side effect is <paramref name="sideEffect"/>.</summary>
     public CodingPermissionDecision Decide(string toolId, ToolSideEffect sideEffect)
     {
-        if (FirstMatch(Deny, toolId) is { } denied)
+        var browserTool = toolId switch { "preview.act" => "browser.act", "preview.observe" => "browser.observe", _ => null };
+        if ((FirstMatch(Deny, toolId) ?? (browserTool is null ? null : FirstMatch(Deny, browserTool))) is { } denied)
             return new(CodingPermissionVerdict.Deny,
                 $"{toolId} is refused by the person's permission rules (Coding:Permissions:Deny \"{denied}\"). Do not retry it or work around it with another tool; "
                 + "continue without it or tell the person what you need.");

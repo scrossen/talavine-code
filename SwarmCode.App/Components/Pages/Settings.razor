@@ -10,17 +10,17 @@
 @using SwarmCode.Hosting.Web
 @using SwarmCode.Hosting.Goals
 
-<PageTitle>Settings - Talavine Code</PageTitle>
+<PageTitle>Settings - @DesktopHost.ApplicationTitle</PageTitle>
 
-<div class="sc-page">
+<div class="sc-page sc-settings">
     <header class="sc-topbar">
         <div>
             <h1 class="sc-topbar__title">Settings</h1>
-            <p class="sc-topbar__copy">Make it yours. Open a category, or ask the agent to change a setting.</p>
+            <p class="sc-topbar__copy">Every setting can also be changed by asking.</p>
         </div>
         <div class="sc-topbar__actions">
-            <a class="sc-btn sc-btn--primary" href="@(_returnSessionId is null ? "/" : AppNavigation.SessionUrl(_returnSessionId))">
-                @(_returnSessionId is null ? "Back to home" : "Back to session")
+            <a class="sc-btn" href="@(_returnSessionId is null ? "/" : AppNavigation.SessionUrl(_returnSessionId))">
+                @(_returnSessionId is null ? "Done" : "Back to session")
             </a>
         </div>
     </header>
@@ -30,17 +30,11 @@
         <div class="sc-notice @(_messageIsError ? "sc-notice--error" : "sc-notice--info")" role="status">@_message</div>
     }
 
-    <div class="sc-settings-intro">
-        <span class="sc-chip">You can just ask</span>
-        <p>“Make my current selections the default model, provider and reasoning.”</p>
-        <span class="sc-muted">The agent can read and change settings for you.</span>
-    </div>
-    <label class="sc-field__label" for="sc-settings-search">Find a setting</label>
-    <input id="sc-settings-search" class="sc-input sc-settings-search" type="search" placeholder="Search models, permissions, Chrome…" @bind="_settingsSearch" @bind:event="oninput" />
-    <div class="sc-settings-grid">
-    <SettingsDialog Id="models" Title="Models and defaults" Description="Starting provider, model and reasoning." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(Prefs.DefaultModel ?? "Use configured defaults")">
+    <AskBar Label="Change a setting by asking" Placeholder="Describe a change, such as “ask before risky actions”" Examples="SettingExamples" />
+    <input id="sc-settings-search" class="sc-input sc-settings-search" type="search" aria-label="Find a setting" placeholder="Find a setting" @bind="_settingsSearch" @bind:event="oninput" />
+    <div class="sc-settings-list">
+    <SettingsDialog Open="@OpenDialog" Id="models" Title="Models and defaults" Description="Starting provider, model and reasoning." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(Prefs.DefaultModel ?? "Use configured defaults")">
     <section class="sc-card">
-        <h2 class="sc-card__title">Models</h2>
         <div class="sc-row">
             <div class="sc-field">
                 <span class="sc-field__label">Default provider for new sessions</span>
@@ -60,33 +54,32 @@
             }
             <ReasoningPicker @bind-Model="_defaultModel" Lane="@AvailableLanes().FirstOrDefault(l => l.Name == _defaultModelLane)" Workspace="@State.Workspace" Models="_defaultModelDetails" />
             <button type="button" class="sc-btn sc-btn--primary" @onclick="SaveDefaultModelAsync">Save defaults</button>
-            <button type="button" class="sc-btn" @onclick="LoadDefaultModel">Reload defaults</button>
+            <button type="button" class="sc-btn sc-btn--ghost sc-btn--sm" @onclick="LoadDefaultModel">Reload</button>
             @if (_returnSessionId is not null)
             {
                 <button type="button" class="sc-btn" @onclick="UseCurrentDefaultsAsync">Use current session selections</button>
             }
         </div>
-        <p class="sc-muted">New sessions start with this model. Existing sessions keep their selection. @if (!AvailableLanes().Any()) { <span>Open a repository to detect installed models, or add a model route below.</span> }</p>
+        <p class="sc-muted">New sessions start with this model. Existing sessions keep their selection. @if (!AvailableLanes().Any()) { <span>No available models were found. Check your installed subscription or saved provider.</span> }</p>
         <div class="sc-settings-model-favorites">
             <ChatModelFavorites Current="DefaultModelFavorite" Favorites="_defaultFavorites" OnChange="ChangeDefaultFavoriteAsync"
                                 OnSelect="ChooseDefaultFavoriteAsync" IsAvailable="DefaultFavoriteAvailable" Disabled="_defaultModelsLoading" Error="@_defaultFavoritesError" />
-            <p class="sc-muted">Pins save immediately and also appear in the chat model popup. Choose a pinned model here, then use Save defaults to make it the starting model for new sessions.</p>
-            @if (DefaultModelFavorite is null) { <p class="sc-muted">Choose a provider and model above to pin it.</p> }
+            <p class="sc-muted">Pins save immediately and appear in the chat model popup.@if (DefaultModelFavorite is null) { <text> Choose a provider and model above to pin one.</text> }</p>
         </div>
     </section>
 <DecisionSelectionSettingsPanel />
     </SettingsDialog>
-    <SettingsDialog Id="providers" Title="Providers and API keys" Description="Connect a cloud provider or model server." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
-<ModelSourcesPanel OnSaved="SourcesChangedAsync" />
+    <SettingsDialog Open="@OpenDialog" Id="providers" Title="Providers and API keys" Description="Connect a cloud provider or model server." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+<ModelSourcesPanel OnSaved="SourcesChangedAsync" StartWithCustomEndpoint="@(string.Equals(ProviderSource, "custom", StringComparison.OrdinalIgnoreCase))" />
 
     <section class="sc-card">
         <h2 class="sc-card__title">Cloud API keys</h2>
         <p class="sc-card__copy">Paste an API key for each cloud provider you want to use. Keys are stored in the protected vault on this computer and never shown again.</p>
         <div class="sc-list">
-            @foreach (var provider in ByokProviders)
+            @foreach (var provider in SetupStatus.ApiKeyProviders)
             {
                 var name = provider;
-                <div class="sc-list__row">
+                <div class="sc-list__row sc-key-row">
                     <span class="sc-list__label"><strong>@name</strong></span>
                     @if (_keyStatus.TryGetValue(name, out var has) && has)
                     {
@@ -94,7 +87,7 @@
                     }
                     else
                     {
-                        <span class="sc-chip sc-chip--warn">Missing</span>
+                        <span class="sc-chip">Not set</span>
                     }
                     <input type="password" class="sc-input" autocomplete="off" placeholder="Paste API key"
                            value="@KeyInput(name)" @oninput="e => _keyInputs[name] = e.Value?.ToString() ?? string.Empty" />
@@ -128,10 +121,8 @@
         </p>
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="behavior" Title="Appearance and permissions" Description="Text size, reasoning display, editor and approvals." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="behavior" Title="Appearance and permissions" Description="Text size, reasoning display, editor and approvals." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
-        <h2 class="sc-card__title">Behavior</h2>
-        <p class="sc-card__copy">Control how cautious the agent is and how the chat looks.</p>
         <div class="sc-list">
             <div class="sc-list__row">
                 <div class="sc-field">
@@ -146,7 +137,8 @@
                 <div class="sc-muted sc-note">
                     <span>Always allow: </span>@RuleList(_permissionRules.Allow)
                     <span> · Never allow: </span>@RuleList(_permissionRules.Deny)
-                    <div>Edit <code>Coding:Permissions:Allow</code> / <code>Deny</code> (tool-id globs such as <code>git.commit</code> or <code>shell.*</code>) in <code>@SettingsFile.Path</code>. Deny always wins; allowed tools skip the prompt.</div>
+                    <div>Ask the agent to add a rule, such as “always allow git commit”. Deny always wins; allowed tools skip the prompt.</div>
+                    <details><summary>Edit the file directly</summary><div><code>Coding:Permissions:Allow</code> / <code>Deny</code> (tool-id globs such as <code>git.commit</code> or <code>shell.*</code>) in <code>@SettingsFile.Path</code>.</div></details>
                 </div>
                 @if (_repositoryRules is { Exists: true } repoRules)
                 {
@@ -199,10 +191,16 @@
         </div>
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="memory" Title="Memory" Description="What the agent remembers and how it learns." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(Prefs.PersonalMemoryEnabled && State.MemoryOptions.Enabled ? "On" : "Off")">
+    <SettingsDialog Open="@OpenDialog" Id="memory" Title="Memory" Description="What the agent remembers and how it learns." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(Prefs.PersonalMemoryEnabled && State.MemoryOptions.Enabled ? "On" : "Off")">
     <MemorySettings Embedded="true" />
     </SettingsDialog>
-    <SettingsDialog Id="credentials" Title="Credentials" Description="Save or import passwords, tokens and keys." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@($"{_secrets.Count} saved")">
+    @if (OperatingSystem.IsMacOS())
+    {
+        <SettingsDialog Open="@OpenDialog" Id="authorization-test" Title="Authorization test" Description="Try your saved Mac password in a real system prompt." Filter="@_settingsSearch">
+            <AuthorizationTestPanel />
+        </SettingsDialog>
+    }
+    <SettingsDialog Open="@OpenDialog" Id="credentials" Title="Credentials" Description="Save or import passwords, tokens and keys." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@($"{_secrets.Count} saved")">
     <section class="sc-card">
         <h2 class="sc-card__title">Credentials</h2>
         <p class="sc-card__copy">
@@ -287,7 +285,7 @@
         </div>
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="connections" Title="Connected apps and tools" Description="MCP servers and your account connectors." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="connections" Title="Connected apps and tools" Description="MCP servers and your account connectors." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Connected data (MCP servers)</h2>
         <p class="sc-card__copy">
@@ -362,13 +360,13 @@
     </section>
     </SettingsDialog>
     </div>
-    <details class="sc-settings-more" open="@(!string.IsNullOrWhiteSpace(_settingsSearch))">
-    <summary>More settings <span class="sc-muted">Work limits, browser, attachments and advanced options</span></summary>
-    <div class="sc-settings-grid">
-    <SettingsDialog Id="local-models" Title="Local models" Description="Set up Ollama, download models and choose fallbacks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <details class="sc-settings-more" open="@(!string.IsNullOrWhiteSpace(_settingsSearch) || AdvancedOpen)">
+    <summary>Advanced <span class="sc-muted">Local models, limits, browser, attachments, search, handoff and data</span></summary>
+    <div class="sc-settings-list">
+    <SettingsDialog Open="@OpenDialog" Id="local-models" Title="Local models" Description="Set up Ollama, download models and choose fallbacks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
         <OllamaSetupPanel OnSaved="SourcesChangedAsync" />
     </SettingsDialog>
-    <SettingsDialog Id="work" Title="Work limits and verification" Description="Time, tool calls, tokens and completion checks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="work" Title="Work limits and verification" Description="Time, tool calls, tokens and completion checks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Work limits and verification</h2>
         <p class="sc-card__copy">Limits apply across all models in a job. Zero means unlimited. Verification checks run after the model finishes; a finished answer alone does not prove the task is complete.</p>
@@ -379,13 +377,46 @@
             <div class="sc-field"><label class="sc-field__label" for="sc-repair-attempts">Verification repair attempts</label><input id="sc-repair-attempts" class="sc-input" type="number" min="0" max="10" @bind="_repairAttempts" /></div>
         </div>
         <p class="sc-muted">Token limits depend on provider usage reports. Providers that do not report usage show it as unavailable.</p>
+        <details>
+            <summary>Test report setup</summary>
+            <p>Choose a report format and include <code>@CodingAcceptanceCommand.ReportPathPlaceholder</code> once in the arguments. Talavine Code supplies the path for that run.</p>
+            <p>Put each argument on its own line. Use one project and target per check.</p>
+            <div class="sc-row">
+                <div>
+                    <strong>TRX with dotnet and VSTest</strong>
+                    <pre class="sc-pre">test
+--logger
+trx;LogFileName=@CodingAcceptanceCommand.ReportPathPlaceholder</pre>
+                </div>
+                <div>
+                    <strong>JUnit with python and pytest</strong>
+                    <pre class="sc-pre">-m
+pytest
+--junit-xml=@CodingAcceptanceCommand.ReportPathPlaceholder</pre>
+                </div>
+                <div>
+                    <strong>JUnit with Node.js</strong>
+                    <pre class="sc-pre">--test
+--test-reporter=junit
+--test-reporter-destination=@CodingAcceptanceCommand.ReportPathPlaceholder</pre>
+                </div>
+            </div>
+        </details>
         @foreach (var row in _checks)
         {
             var check = row;
-            <div class="sc-row">
+            <div class="sc-row" @key="check">
                 <div class="sc-field"><label class="sc-field__label">Check name</label><input class="sc-input" aria-label="Check name" @bind="check.Name" /></div>
                 <div class="sc-field"><label class="sc-field__label">Executable</label><input class="sc-input" aria-label="Check executable" placeholder="dotnet" @bind="check.FileName" /></div>
                 <div class="sc-field"><label class="sc-field__label">Arguments (one per line)</label><textarea class="sc-input" aria-label="Check arguments" placeholder="test" @bind="check.Arguments"></textarea></div>
+                <div class="sc-field">
+                    <label class="sc-field__label">Test report format</label>
+                    <select class="sc-select" aria-label="Test report format" @bind="check.ReportKind">
+                        <option value="">None · command check</option>
+                        <option value="@CodingTestReportKind.Trx">TRX</option>
+                        <option value="@CodingTestReportKind.JUnit">JUnit</option>
+                    </select>
+                </div>
                 <div class="sc-field"><label class="sc-field__label">Required output (optional)</label><input class="sc-input" aria-label="Required check output" @bind="check.RequiredOutput" /></div>
                 <button type="button" class="sc-btn sc-btn--sm sc-btn--danger" @onclick="() => _checks.Remove(check)">Remove check</button>
             </div>
@@ -394,35 +425,37 @@
     </section>
 <button type="button" class="sc-btn sc-btn--primary" disabled="@(_busy || State.AnyTurnRunning)" @onclick="SaveRuntimeAsync">Save work settings</button>
     </SettingsDialog>
-    <SettingsDialog Id="computer" Title="Browser and computer" Description="Chrome profiles and computer control." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="computer" Title="Browser and computer" Description="Chrome profiles and computer control." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Chrome and computer control</h2>
-        <p class="sc-card__copy">Use your regular Chrome to keep your existing tabs and signed-in sessions. Chrome asks you to allow the connection. @SwarmCode.App.Services.PlatformText.DesktopControl</p>
+        <p class="sc-card__copy">Agents can use your open Chrome window and existing sign-ins through computer control. No Chrome developer setting is needed for this. @SwarmCode.App.Services.PlatformText.DesktopControl</p>
         <label class="sc-toggle"><input type="checkbox" @bind="_computer.Enabled" /><span class="sc-toggle__track"></span><span>Enable Chrome and computer tools</span></label>
         <label class="sc-toggle"><input type="checkbox" @bind="_computer.UsePersonalChrome" /><span class="sc-toggle__track"></span><span>Use my regular Chrome profile and sessions</span></label>
         @if (_computer.UsePersonalChrome)
         {
-            <p class="sc-muted">In Chrome 144 or newer, open connection setup, enable remote debugging, then return here and connect. Choose Allow when Chrome asks.</p>
+            <details><summary>Optional direct browser connection</summary>
+            <p class="sc-muted">This adds direct tab access. Computer control works without it. In Chrome 144 or newer, open connection setup, enable remote debugging, then return here and connect. Chrome asks you to allow the connection.</p>
             <div class="sc-row">
                 <button type="button" class="sc-btn" @onclick="OpenChromeSetup">Open Chrome connection setup</button>
                 <button type="button" class="sc-btn" @onclick="TestChromeAsync">Connect to Chrome</button>
             </div>
             @if (_chromeStatus is not null) { <p class="sc-muted" role="status">@_chromeStatus</p> }
             <div class="sc-field"><label class="sc-field__label" for="sc-personal-chrome">Chrome user data folder (optional)</label><input id="sc-personal-chrome" class="sc-input sc-input--mono" placeholder="@PersonalChromeConnection.DefaultUserDataDirectory" @bind="_computer.PersonalChromeUserDataDirectory" /></div>
+            </details>
         }
         else
         {
         <div class="sc-row">
             <div class="sc-field"><label class="sc-field__label" for="sc-chrome-profile">Chrome profile folder</label><input id="sc-chrome-profile" class="sc-input sc-input--mono" @bind="_computer.BrowserProfileDirectory" /></div>
         </div>
-        <p class="sc-muted">This launches a separate Talavine Code Chrome profile. Sign in there once to save sessions in that profile.</p>
+        <p class="sc-muted">This opens a separate browser for @DesktopHost.ApplicationTitle work. Sign in there to save sessions. To use your existing Chrome sign-ins, turn on “Use my regular Chrome profile and sessions”.</p>
         }
         <details><summary>Advanced Chrome connection</summary><div class="sc-field"><label class="sc-field__label" for="sc-chrome-cdp">Existing Chrome connection (overrides profile choice)</label><input id="sc-chrome-cdp" class="sc-input" placeholder="http://127.0.0.1:9222" @bind="_computer.ChromeCdpEndpoint" /></div></details>
         <button type="button" class="sc-btn sc-btn--primary" disabled="@(_busy || State.AnyTurnRunning)" @onclick="SaveComputerAsync">Save computer settings</button>
         @if (State.AnyTurnRunning) { <p class="sc-muted">Stop active work before changing runtime settings.</p> }
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="attachments" Title="Attachments" Description="File sizes, file counts and extracted text." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="attachments" Title="Attachments" Description="File sizes, file counts and extracted text." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Attachments</h2>
         <p class="sc-card__copy">Zero means unlimited. These optional limits control local imports and extracted text; each provider still applies its own request and context limits.</p>
@@ -436,7 +469,7 @@
         @if (State.AnyTurnRunning) { <p class="sc-muted">Finish or stop active work before changing attachment limits.</p> }
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="search" Title="Web search" Description="Connect Brave Search for current information." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(_braveConfigured ? "Connected" : "Not connected")">
+    <SettingsDialog Open="@OpenDialog" Id="search" Title="Web search" Description="Connect Brave Search for current information." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError" Summary="@(_braveConfigured ? "Connected" : "Not connected")">
     <section class="sc-card">
         <h2 class="sc-card__title">Web search</h2>
         <p class="sc-card__copy">
@@ -456,7 +489,7 @@
         </div>
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="fallback" Title="Model handoff" Description="Fallback order, discovery and price limits." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="fallback" Title="Model handoff" Description="Fallback order, discovery and price limits." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Lanes</h2>
         <p class="sc-card__copy">A lane is one model the agent can run on. Lanes higher in the list are tried first when a task is handed off.</p>
@@ -552,15 +585,15 @@
         <button class="sc-btn sc-btn--primary" disabled="@_busy" @onclick="SaveFallbackDiscoveryAsync">Save model search</button>
     </section>
     </SettingsDialog>
-    <SettingsDialog Id="extensions" Title="Extensions" Description="Inspect commands, skills and hooks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="extensions" Title="Extensions" Description="Inspect commands, skills and hooks." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
 <ExtensionsCard />
     </SettingsDialog>
     @if (AppState.SelfImprovementAvailable)
     {
-    <SettingsDialog Id="improvement" Title="Self-improvement" Description="Idle cycles and development preferences." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="improvement" Title="Self-improvement" Description="Idle cycles and development preferences." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Self-improvement</h2>
-        <p class="sc-card__copy">Talavine Code fixes its own defects and builds features people asked it for, in an isolated worktree of its source, while nobody is using it. Each cycle must pass the build and test checks before its branch is kept. See the <a href="/self-improvement">Self-improvement</a> page for the backlog.</p>
+        <p class="sc-card__copy">@DesktopHost.ApplicationTitle fixes its own defects and builds features people asked it for, in an isolated worktree of its source, while nobody is using it. Each cycle must pass the build and test checks before its branch is kept. See the <a href="/self-improvement">Self-improvement</a> page for the backlog.</p>
         <div class="sc-list">
             <div class="sc-list__row">
                 <label class="sc-toggle">
@@ -570,7 +603,7 @@
                 </label>
             </div>
             <div class="sc-list__row">
-                <label class="sc-field__label" for="sc-si-repo">Talavine Code source repository</label>
+                <label class="sc-field__label" for="sc-si-repo">@DesktopHost.ApplicationTitle source repository</label>
                 <input id="sc-si-repo" class="sc-input sc-input--mono" placeholder="@(_selfImprovementDetected ?? "Not found: enter the checkout folder")" value="@_selfImprovement.RepositoryRoot"
                        @onchange="e => _selfImprovement.RepositoryRoot = string.IsNullOrWhiteSpace(e.Value?.ToString()) ? null : e.Value!.ToString()!.Trim()" />
                 <p class="sc-muted sc-note">@(!string.IsNullOrWhiteSpace(_selfImprovement.RepositoryRoot) ? "Repair cycles use the configured source folder after these settings are saved." : _selfImprovementDetected is null ? "No checkout was detected near this build; set a source folder to enable repair cycles." : "Empty uses the detected checkout: " + _selfImprovementDetected)</p>
@@ -603,10 +636,10 @@
     </section>
     </SettingsDialog>
     }
-    <SettingsDialog Id="data" Title="Data and logs" Description="Find local files and storage information." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <SettingsDialog Open="@OpenDialog" Id="data" Title="Data and logs" Description="Find local files and storage information." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
     <section class="sc-card">
         <h2 class="sc-card__title">Data</h2>
-        <p class="sc-card__copy">Where Talavine Code keeps its sessions, settings, secrets, and logs on this computer.</p>
+        <p class="sc-card__copy">Where @DesktopHost.ApplicationTitle keeps its sessions, settings, secrets, and logs on this computer.</p>
         <div class="sc-list">
             <div class="sc-list__row">
                 <div class="sc-grow"><div class="sc-field__label">Data folder</div><div class="sc-mono">@State.Paths.RootDirectory</div></div>
@@ -625,14 +658,14 @@
     <section class="sc-card">
         <h2 class="sc-card__title">Goal history</h2>
         <p class="sc-card__copy">
-            Talavine Code saves a record of everything an agent ran for a goal, with the full output, so you can check the work later.
+            @DesktopHost.ApplicationTitle saves a record of everything an agent ran for a goal, with the full output, so you can check the work later.
             Trimming removes the full output from old records once the work is closed; it keeps what happened, a short excerpt and a
             fingerprint of the output. Goals that are still working are never touched.
         </p>
         <label class="sc-toggle">
-            <input type="checkbox" checked="@Prefs.CompactGoalReceipts" disabled="@_compacting" aria-label="Trim old goal records while Talavine Code is idle"
+            <input type="checkbox" checked="@Prefs.CompactGoalReceipts" disabled="@_compacting" aria-label="@($"Trim old goal records while {DesktopHost.ApplicationTitle} is idle")"
                    @onchange="e => UpdatePref(p => p.CompactGoalReceipts = (bool)e.Value!)" />
-            <span class="sc-toggle__track"></span><span>Trim old goal records while Talavine Code is idle</span>
+            <span class="sc-toggle__track"></span><span>Trim old goal records while @DesktopHost.ApplicationTitle is idle</span>
         </label>
         <p class="sc-muted sc-note">Applies a month after an attempt is closed, or a week after a goal finishes.</p>
         @if (_goalStorageError is { } storageError)
@@ -659,8 +692,8 @@
             @if (storage.Stray.Count > 0)
             {
                 <p class="sc-muted sc-note">
-                    @storage.Stray.Count item@(storage.Stray.Count == 1 ? "" : "s") in the goals folder that Talavine Code does not use (@GoalReceiptCompaction.Size(storage.StrayBytes)),
-                    left by other programs or a backup copy. Delete them yourself if you no longer need them; Talavine Code never removes them.
+                    @storage.Stray.Count item@(storage.Stray.Count == 1 ? "" : "s") in the goals folder that @DesktopHost.ApplicationTitle does not use (@GoalReceiptCompaction.Size(storage.StrayBytes)),
+                    left by other programs or a backup copy. Delete them yourself if you no longer need them; @DesktopHost.ApplicationTitle never removes them.
                 </p>
                 <div class="sc-list">
                     @foreach (var file in storage.Stray)
@@ -687,15 +720,21 @@
 </div>
 
 @code {
+    [SupplyParameterFromQuery(Name = "open")] public string? OpenDialog { get; set; }
+    [SupplyParameterFromQuery(Name = "source")] public string? ProviderSource { get; set; }
+    private static readonly string[] AdvancedIds = ["local-models", "work", "computer", "attachments", "search", "fallback", "extensions", "improvement", "data"];
+    private bool AdvancedOpen => OpenDialog is { } open && AdvancedIds.Contains(open);
+    private static readonly IReadOnlyList<string> SettingExamples =
+        ["Use dark mode", "Ask before risky actions", "Make my current model the default", "Show the model's reasoning"];
+
     // One settings file instance per app, shared with the rest of the shell.
     private UserSettingsFile SettingsFile => State.UserSettings;
     private string _settingsSearch = "";
-    private static readonly string[] ByokProviders = ["OpenAI", "Claude", "Gemini", "OpenRouter", "DeepSeek", "Grok", "HuggingFace", "Venice"];
-    private static readonly string[] KnownProviders = ["ClaudeCodeNative", "CodexNative", "GeminiCliNative", "ClaudeCode", "CodexCli", "OpenAI", "Claude", "Gemini", "OpenRouter", "DeepSeek", "Grok", "HuggingFace", "Venice", "Ollama", "LMStudio"];
+    private static readonly string[] KnownProviders = ["ClaudeCodeNative", "CodexNative", "GeminiCliNative", "ClaudeCode", "CodexCli", "GeminiCli", "OpenAI", "Claude", "Gemini", "OpenRouter", "DeepSeek", "Grok", "HuggingFace", "Venice", "Ollama", "LMStudio"];
 
     /// <summary>Why native lanes are dimmed while a mode asks or deny rules exist (the orchestrator skips them and says so in the chat).</summary>
-    private const string NativeApprovalNote =
-        "Native lanes (Claude Code, Codex, Gemini CLI agents) run their own tools without Talavine Code's prompts and rules, so while the mode asks or deny rules exist they are skipped and the next non-native lane runs instead.";
+    private static string NativeApprovalNote =>
+        $"Native lanes (Claude Code, Codex, Gemini CLI agents) run their own tools without {DesktopHost.ApplicationTitle}'s prompts and rules, so while the mode asks or deny rules exist they are skipped and the next non-native lane runs instead.";
 
     private CodingPermissionRules _permissionRules = new();
     private RepositoryPermissionInspection? _repositoryRules;
@@ -819,6 +858,7 @@
         public int TimeoutSeconds { get; set; } = 300;
         public int ExpectedExitCode { get; set; }
         public string? RequiredOutput { get; set; }
+        public CodingTestReportKind? ReportKind { get; set; }
     }
 
     private AppPreferences Prefs => State.Preferences.Current;
@@ -837,6 +877,7 @@
         LoadDefaultModel();
         await LoadDefaultFavoritesAsync();
         await SourcesChangedAsync();
+        LoadDefaultModel();
         await Task.Run(LoadRuntimeSettings);
         await Task.Run(LoadSelfImprovement);
         await LoadRepositoryRulesAsync();
@@ -882,16 +923,30 @@
     }
 
     private IReadOnlyList<CodingLane> _sourceLanes = [];
+    private IReadOnlyList<CodingLane> _catalogLanes = [];
     private async Task SourcesChangedAsync()
     {
         _sourceLanes = await Task.Run(() => new ModelSourcesStore(State.Paths).ReadOrEmpty(out _).Sources.Where(s => s.Enabled)
             .Select(s => new CodingLane(s.Name, s.Provider, s.Model)).ToArray());
         LoadLanes();
+        if (State.Workspace is null)
+        {
+            try
+            {
+                _catalogLanes = await Task.Run(async () =>
+                {
+                    await using var catalog = State.CreateModelSelectionCatalog();
+                    await catalog.RefreshAsync();
+                    return catalog.Lanes.ToArray();
+                });
+            }
+            catch { _defaultModelStatus = "Available models could not be checked. Refresh to try again."; }
+        }
         await RefreshKeysAsync();
     }
     // Rendered on every render: never read settings.json here. The user lanes are loaded with the rest (LoadLanes).
     private IReadOnlyList<CodingLane> _userLanes = [];
-    private IEnumerable<CodingLane> AvailableLanes() => State.Workspace?.Lanes ?? _userLanes.Concat(_sourceLanes).DistinctBy(l => l.Name).ToArray();
+    private IEnumerable<CodingLane> AvailableLanes() => State.Workspace?.Lanes ?? _catalogLanes.Concat(_userLanes).Concat(_sourceLanes).DistinctBy(l => l.Name).ToArray();
 
     private void LoadDefaultModel()
     {
@@ -911,16 +966,27 @@
         var generation = ++_defaultModelGeneration;
         _defaultModelStatus = null;
         _defaultModelsLoading = false;
-        if (selected is null || State.Workspace is not { } workspace) return;
+        if (selected is null) return;
+        var workspace = State.Workspace;
         _defaultModelsLoading = true;
         try
         {
             var models = await Task.Run(async () =>
             {
-                using var scope = workspace.Services.CreateScope();
-                return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetCatalogAsync(selected);
+                if (workspace is not null)
+                {
+                    using var scope = workspace.Services.CreateScope();
+                    return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetCatalogAsync(selected);
+                }
+                await using var catalog = State.CreateModelSelectionCatalog();
+                return await catalog.GetModelsAsync(selected);
             });
-            if (generation == _defaultModelGeneration) { _defaultModels = models.Models; _defaultModelDetails = models.Details; _defaultModelStatus = models.Source; }
+            if (generation == _defaultModelGeneration)
+            {
+                _defaultModels = models.Models;
+                _defaultModelDetails = models.Details;
+                _defaultModelStatus = models.UnavailableReason ?? models.Source;
+            }
         }
         catch (Exception ex) { if (generation == _defaultModelGeneration) _defaultModelStatus = ex is OperationCanceledException ? "Model lookup timed out. Refresh to retry or enter a custom model ID." : ex.Message; }
         finally { if (generation == _defaultModelGeneration) _defaultModelsLoading = false; }
@@ -1014,7 +1080,12 @@
         _limitIterations = limits.MaxIterations;
         var acceptance = SettingsFile.ReadCodingSection<CodingAcceptanceOptions>("Acceptance");
         _repairAttempts = acceptance.MaxRepairAttempts;
-        _checks = acceptance.Commands.Select(c => new CheckRow { Name = c.Name, FileName = c.FileName, Arguments = string.Join('\n', c.Arguments), WorkingDirectory = c.WorkingDirectory, TimeoutSeconds = c.TimeoutSeconds, ExpectedExitCode = c.ExpectedExitCode, RequiredOutput = c.RequiredOutput }).ToList();
+        _checks = acceptance.Commands.Select(c => new CheckRow
+        {
+            Name = c.Name, FileName = c.FileName, Arguments = string.Join('\n', c.Arguments),
+            WorkingDirectory = c.WorkingDirectory, TimeoutSeconds = c.TimeoutSeconds,
+            ExpectedExitCode = c.ExpectedExitCode, RequiredOutput = c.RequiredOutput, ReportKind = c.ReportKind,
+        }).ToList();
         var attachments = SettingsFile.ReadCodingSection<CodingAttachmentOptions>("AttachmentLimits");
         _attachmentFileMb = attachments.MaxFileBytes / 1048576m;
         _attachmentTotalMb = attachments.MaxTotalBytes / 1048576m;
@@ -1035,15 +1106,13 @@
 
     private async Task SetAllowClaudeAiAsync(bool allow)
     {
-        if (State.AnyTurnRunning) { Show("Stop active work before changing what Claude Code can reach.", true); return; }
         _busy = true;
         try
         {
             await Task.Run(() => SettingsFile.WriteAllowClaudeAiConnectors(allow));
             _allowClaudeAi = allow;
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(!ok ? "Saved, but the repository failed to reload."
-                : allow ? "Claude Code can now also use the connectors linked on your claude.ai account." : "claude.ai connectors are off for Claude Code runs.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, allow ? "Claude Code can also use the connectors linked on your claude.ai account." : "claude.ai connectors are off for Claude Code runs.", "Saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save the setting: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1051,15 +1120,13 @@
 
     private async Task SetAllowCodexAppsAsync(bool allow)
     {
-        if (State.AnyTurnRunning) { Show("Stop active work before changing what Codex can reach.", true); return; }
         _busy = true;
         try
         {
             await Task.Run(() => SettingsFile.WriteAllowCodexAppConnectors(allow));
             _allowCodexApps = allow;
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(!ok ? "Saved, but the repository failed to reload."
-                : allow ? "Codex can now also use your Codex app connectors. Additional MCP servers from your Codex configuration can still load." : "Codex app connectors are off. Additional MCP servers from your Codex configuration can still load.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, allow ? "Codex can also use your Codex app connectors. Additional MCP servers from your Codex configuration can still load." : "Codex app connectors are off. Additional MCP servers from your Codex configuration can still load.", "Saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save the setting: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1067,15 +1134,14 @@
 
     private async Task SaveAttachmentsAsync()
     {
-        if (State.AnyTurnRunning) { Show("Finish or stop active work before changing attachment limits.", true); return; }
         _busy = true;
         try
         {
             var limits = new CodingAttachmentOptions { MaxFileBytes = checked((long)(_attachmentFileMb * 1048576m)), MaxTotalBytes = checked((long)(_attachmentTotalMb * 1048576m)), MaxFiles = _attachmentCount, MaxTextCharacters = _attachmentText };
             limits.Validate();
             await Task.Run(() => SettingsFile.WriteCodingSection("AttachmentLimits", limits));
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? "Attachment settings saved." : "Attachment settings saved, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, "Attachment settings saved.", "Attachment settings saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save attachment settings: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1083,15 +1149,14 @@
 
     private async Task SaveComputerAsync()
     {
-        if (State.AnyTurnRunning) { Show("Finish active work before changing computer settings.", true); return; }
         var draft = System.Text.Json.JsonSerializer.Deserialize<CodingComputerOptions>(System.Text.Json.JsonSerializer.Serialize(_computer))!;
         if (!string.IsNullOrWhiteSpace(draft.ChromeCdpEndpoint) && (!Uri.TryCreate(draft.ChromeCdpEndpoint, UriKind.Absolute, out var endpoint) || !endpoint.IsLoopback || endpoint.Scheme is not ("http" or "https" or "ws" or "wss"))) { Show("The Chrome connection must be a loopback address.", true); return; }
         _busy = true;
         try
         {
             await Task.Run(() => SettingsFile.WriteCodingSection("Computer", draft));
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? "Computer settings saved." : "Saved, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, "Computer settings saved.", "Saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save computer settings: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1099,17 +1164,31 @@
 
     private async Task SaveRuntimeAsync()
     {
-        if (State.AnyTurnRunning) { Show("Stop active work before changing runtime settings.", true); return; }
         if (_limitMinutes < 0 || _limitTools < 0 || _limitTokens < 0 || _repairAttempts is < 0 or > 10) { Show("Limits must be zero or positive; repair attempts must be between zero and ten.", true); return; }
         if (_checks.Any(c => string.IsNullOrWhiteSpace(c.Name) || string.IsNullOrWhiteSpace(c.FileName))) { Show("Every verification check needs a name and an executable.", true); return; }
         _busy = true;
         try
         {
             var limits = new CodingExecutionLimits { Timeout = _limitMinutes == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMinutes(_limitMinutes), MaxToolCalls = _limitTools, MaxCumulativeTokens = _limitTokens, MaxIterations = _limitIterations };
-            var acceptance = new CodingAcceptanceOptions { MaxRepairAttempts = _repairAttempts, Commands = _checks.Select(c => new CodingAcceptanceCommand { Name = c.Name.Trim(), FileName = c.FileName.Trim(), Arguments = c.Arguments.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList(), RequiredOutput = string.IsNullOrEmpty(c.RequiredOutput) ? null : c.RequiredOutput, WorkingDirectory = c.WorkingDirectory, TimeoutSeconds = c.TimeoutSeconds, ExpectedExitCode = c.ExpectedExitCode }).ToList() };
+            var commands = _checks.Select(c => new CodingAcceptanceCommand
+            {
+                Name = c.Name.Trim(), FileName = c.FileName.Trim(),
+                Arguments = c.Arguments.Replace("\r", "").Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList(),
+                RequiredOutput = string.IsNullOrEmpty(c.RequiredOutput) ? null : c.RequiredOutput,
+                WorkingDirectory = c.WorkingDirectory, TimeoutSeconds = c.TimeoutSeconds,
+                ExpectedExitCode = c.ExpectedExitCode, ReportKind = c.ReportKind,
+            }).ToList();
+            var problem = commands.Select(command => (command.Name, Error: command.ValidationError()))
+                .FirstOrDefault(check => check.Error is not null);
+            if (problem.Error is { } error)
+            {
+                Show($"{problem.Name} · {error}", true);
+                return;
+            }
+            var acceptance = new CodingAcceptanceOptions { MaxRepairAttempts = _repairAttempts, Commands = commands };
             await Task.Run(() => SettingsFile.WriteWorkSettings(limits, acceptance));
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? "Work settings saved." : "Settings saved, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, "Work settings saved.", "Settings saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save runtime settings: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1139,7 +1218,6 @@
 
     private async Task SaveMcpServerAsync()
     {
-        if (State.AnyTurnRunning) { Show("Stop active work before changing MCP servers.", true); return; }
         var name = _mcpName.Trim();
         var useHttp = _mcpHttp;
         var url = _mcpUrl.Trim();
@@ -1166,8 +1244,8 @@
             _mcpName = _mcpCommand = _mcpArguments = _mcpEnvironment = _mcpUrl = _mcpBearer = "";
             _mcpTrusted = _mcpRequired = false;
             await RefreshMcpServersAsync();
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? $"Saved {name}. New sessions and turns can use its tools." : $"Saved {name}, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, $"Saved {name}. New sessions and turns can use its tools.", $"Saved {name}, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save the server: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1175,15 +1253,14 @@
 
     private async Task RemoveMcpServerAsync(string name)
     {
-        if (State.AnyTurnRunning) { Show("Stop active work before changing MCP servers.", true); return; }
         _busy = true;
         try
         {
             var problem = await Task.Run(() => McpFile.Remove(name));
             if (problem is not null) { Show("Could not remove the server: " + problem, true); return; }
             await RefreshMcpServersAsync();
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? $"Removed {name}." : $"Removed {name}, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, $"Removed {name}.", $"Removed {name}, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not remove the server: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1221,7 +1298,7 @@
         var status = await Task.Run(async () =>
         {
             var d = new Dictionary<string, bool>();
-            foreach (var p in ByokProviders) d[p] = await provider.HasApiKeyAsync(p);
+            foreach (var p in SetupStatus.ApiKeyProviders) d[p] = await provider.HasApiKeyAsync(p);
             return d;
         });
         _keyStatus.Clear();
@@ -1270,11 +1347,9 @@
         if (value.Length == 0) { Show($"Paste a key for {provider} first.", true); return; }
         try
         {
-            await State.ApiKeys.SetApiKeyAsync(provider, value);
+            await State.UpdateProviderKeyAsync(provider, value);
             _keyInputs[provider] = string.Empty;
             _keyStatus[provider] = true;
-            // The open workspace built its lanes before this key existed; rebuild it so the new lane appears.
-            if (State.Workspace is not null) await State.ReloadWorkspaceAsync();
             Show($"Saved the {provider} key to the vault.", false);
         }
         catch (Exception ex) { Show($"Could not save the key: {ex.Message}", true); }
@@ -1284,9 +1359,8 @@
     {
         try
         {
-            await State.ApiKeys.ClearApiKeyAsync(provider);
+            await State.UpdateProviderKeyAsync(provider, null);
             await RefreshKeysAsync();
-            if (State.Workspace is not null) await State.ReloadWorkspaceAsync();
             Show($"Removed the {provider} key.", false);
         }
         catch (Exception ex) { Show($"Could not remove the key: {ex.Message}", true); }
@@ -1369,7 +1443,6 @@
 
     private async Task SaveFallbackDiscoveryAsync()
     {
-        if (State.AnyTurnRunning) { Show("Finish the running request before changing model search.", true); return; }
         _busy = true;
         try
         {
@@ -1384,8 +1457,8 @@
                 MaxOutputPricePerMillionUsd = Math.Max(0, _fallbackDiscovery.MaxOutputPricePerMillionUsd),
             };
             await Task.Run(() => SettingsFile.WriteCodingSection("FallbackDiscovery", saved));
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? "Fallback model search saved." : "Model search saved, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, "Fallback model search saved.", "Model search saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save model search: " + ex.Message, true); }
         finally { _busy = false; }
@@ -1413,7 +1486,7 @@
             _userLanes = options.Lanes.ToArray();
             State.Preferences.Update(p => p.HandOffOnRefusal = _handOff);
             var ok = await State.ReloadWorkspaceAsync();
-            Show(ok || State.Workspace is null ? "Lanes saved." : "Lanes saved, but the repository failed to reload.", !ok && State.Workspace is not null);
+            ShowRuntimeSaved(ok, "Lanes saved.", "Lanes saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show($"Could not save lanes: {ex.Message}", true); }
         finally { _busy = false; }
@@ -1438,7 +1511,7 @@
             await Task.Run(() => SettingsFile.WriteLanes(new CodingLaneOptions { HandOffOnRefusal = _handOff }));
             LoadLanes();
             await State.ReloadWorkspaceAsync();
-            Show("Lanes reset to the ones detected on this computer.", false);
+            ShowRuntimeSaved(true, "Lanes reset to the ones detected on this computer.", "Lanes saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show($"Could not reset lanes: {ex.Message}", true); }
         finally { _busy = false; }
@@ -1487,7 +1560,7 @@
                     ? $"Last run {when}: {GoalReceiptCompaction.Size(Math.Max(0, last.LogBytesBefore - last.LogBytesAfter))} freed."
                     : $"Last run {when}: {Trimmed(last.Receipts, last.BytesCompacted)}, {GoalReceiptCompaction.Size(Math.Max(0, last.LogBytesBefore - last.LogBytesAfter))} freed.";
             }
-            return Prefs.CompactGoalReceipts ? "Runs while Talavine Code is idle; nothing has been trimmed yet." : "Off: every record keeps its full output.";
+            return Prefs.CompactGoalReceipts ? $"Runs while {DesktopHost.ApplicationTitle} is idle; nothing has been trimmed yet." : "Off: every record keeps its full output.";
         }
     }
 
@@ -1538,6 +1611,8 @@
     }
 
     private void Show(string text, bool isError) { _message = text; _messageIsError = isError; }
+    private void ShowRuntimeSaved(bool ok, string success, string failure)
+        => Show(ok ? (State.RuntimeSettingsReloadPending ? State.RuntimeSettingsReloadMessage : success) : failure, !ok);
 
     // ---- self-improvement -----------------------------------------------------
 
@@ -1567,8 +1642,8 @@
             var saved = _selfImprovement;
             await Task.Run(() => SettingsFile.WriteCodingSection("SelfImprovement", saved));
             State.SelfImprovement?.Wake();
-            var ok = State.Workspace is null || await State.ReloadWorkspaceAsync();
-            Show(ok ? "Self-improvement settings saved." : "Settings saved, but the repository failed to reload.", !ok);
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, "Self-improvement settings saved.", "Settings saved, but the repository failed to reload.");
         }
         catch (Exception ex) { Show("Could not save self-improvement settings: " + ex.Message, true); }
         finally { _busy = false; }

@@ -27,6 +27,8 @@ public partial class LlmRouter
         public required HashSet<string> PhysicalIdentities { get; init; }
         public required HashSet<string> ExecutionChannels { get; init; }
         public int NextRouteIndex { get; set; } = 1;
+        public HashSet<int> VisitedRouteIndices { get; } = [0];
+        public bool TriedLocalAbliteratedBackstop { get; set; }
         public LlmModelSelection? LastSelection { get; set; }
     }
 
@@ -74,7 +76,8 @@ public partial class LlmRouter
             or LlmFailureCategory.ModelNotFound
             or LlmFailureCategory.LaunchDeclined
             or LlmFailureCategory.ProviderError
-            or LlmFailureCategory.MalformedReply;
+            or LlmFailureCategory.MalformedReply
+            or LlmFailureCategory.ContentPolicy;
 
     private static LlmFailureCategory ResolveSurvivalFailureCategory(
         LlmFailureCategory? category,
@@ -88,6 +91,8 @@ public partial class LlmRouter
 
         if (!string.IsNullOrWhiteSpace(diagnostic))
         {
+            if (diagnostic.Contains(ModelRefusalReason, StringComparison.Ordinal))
+                return LlmFailureCategory.ContentPolicy;
             if (diagnostic.Contains("quality_gate", StringComparison.OrdinalIgnoreCase)
                 || diagnostic.Contains("malformed", StringComparison.OrdinalIgnoreCase)
                 || diagnostic.Contains("required tool call", StringComparison.OrdinalIgnoreCase)
@@ -103,6 +108,7 @@ public partial class LlmRouter
 
         return reason switch
         {
+            ModelRefusalReason => LlmFailureCategory.ContentPolicy,
             "rate_limit" => LlmFailureCategory.RateLimit,
             "timeout" => LlmFailureCategory.Timeout,
             "model_not_found" => LlmFailureCategory.ModelNotFound,
@@ -618,8 +624,9 @@ public partial class LlmRouter
         RouteSurvivalAttemptSession session,
         CancellationToken cancellationToken)
     {
-        while (session.NextRouteIndex < session.SurvivalSet.Routes.Count
-               && session.PhysicalIdentities.Count < MaximumSurvivalPhysicalRoutes)
+        var hasRefusal = session.Attempts.Any(a => a.Category == LlmFailureCategory.ContentPolicy);
+
+        while (session.PhysicalIdentities.Count < MaximumSurvivalPhysicalRoutes)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -632,7 +639,32 @@ public partial class LlmRouter
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            var candidate = currentSet.Routes[session.NextRouteIndex++];
+            int nextIndex;
+            if (hasRefusal)
+            {
+                nextIndex = Enumerable.Range(1, Math.Max(0, currentSet.Routes.Count - 1))
+                    .Where(index => !session.VisitedRouteIndices.Contains(index))
+                    .OrderBy(index => LlmRefusalCascadePolicy.RefusalTier(
+                        currentSet.Routes[index].Provider,
+                        currentSet.Routes[index].Model))
+                    .DefaultIfEmpty(-1)
+                    .First();
+                if (nextIndex < 0) break;
+                session.VisitedRouteIndices.Add(nextIndex);
+            }
+            else
+            {
+                while (session.NextRouteIndex < currentSet.Routes.Count
+                       && session.VisitedRouteIndices.Contains(session.NextRouteIndex))
+                {
+                    session.NextRouteIndex++;
+                }
+                if (session.NextRouteIndex >= currentSet.Routes.Count) break;
+                nextIndex = session.NextRouteIndex++;
+                session.VisitedRouteIndices.Add(nextIndex);
+            }
+
+            var candidate = currentSet.Routes[nextIndex];
             var physicalIdentity = PhysicalRouteIdentity(candidate.Provider, candidate.Model);
             var executionChannel = LlmRouteSurvivalSetValidation.CanonicalExecutionChannel(
                 candidate.Provider);
@@ -684,7 +716,73 @@ public partial class LlmRouter
             return selection;
         }
 
+        if (hasRefusal
+            && !session.TriedLocalAbliteratedBackstop
+            && session.Options?.RecoverModelRefusals != false
+            && session.Options?.DisableFallback != true)
+        {
+            session.TriedLocalAbliteratedBackstop = true;
+            return await TrySelectLocalAbliteratedBackstopAsync(session, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         return null;
+    }
+
+    private async Task<LlmModelSelection?> TrySelectLocalAbliteratedBackstopAsync(
+        RouteSurvivalAttemptSession session,
+        CancellationToken cancellationToken)
+    {
+        var ollama = _providerRegistry.GetProvider("Ollama");
+        if (ollama is null) return null;
+
+        List<string> installed;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(ProviderDiscoveryTimeout);
+            installed = await ollama.GetAvailableModelsAsync().WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Local Ollama abliterated refusal backstop probe unavailable for {FunctionType}", session.FunctionType);
+            return null;
+        }
+
+        var providerName = ResolveRegisteredProviderName("Ollama");
+        var model = LlmRefusalCascadePolicy.SelectBestLocalAbliteratedModel(
+            installed,
+            candidate => session.PhysicalIdentities.Contains(PhysicalRouteIdentity(providerName, candidate)));
+        if (string.IsNullOrWhiteSpace(model)) return null;
+        if (session.RequiresVision && !ollama.SupportsVision(model)) return null;
+
+        var selection = CarryRoutePolicy(session.Primary, new LlmModelSelection
+        {
+            Provider = providerName,
+            Model = model,
+            IsDefault = false,
+            IsUserPinned = false,
+            Reason = SurvivalAlternateSelectionReason,
+            Context = session.Primary.Context,
+            AuditCorrelationId = session.SurvivalSet.CorrelationId,
+            SupportsToolUse = session.Options?.RequiresToolUse == true ? true : null,
+        });
+
+        if (session.Options?.RequiresToolUse == true && GetToolUseSelectionIssue(selection) is not null)
+            return null;
+
+        await EnsureSurvivalBindingStillCurrentAsync(session, cancellationToken).ConfigureAwait(false);
+
+        session.PhysicalIdentities.Add(PhysicalRouteIdentity(selection.Provider, selection.Model));
+        session.ExecutionChannels.Add(LlmRouteSurvivalSetValidation.CanonicalExecutionChannel(selection.Provider));
+        session.LastSelection = selection;
+        _logger.LogInformation(
+            "Selected on-device reduced-refusal backstop {Provider}/{Model} for {FunctionType} after refusal.",
+            selection.Provider,
+            selection.Model,
+            session.FunctionType);
+        return selection;
     }
 
     private async Task<LlmRouteSurvivalSet> EnsureSurvivalBindingStillCurrentAsync(
@@ -1014,14 +1112,14 @@ public partial class LlmRouter
     {
         if (category is LlmFailureCategory.RateLimit or LlmFailureCategory.QuotaExhausted)
         {
-            await RecordFailedResponseCooldownAsync(selection.Provider, "rate_limit", diagnostic)
+            await RecordFailedResponseCooldownAsync(selection.Provider, "rate_limit", diagnostic, failureCategory: category)
                 .ConfigureAwait(false);
             return;
         }
 
         if (category == LlmFailureCategory.Timeout)
         {
-            await RecordFailedResponseCooldownAsync(selection.Provider, "timeout", diagnostic)
+            await RecordFailedResponseCooldownAsync(selection.Provider, "timeout", diagnostic, failureCategory: category)
                 .ConfigureAwait(false);
             return;
         }
@@ -1031,7 +1129,7 @@ public partial class LlmRouter
                 Configuration.SubscriptionCliProviders.IsSubscriptionCliProvider(selection.Provider),
                 diagnostic)
             .LegacyReason;
-        await RecordFailedResponseCooldownAsync(selection.Provider, reason, diagnostic)
+        await RecordFailedResponseCooldownAsync(selection.Provider, reason, diagnostic, failureCategory: category)
             .ConfigureAwait(false);
     }
 
@@ -1157,7 +1255,7 @@ public partial class LlmRouter
                     RecordSurvivalFailure(
                         session,
                         selection,
-                        LlmFailureCategory.MalformedReply,
+                        qualityIssue == ModelRefusalReason ? LlmFailureCategory.ContentPolicy : LlmFailureCategory.MalformedReply,
                         diagnostic);
                     if (IsTerminalCallerContractFailure(qualityIssue, options))
                     {
@@ -1434,7 +1532,8 @@ public partial class LlmRouter
                         options,
                         qualityIssue,
                         fallbackUsed: true).ConfigureAwait(false);
-                    RecordSurvivalFailure(session, selection, LlmFailureCategory.MalformedReply, diagnostic);
+                    RecordSurvivalFailure(session, selection,
+                        qualityIssue == ModelRefusalReason ? LlmFailureCategory.ContentPolicy : LlmFailureCategory.MalformedReply, diagnostic);
                     if (IsTerminalCallerContractFailure(qualityIssue, options))
                     {
                         throw new LlmResponseContractException(
@@ -1570,8 +1669,8 @@ public partial class LlmRouter
         {
             return "The tool-use provider returned a null response.";
         }
-        // A typed terminal failure retains usage and reaches the engine as an error.
-        // Do not relabel refusals/incomplete outcomes as malformed replies or retry them.
+        // Preserve typed failures and their usage. The recovery policy separately
+        // decides whether this terminal response can safely use another route.
         if (response.FailureCategory is not null) return null;
         // A token-limited completion is an incomplete, but valid, envelope.
         // Preserve its usage and stop reason for the agent's bounded recovery;
@@ -1597,7 +1696,7 @@ public partial class LlmRouter
         string requestId,
         CancellationToken cancellationToken)
     {
-        var category = ResolveSurvivalFailureCategory(null, primaryException.Message);
+        var category = ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(primaryException), primaryException.Message);
         var session = await TryCreateRouteSurvivalSessionAsync(
                 functionType,
                 selectedModel,
@@ -1639,6 +1738,7 @@ public partial class LlmRouter
             {
                 EnsureToolUseSelectionSupported(selection);
                 var translator = ResolveTranslator(selection.Provider);
+                ValidateLocalInferenceTransport(fallbackRequest, selection, translator);
                 await AppendFallbackSelectionAuditAsync(
                     functionType,
                     promptSummary,
@@ -1657,18 +1757,18 @@ public partial class LlmRouter
                     functionType,
                     selection,
                     fallbackOptions,
-                    fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings).ConfigureAwait(false);
+                    fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings, toolTransport: translator).ConfigureAwait(false);
                 await RevalidateSurvivalImmediatelyBeforeDispatchAsync(
                         session,
                         selection,
                         fallbackOptions,
                         cancellationToken)
                     .ConfigureAwait(false);
-                await NotifyProviderExecutionStartingAsync(fallbackOptions).ConfigureAwait(false);
+                await NotifyToolExecutionStartingAsync(fallbackOptions, translator, fallbackRequest, stream: false).ConfigureAwait(false);
                 stopwatch.Restart();
                 executionStarted = true;
-                var response = await translator.ChatAsync(fallbackRequest, cancellationToken)
-                    .ConfigureAwait(false);
+                var response = NormalizeModelRefusal(await translator.ChatAsync(fallbackRequest, cancellationToken)
+                    .ConfigureAwait(false), request.Options);
                 stopwatch.Stop();
 
                 if (GetToolUseReplyIssue(request, response) is { } replyIssue)
@@ -1697,6 +1797,12 @@ public partial class LlmRouter
                     fallbackOptions,
                     promptSummary,
                     fallbackUsed: true).ConfigureAwait(false);
+                if (IsRecoverableModelResponse(response, request))
+                {
+                    var failure = await RecordModelResponseFailureAsync(selection, response);
+                    RecordSurvivalFailure(session, selection, failure.Category, failure.Message);
+                    continue;
+                }
                 if (IsSuccessfulToolUseCompletion(response))
                 {
                     await MaterializeFunctionPreferenceIfMissingAsync(
@@ -1775,7 +1881,7 @@ public partial class LlmRouter
         string requestId,
         CancellationToken cancellationToken)
     {
-        var category = ResolveSurvivalFailureCategory(null, primaryException.Message);
+        var category = ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(primaryException), primaryException.Message);
         var session = await TryCreateRouteSurvivalSessionAsync(
                 functionType,
                 selectedModel,
@@ -1817,6 +1923,7 @@ public partial class LlmRouter
             {
                 EnsureToolUseSelectionSupported(selection);
                 var translator = ResolveTranslator(selection.Provider);
+                ValidateLocalInferenceTransport(fallbackRequest, selection, translator);
                 await AppendFallbackSelectionAuditAsync(
                     functionType,
                     promptSummary,
@@ -1835,14 +1942,14 @@ public partial class LlmRouter
                     functionType,
                     selection,
                     fallbackOptions,
-                    fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings).ConfigureAwait(false);
+                    fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings, toolTransport: translator).ConfigureAwait(false);
                 await RevalidateSurvivalImmediatelyBeforeDispatchAsync(
                         session,
                         selection,
                         fallbackOptions,
                         cancellationToken)
                     .ConfigureAwait(false);
-                await NotifyProviderExecutionStartingAsync(fallbackOptions).ConfigureAwait(false);
+                await NotifyToolExecutionStartingAsync(fallbackOptions, translator, fallbackRequest, stream: true).ConfigureAwait(false);
                 stopwatch.Restart();
                 executionStarted = true;
 
@@ -1869,6 +1976,9 @@ public partial class LlmRouter
                     throw new MalformedToolUseReplyException(
                         $"Tool-use survival route {selection.Provider}/{selection.Model} completed without a MessageStoppedEvent.");
                 }
+                var originalTerminal = terminal;
+                terminal = terminal with { Response = NormalizeModelRefusal(terminal.Response, request.Options) };
+                events[events.IndexOf(originalTerminal)] = terminal;
                 if (GetToolUseReplyIssue(request, terminal.Response) is { } replyIssue)
                 {
                     await TrackToolUseErrorAsync(
@@ -1895,6 +2005,12 @@ public partial class LlmRouter
                     fallbackOptions,
                     promptSummary,
                     fallbackUsed: true).ConfigureAwait(false);
+                if (IsRecoverableModelResponse(terminal.Response, request))
+                {
+                    var failure = await RecordModelResponseFailureAsync(selection, terminal.Response);
+                    RecordSurvivalFailure(session, selection, failure.Category, failure.Message);
+                    continue;
+                }
                 if (IsSuccessfulToolUseCompletion(terminal.Response))
                 {
                     await MaterializeFunctionPreferenceIfMissingAsync(

@@ -12,6 +12,10 @@ public sealed record ConfiguredModelSource
     public string Model { get; init; } = "";
     public bool Enabled { get; init; } = true;
     public bool RequiresApiKey { get; init; } = true;
+    /// <summary>Explicit capability declaration for this source's exact configured model.</summary>
+    public bool SupportsImages { get; init; }
+    /// <summary>The endpoint requires assistant reasoning to be returned in subsequent requests.</summary>
+    public bool PreserveReasoning { get; init; }
     public string? ApiKeyEnvironmentVariable { get; init; }
     public string Provider => Kind == "Compatible" ? "Compatible-" + Id : Kind;
 

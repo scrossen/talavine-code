@@ -210,6 +210,13 @@ public static class LlmProviderLocalityPolicy
 /// </summary>
 public static class OllamaModelLocalityPolicy
 {
+    /// <summary>Positive artifact evidence reported by /api/show. A capability list alone says nothing about where inference executes.</summary>
+    public static bool HasInstalledWeights(System.Text.Json.JsonElement? info)
+        => info is { ValueKind: System.Text.Json.JsonValueKind.Object } metadata
+            && metadata.TryGetProperty("general.architecture", out var architecture)
+            && architecture.ValueKind == System.Text.Json.JsonValueKind.String && !string.IsNullOrWhiteSpace(architecture.GetString())
+            && metadata.TryGetProperty("general.parameter_count", out var parameters)
+            && parameters.ValueKind == System.Text.Json.JsonValueKind.Number && parameters.TryGetInt64(out var count) && count > 0;
     public static bool IsCloudBacked(string? model)
     {
         if (string.IsNullOrWhiteSpace(model)) return false;

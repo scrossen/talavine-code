@@ -68,6 +68,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
             if (string.IsNullOrWhiteSpace(model)) continue;
             lanes.Add(new CodingLane(lane, provider, model)
             {
+                ModelLocation = CodingModelLocations.ReviewedEndpoint(provider, Endpoint(provider)),
                 Description = $"{provider} API (BYOK)",
                 Priority = priority++,
                 ReducedRefusal = LocalModelBehaviors.Classify(model).ReducedRefusal,
@@ -81,6 +82,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
         {
             lanes.Add(new CodingLane(DeclineFallbackLaneName, "Venice", fallback.Trim())
             {
+                ModelLocation = CodingModelLocations.ReviewedEndpoint("Venice", _providers.Venice.Endpoint),
                 Description = "Venice API (BYOK), tried first when another model declines a request",
                 Priority = priority++,
                 PreferOnDecline = true,
@@ -94,6 +96,13 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
 
     /// <summary>Name of the seeded Venice lane that takes over after another model declines.</summary>
     public const string DeclineFallbackLaneName = "venice-uncensored";
+
+    private string? Endpoint(string provider) => provider switch
+    {
+        "OpenAI" => _providers.OpenAI.Endpoint, "Claude" => _providers.Claude.Endpoint, "Gemini" => _providers.Gemini.Endpoint,
+        "OpenRouter" => _providers.OpenRouter.Endpoint, "DeepSeek" => _providers.DeepSeek.Endpoint, "Grok" => _providers.Grok.Endpoint,
+        "Venice" => _providers.Venice.Endpoint, _ => null,
+    };
 
     private string? DefaultModel(string provider) => provider switch
     {

@@ -18,6 +18,10 @@ using SwarmCore.LlmRouting.Configuration;
 
 try { Console.OutputEncoding = new UTF8Encoding(false); } catch (IOException) { }
 
+// Deterministic watchdog mode must not compose credentials, providers, repositories or a model.
+if (args is ["--supervisor-watchdog", var watchdogProfile])
+    return await SwarmCode.Hosting.Supervision.SupervisorWatchdog.RunSafeAsync(watchdogProfile);
+if (args.Any(a => a.StartsWith("--supervisor-", StringComparison.Ordinal))) return 2;
 var cli = CliOptions.Parse(args);
 if (cli.Error is not null)
 {
@@ -40,6 +44,9 @@ if (cli.Version)
     return 0;
 }
 
+if (cli.CreateTask || cli.PreviewTask)
+    return await TaskCreationCommand.RunAsync(cli, new SwarmCodeDataPaths(), Console.Out, Console.Error);
+
 string repoRoot;
 try
 {
@@ -54,6 +61,34 @@ catch (Exception ex) when (ex is ArgumentException or NotSupportedException or P
 {
     Console.Error.WriteLine($"Invalid --repo path: {ex.Message}");
     return 2;
+}
+
+if (cli.ServeTask is { } serveTask)
+{
+    using var stopHost = new CancellationTokenSource();
+    ConsoleCancelEventHandler stop = (_, e) => { e.Cancel = true; stopHost.Cancel(); };
+    Console.CancelKeyPress += stop;
+    try
+    {
+        var existing = SwarmCodeDataPaths.OpenExisting(Path.GetFullPath(SwarmCodeDataPaths.ResolveDefaultRoot()));
+        var configuration = SwarmCodeHostComposer.BuildConfiguration(existing, BuildOverrides(repoRoot, existing));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (await Console.In.ReadLineAsync(stopHost.Token) is { } line)
+                    if (line == "shutdown") { stopHost.Cancel(); return; }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
+        });
+        await HeadlessTaskHost.RunAsync(existing, repoRoot, serveTask, configuration,
+            record => Console.WriteLine("Task control ready. Discovery file: " + record), stopHost.Token);
+        return 0;
+    }
+    catch (OperationCanceledException) when (stopHost.IsCancellationRequested) { return 0; }
+    catch (Exception ex) when (ex is IOException or ArgumentException or InvalidOperationException or UnauthorizedAccessException)
+    { Console.Error.WriteLine(ex.Message); return 1; }
+    finally { Console.CancelKeyPress -= stop; }
 }
 
 var dataPaths = new SwarmCodeDataPaths();
@@ -94,6 +129,8 @@ builder.Logging.AddConfiguration(builder.Configuration.GetSection("Logging"));
 builder.Logging.AddProvider(new FileLoggerProvider(dataPaths.LogPath));
 
 var services = builder.Services;
+using var desktopReads = SwarmCore.RemoteControl.Platform.DesktopAutomationFactory.CreateReadOwner();
+services.AddSingleton(desktopReads); // One outer owner; container disposal does not own this instance.
 services.AddSingleton<IHostLifetime, NoopHostLifetime>(); // Ctrl+C belongs to the REPL, not the host.
 if (!string.IsNullOrWhiteSpace(cli.AppendSystemPrompt))
 {
@@ -118,17 +155,18 @@ services.AddSwarmCodeHost(new SwarmCodeHostOptions
 
 using var host = builder.Build();
 
-// --list-lanes needs only the lane options (and the key provider for seeding), never an LLM call.
+// List the owning source's current inventory, including installed local models; never run a model.
 if (cli.ListLanes)
 {
-    var laneOptions = host.Services.GetRequiredService<IOptions<CodingLaneOptions>>().Value;
-    if (laneOptions.Lanes.Count == 0)
+    var lanes = await DiscoverLanesAsync(host.Services);
+    if (lanes is null) return 1;
+    if (lanes.Lanes.Count == 0)
     {
         Console.WriteLine("No lanes configured.");
         return 0;
     }
-    var defaultLane = laneOptions.DefaultLane ?? laneOptions.Lanes.OrderBy(l => l.Priority).First().Name;
-    foreach (var lane in laneOptions.Lanes.OrderBy(l => l.Priority))
+    var defaultLane = lanes.Resolve(null)?.Name;
+    foreach (var lane in lanes.Lanes.OrderBy(l => l.Priority))
     {
         var marker = string.Equals(lane.Name, defaultLane, StringComparison.OrdinalIgnoreCase) ? "*" : " ";
         var description = string.IsNullOrWhiteSpace(lane.Description) ? "" : $"  {lane.Description}";
@@ -157,8 +195,15 @@ try
 
     if (cli.Lane is not null && orchestrator.ResolveLane(cli.Lane) is null)
     {
-        Console.Error.WriteLine($"Unknown lane '{cli.Lane}'. Available: {string.Join(", ", orchestrator.Lanes.Select(l => l.Name))}");
-        return 2;
+        // A fresh process has no discovered snapshot yet. Keep configured lanes' fast path,
+        // but consult the owning source before rejecting a current installed model's lane.
+        var lanes = await DiscoverLanesAsync(host.Services);
+        if (lanes is null) return 1;
+        if (lanes.Resolve(cli.Lane) is null)
+        {
+            Console.Error.WriteLine($"Unknown lane '{cli.Lane}'. Available: {string.Join(", ", lanes.Lanes.Select(l => l.Name))}");
+            return 2;
+        }
     }
 
     var renderer = new ConsoleRenderer(new RendererOptions
@@ -169,7 +214,7 @@ try
     });
     var secretIntake = host.Services.GetService<SecretIntake>();
     // Personal memory: the turn context makes recall and the memory tools work; interactive turns also learn afterwards.
-    var runner = new TurnRunner(orchestrator, renderer, cli.NoHandOff ? false : null, secretIntake)
+    using var runner = new TurnRunner(orchestrator, renderer, cli.NoHandOff ? false : null, secretIntake)
     {
         MemoryTurns = host.Services.GetService<SwarmCode.Hosting.Memory.SwarmCodeMemoryTurns>(),
         MemoryCapture = nonInteractive ? null : host.Services.GetService<SwarmCode.Hosting.Memory.SwarmCodeMemoryCapture>(),
@@ -198,7 +243,7 @@ try
     if (cli.Continue || cli.Resume is not null)
     {
         var catalog = host.Services.GetService<SwarmCode.Hosting.WorkspaceSessionCatalog>();
-        var saved = catalog is null ? [] : (await catalog.ListAsync(repoRoot)).Where(s => s.ParentSessionId is null).OrderByDescending(s => s.LastActivityUtc).ToList();
+        var saved = catalog is null ? [] : (await catalog.ObserveListAsync(repoRoot)).Where(s => s.ParentSessionId is null).ToList();
         if (cli.Continue)
         {
             resumedConversationId = saved.FirstOrDefault()?.Id;
@@ -221,8 +266,13 @@ try
     if (nonInteractive)
     {
         var prompt = cli.Prompt;
-        if (string.IsNullOrWhiteSpace(prompt) && Console.IsInputRedirected)
-            prompt = await Console.In.ReadToEndAsync();
+        if (prompt is null && Console.IsInputRedirected)
+        {
+            // Prompt pipes carry UTF-8 independently of the interactive console's OEM code page.
+            using var stdin = new StreamReader(Console.OpenStandardInput(), System.Text.Encoding.UTF8,
+                detectEncodingFromByteOrderMarks: true);
+            prompt = await stdin.ReadToEndAsync();
+        }
         if (string.IsNullOrWhiteSpace(prompt))
         {
             Console.Error.WriteLine("-p requires prompt text (argument or stdin).");
@@ -233,12 +283,25 @@ try
         Console.CancelKeyPress += cancel;
         // A one-shot run is a session of one turn: SessionStart ("startup", or "resume" for a continued session) before it, SessionEnd ("exit") after it.
         var oneShotConversation = resumedConversationId ?? Guid.NewGuid().ToString("N");
-        var sessionStart = await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.SessionStartAsync(host.Services, oneShotConversation, resumedConversationId is null ? "startup" : "resume", runCts.Token);
+        await runner.SelectTaskAsync(oneShotConversation, runCts.Token, requireSaved: resumedConversationId is not null);
+        using var owner = runner.BindSelectedTask();
+        var sessionStart = await runner.RunSessionStartHooksAsync(oneShotConversation, resumedConversationId is null ? "startup" : "resume", runCts.Token);
         foreach (var warning in sessionStart.Warnings) Console.Error.WriteLine($"[hooks] {warning}");
         runner.PendingContext = sessionStart.Context;
         // --lane chooses where to start; --no-handoff separately disables retries.
-        var outcome = await runner.RunAsync(oneShotConversation, prompt.Trim(), cli.Lane, runCts.Token, explicitLane: cli.Lane is not null);
-        foreach (var warning in await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.SessionEndAsync(host.Services, oneShotConversation, "exit"))
+        // --model is an explicit choice even when the lane is the configured default.
+        var startingLane = cli.Lane;
+        if (startingLane is null && !string.IsNullOrWhiteSpace(cli.Model))
+        {
+            if (await runner.ResolveModelLaneAsync(null, resumedConversationId, runCts.Token) is not { } selected)
+            {
+                Console.Error.WriteLine("The session's lane or configured default is unavailable. Use --list-lanes, then --lane <name>.");
+                return 2;
+            }
+            startingLane = selected.Name;
+        }
+        var outcome = await runner.RunAsync(oneShotConversation, prompt, startingLane, runCts.Token, explicitLane: startingLane is not null);
+        foreach (var warning in await runner.RunSessionEndHooksAsync(oneShotConversation, "exit"))
             Console.Error.WriteLine($"[hooks] {warning}");
         Console.CancelKeyPress -= cancel;
         exitCode = outcome == TurnOutcome.Completed ? 0 : 1;
@@ -260,9 +323,14 @@ try
             DataPaths = dataPaths,
             InitialConversationId = resumedConversationId,
         };
-        await repl.RunAsync();
-        exitCode = 0;
+        exitCode = await repl.RunAsync() ? 0 : 1;
     }
+}
+catch (Exception ex) when (ex is SwarmCode.Hosting.TaskOwnedElsewhereException or SwarmCode.Hosting.TaskRecoveryRequiredException
+    or SwarmCore.Coding.Agents.TaskWorktreeUnavailableException)
+{
+    Console.Error.WriteLine(ex.Message);
+    exitCode = 1;
 }
 finally
 {
@@ -270,6 +338,31 @@ finally
 }
 
 return exitCode;
+
+/// <summary>Read-only, bounded metadata discovery; normal turn orchestration still revalidates its lanes.</summary>
+static async Task<CodingLaneSet?> DiscoverLanesAsync(IServiceProvider services)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+    ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; timeout.Cancel(); };
+    Console.CancelKeyPress += cancel;
+    try
+    {
+        await using var scope = services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<ICodingLaneSource>()
+            .GetLanesAsync("cli-inventory", timeout.Token);
+    }
+    catch (OperationCanceledException)
+    {
+        Console.Error.WriteLine("Lane discovery was cancelled or timed out.");
+        return null;
+    }
+    catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or NotSupportedException)
+    {
+        Console.Error.WriteLine("Lane inventory could not be read. Check the model sources in your profile.");
+        return null;
+    }
+    finally { Console.CancelKeyPress -= cancel; }
+}
 
 /// <summary>Repository root plus the MCP bridge launch: this executable in --mcp-server mode, so native lanes get the vault.</summary>
 static Dictionary<string, string?> BuildOverrides(string repoRoot, SwarmCodeDataPaths dataPaths)

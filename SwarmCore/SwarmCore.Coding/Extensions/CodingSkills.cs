@@ -13,9 +13,10 @@ public sealed record CodingSkill(string Name, string Description, string Directo
 public sealed record CodingSkillContent(CodingSkill Skill, string Content, bool Truncated, IReadOnlyList<string> Files, bool FilesTruncated);
 
 /// <summary>
-/// Discovers skills under <c>&lt;user dir&gt;/skills/</c>, <c>&lt;repo&gt;/.swarmcode/skills/</c> and <c>&lt;repo&gt;/.claude/skills/</c>
-/// (compatibility): each immediate subfolder holding a <c>SKILL.md</c>. The first definition of a name wins in that
-/// order. Everything is bounded: skill count, description length, SKILL.md size, and the supporting-file listing.
+/// Discovers skills under <c>&lt;user dir&gt;/skills/</c>, <c>&lt;repo&gt;/.swarmcode/skills/</c>,
+/// <c>&lt;repo&gt;/.claude/skills/</c>, and <c>&lt;repo&gt;/.agents/skills/</c>. Each immediate subfolder can hold a
+/// <c>SKILL.md</c>. The first definition of a name wins in that order. Skill count, description length,
+/// SKILL.md size, and the supporting-file listing are bounded.
 /// </summary>
 public static class CodingSkillCatalog
 {
@@ -34,11 +35,14 @@ public static class CodingSkillCatalog
         var ordered = new List<CodingSkill>();
         foreach (var (directory, source) in ExtensionFiles.Roots(repositoryRoot, userDirectory, FolderName))
         {
+            var standardRoot = source == ExtensionSource.RepositoryAgents;
             List<string> folders;
             try
             {
                 if (!Directory.Exists(directory)) continue;
-                folders = Directory.EnumerateDirectories(directory).OrderBy(d => d, StringComparer.OrdinalIgnoreCase).ToList();
+                if (standardRoot && !IsUnlinkedStandardRoot(directory)) continue;
+                folders = Directory.EnumerateDirectories(directory)
+                    .Order(StringComparer.OrdinalIgnoreCase).ThenBy(d => d, StringComparer.Ordinal).ToList();
             }
             catch (IOException) { continue; }
             catch (UnauthorizedAccessException) { continue; }
@@ -48,6 +52,7 @@ public static class CodingSkillCatalog
                 if (ordered.Count >= MaxSkills) return ordered;
                 var file = Path.Combine(folder, SkillFileName);
                 if (!File.Exists(file)) continue;
+                if (standardRoot && (!IsUnlinked(folder) || !IsUnlinked(file))) continue;
                 var text = ExtensionFiles.ReadBounded(file, MaxSkillFileBytes);
                 if (text is null) continue;
                 var (rawName, description, _) = ExtensionFiles.ParseFrontmatter(text);
@@ -66,14 +71,18 @@ public static class CodingSkillCatalog
     {
         var skill = skills.FirstOrDefault(s => string.Equals(s.Name, (name ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
         if (skill is null) return null;
-        var text = ExtensionFiles.ReadBounded(skill.SkillFilePath, MaxSkillFileBytes) ?? string.Empty;
+        var standardRoot = skill.Source == ExtensionSource.RepositoryAgents;
+        if (standardRoot && (!IsUnlinkedStandardRoot(Path.GetDirectoryName(skill.Directory)!)
+                             || !IsUnlinked(skill.Directory) || !IsUnlinked(skill.SkillFilePath))) return null;
+        var text = ExtensionFiles.ReadBounded(skill.SkillFilePath, MaxSkillFileBytes);
+        if (text is null) return null;
         var truncated = text.Length > MaxSkillCharacters;
         if (truncated) text = text[..MaxSkillCharacters];
         var files = new List<string>();
         var filesTruncated = false;
         try
         {
-            foreach (var file in Enumerate(skill.Directory, 0))
+            foreach (var file in Enumerate(skill.Directory, 0, standardRoot))
             {
                 if (string.Equals(file, skill.SkillFilePath, StringComparison.OrdinalIgnoreCase)) continue;
                 if (files.Count >= MaxListedFiles) { filesTruncated = true; break; }
@@ -85,15 +94,27 @@ public static class CodingSkillCatalog
         return new CodingSkillContent(skill, text, truncated, files, filesTruncated);
     }
 
-    private static IEnumerable<string> Enumerate(string directory, int depth)
+    private static bool IsUnlinkedStandardRoot(string directory)
+        => IsUnlinked(Path.GetDirectoryName(directory)!) && IsUnlinked(directory);
+
+    private static bool IsUnlinked(string path)
     {
-        foreach (var file in Directory.EnumerateFiles(directory).OrderBy(f => f, StringComparer.OrdinalIgnoreCase)) yield return file;
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static IEnumerable<string> Enumerate(string directory, int depth, bool skipLinks)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory).Order(StringComparer.OrdinalIgnoreCase))
+            if (!skipLinks || IsUnlinked(file)) yield return file;
         if (depth + 1 >= MaxListedDepth) yield break;
-        foreach (var sub in Directory.EnumerateDirectories(directory).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
+        foreach (var sub in Directory.EnumerateDirectories(directory).Order(StringComparer.OrdinalIgnoreCase))
         {
             var name = Path.GetFileName(sub);
             if (name.StartsWith('.') || name is "node_modules" or "bin" or "obj") continue;
-            foreach (var file in Enumerate(sub, depth + 1)) yield return file;
+            if (skipLinks && !IsUnlinked(sub)) continue;
+            foreach (var file in Enumerate(sub, depth + 1, skipLinks)) yield return file;
         }
     }
 

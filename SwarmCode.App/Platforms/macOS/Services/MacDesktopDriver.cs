@@ -26,7 +26,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
         if (!CGPreflightScreenCaptureAccess())
         {
             if (!requestedScreen) { requestedScreen = true; CGRequestScreenCaptureAccess(); }
-            throw new ComputerOperationException("Allow Talavine Code in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app if macOS requests it.");
+            throw new ComputerOperationException($"Allow {DesktopHost.ApplicationTitle} in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen the app if macOS requests it.");
         }
         if (input && !AXIsProcessTrusted())
         {
@@ -37,7 +37,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                 using var prompt = NSDictionary.FromObjectAndKey(NSNumber.FromBoolean(true), key);
                 AXIsProcessTrustedWithOptions(prompt.Handle);
             }
-            throw new ComputerOperationException("Allow Talavine Code in System Settings > Privacy & Security > Accessibility, then observe the window again.");
+            throw new ComputerOperationException($"Allow {DesktopHost.ApplicationTitle} in System Settings > Privacy & Security > Accessibility, then observe the window again.");
         }
     }
 
@@ -49,7 +49,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
         foreach (var window in content.Windows)
         {
             ct.ThrowIfCancellationRequested();
-            if (window.WindowLayer != 0 || !window.OnScreen || window.OwningApplication is not { } app
+            if (window.WindowLayer < 0 || !window.OnScreen || window.OwningApplication is not { } app
                 || window.Frame.Width < 1 || window.Frame.Height < 1) continue;
             try
             {
@@ -134,18 +134,51 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
 
     public async Task ExecuteAsync(MacDesktopWindow window, ComputerAction action, CancellationToken ct)
     {
+        // Exact accounting of this action's posted input. Until its first event is posted, a failed guard (including
+        // the permission checks inside IsCurrentAsync) is a refusal: nothing is in flight and the session reports the
+        // attempt as not uncertain. After it, the same guard reports exactly how much input reached the surface through
+        // ComputerInputInterruptedException. A guard posts nothing, so every exception it raises other than cancellation
+        // (a failed permission check, a window-server, Accessibility or Process query failure) goes through Refuse with
+        // the original message and inner exception. The snapshot precedes the releases the finally blocks then post for
+        // input still held (a drag's button at the last reached point, a keypress's keys in reverse order); if such a
+        // release post throws, that exception replaces the interrupted one and the outcome stays uncertain. Only while
+        // CGEvent.Post itself is executing is a post in flight; a guard never runs then, so the plain (uncertain)
+        // exception from Refuse is a defensive invariant, and an exception out of CGEvent.Post propagates as is.
+        var progress = MacInputProgress.Begin(action);
+        var inFlightPost = false;
+        ComputerOperationException Refuse(string message, Exception? inner = null)
+        {
+            if (inFlightPost) return inner is null ? new ComputerOperationException(message) : new ComputerOperationException(message, inner);
+            if (!progress.HasPosted) return inner is null ? new ComputerInputRefusedException(message) : new ComputerInputRefusedException(message, inner);
+            return inner is null ? new ComputerInputInterruptedException(message, progress.Snapshot()) : new ComputerInputInterruptedException(message, progress.Snapshot(), inner);
+        }
         async Task Guard(ComputerPoint? point = null)
         {
-            if (!await IsCurrentAsync(window, true, ct)) throw new ComputerOperationException("Window focus or bounds changed; observe again.");
-            if (point is not null && !HitBelongsToWindow(window, point))
-                throw new ComputerOperationException("Another window covers the input location; observe again.");
+            string? failure;
+            try
+            {
+                failure = !await IsCurrentAsync(window, true, ct) ? "Window focus or bounds changed; observe again."
+                    : point is not null && !HitBelongsToWindow(window, point) ? "Another window covers the input location; observe again."
+                    : null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { throw Refuse(ex.Message, ex); }
+            if (failure is not null) throw Refuse(failure);
         }
-        void Post(CGEvent ev) { CGEvent.Post(ev, CGEventTapLocation.HID); }
+        // The single event post. The post is recorded only after CGEvent.Post returned, so the accounting never counts
+        // an event that may not have reached the HID tap; while the call executes, inFlightPost keeps any guard from
+        // claiming exact progress.
+        void Post(CGEvent ev, MacInputEvent kind)
+        {
+            inFlightPost = true;
+            CGEvent.Post(ev, CGEventTapLocation.HID);
+            inFlightPost = false;
+            progress.Posted(kind);
+        }
         async Task Move(ComputerPoint point, CGEventType kind = CGEventType.MouseMoved, CGMouseButton button = CGMouseButton.Left)
         {
             await Guard(point);
             using var ev = new CGEvent(null, kind, new CGPoint(window.X + point.X, window.Y + point.Y), button);
-            Post(ev);
+            Post(ev, MacInputEvent.Move);
         }
         var button = action.Button switch { "right" => CGMouseButton.Right, "middle" => CGMouseButton.Center, _ => CGMouseButton.Left };
         var (down, up, drag) = button switch
@@ -158,7 +191,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
         {
             using var release = new CGEvent(null, up, new CGPoint(window.X + point.X, window.Y + point.Y), button);
             release.SetValueField(CGEventField.MouseEventClickState, (long)clickCount);
-            Post(release);
+            Post(release, MacInputEvent.Release);
         }
         await Guard();
         switch (action.Type)
@@ -171,7 +204,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                     await Guard(point);
                     using var press = new CGEvent(null, down, new CGPoint(window.X + point.X, window.Y + point.Y), button);
                     press.SetValueField(CGEventField.MouseEventClickState, (long)click);
-                    try { Post(press); }
+                    try { Post(press, MacInputEvent.Press); }
                     finally { ReleaseMouse(point, click); }
                 }
                 break;
@@ -184,7 +217,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                 using var dragPress = new CGEvent(null, down, new CGPoint(window.X + last.X, window.Y + last.Y), button);
                 try
                 {
-                    Post(dragPress);
+                    Post(dragPress, MacInputEvent.Press);
                     foreach (var next in action.Path.Skip(1)) { await Move(next, drag, button); last = next; }
                 }
                 finally { ReleaseMouse(last); }
@@ -193,7 +226,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
             case "scroll":
                 await Move(new(action.X!.Value, action.Y!.Value));
                 await Guard(new(action.X.Value, action.Y.Value));
-                using (var scroll = new CGEvent(null, CGScrollEventUnit.Pixel, [(int)-action.ScrollY, (int)-action.ScrollX])) Post(scroll);
+                using (var scroll = new CGEvent(null, CGScrollEventUnit.Pixel, [(int)-action.ScrollY, (int)-action.ScrollX])) Post(scroll, MacInputEvent.Scroll);
                 break;
             case "type":
                 foreach (var chunk in (action.Text ?? "").EnumerateRunes())
@@ -202,7 +235,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                     using var press = new CGEvent(null, (ushort)0, true);
                     using var release = new CGEvent(null, (ushort)0, false);
                     press.SetUnicodeString(chunk.ToString()); release.SetUnicodeString(chunk.ToString());
-                    try { Post(press); } finally { Post(release); }
+                    try { Post(press, MacInputEvent.Press); } finally { Post(release, MacInputEvent.Release); }
                 }
                 break;
             case "keypress":
@@ -216,7 +249,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                         var code = MacDesktopKeys.Code(key);
                         flags |= Modifier(code);
                         using var press = new CGEvent(null, code, true) { Flags = flags };
-                        held.Add(code); Post(press);
+                        held.Add(code); Post(press, MacInputEvent.Press);
                     }
                 }
                 finally
@@ -224,7 +257,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
                     foreach (var code in held.AsEnumerable().Reverse())
                     {
                         flags &= ~Modifier(code);
-                        using var release = new CGEvent(null, code, false) { Flags = flags }; Post(release);
+                        using var release = new CGEvent(null, code, false) { Flags = flags }; Post(release, MacInputEvent.Release);
                     }
                 }
                 break;
@@ -237,7 +270,7 @@ public sealed class MacDesktopDriver(ILogger<MacDesktopDriver> logger) : IMacDes
 
     private sealed record Window(string Id, uint Pid, int Layer, CGRect Bounds);
     private static bool MatchesBounds(Window candidate, MacDesktopWindow window)
-        => candidate.Layer == 0 && candidate.Pid == window.ProcessId && candidate.Bounds.X == window.X && candidate.Bounds.Y == window.Y
+        => candidate.Layer >= 0 && candidate.Pid == window.ProcessId && candidate.Bounds.X == window.X && candidate.Bounds.Y == window.Y
             && Math.Ceiling(candidate.Bounds.Width) == window.Width && Math.Ceiling(candidate.Bounds.Height) == window.Height;
     private static List<Window> WindowInfo()
     {

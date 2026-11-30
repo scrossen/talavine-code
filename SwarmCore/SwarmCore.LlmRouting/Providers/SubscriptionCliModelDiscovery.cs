@@ -95,14 +95,17 @@ internal static class SubscriptionCliModelDiscovery
                 {
                     var id = prefix + ":" + name;
                     models.Add(id);
-                    if (protocol == SubscriptionCliCatalogProtocol.CodexAppServer
-                        && entry.TryGetProperty("supportedReasoningEfforts", out var efforts))
+                    if (protocol == SubscriptionCliCatalogProtocol.CodexAppServer)
                     {
                         // Only expose levels the installed CLI advertises AND our execution adapter translates.
                         var supported = ProviderPacks.ProviderPackCatalog.GetRequired(SubscriptionCliCatalog.CodexCliProvider).SubscriptionCli!.ReasoningEfforts;
-                        var levels = efforts.EnumerateArray().Select(e => e.GetProperty("reasoningEffort").GetString())
-                            .OfType<string>().Where(e => supported.Contains(e, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToArray();
-                        details.Add(new(id, null, true, null, null, null) { ReasoningEfforts = levels });
+                        var levels = entry.TryGetProperty("supportedReasoningEfforts", out var efforts) && efforts.ValueKind == JsonValueKind.Array
+                            ? efforts.EnumerateArray().Select(e => e.GetProperty("reasoningEffort").GetString())
+                                .OfType<string>().Where(e => supported.Contains(e, StringComparer.Ordinal)).Distinct(StringComparer.Ordinal).ToArray() : null;
+                        var modalities = entry.TryGetProperty("inputModalities", out var inputs) && inputs.ValueKind == JsonValueKind.Array && inputs.GetArrayLength() <= 8
+                            ? inputs.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)
+                                .Where(v => v is "text" or "image" or "audio").Distinct(StringComparer.Ordinal).ToArray() : null;
+                        details.Add(new(id, null, true, null, null, null) { ReasoningEfforts = levels, InputModalities = modalities });
                     }
                 }
             }

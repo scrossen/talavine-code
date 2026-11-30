@@ -144,6 +144,8 @@ public enum ToolExecutionProtocol { Conventional, ResponsesNativeAsyncSingleAgen
 public sealed record ChatToolUseRequest
 {
     public ComputerToolBinding? Computer { get; init; }
+    /// <summary>Require a qualified inert text-only adapter. No internal retries, arbitrary generation extensions or content retention.</summary>
+    public bool RequireInertTextTransport { get; init; }
     public bool DisableToolCalls { get; init; }
     public ProviderContextBinding? ContextBinding { get; init; }
     public bool IsContextCompaction { get; init; }
@@ -168,12 +170,16 @@ public sealed record ChatToolUseRequest
 /// </summary>
 public sealed record ChatUsage(int InputTokens, int OutputTokens)
 {
+    public bool Estimated { get; init; }
     /// <summary>Input tokens the provider served from its prompt cache (Anthropic cache reads, OpenAI/DeepSeek cached prompt tokens).</summary>
     public int CachedInputTokens { get; init; }
     /// <summary>Input tokens the provider wrote into its prompt cache on this call (Anthropic only); zero where unreported.</summary>
     public int CacheCreationInputTokens { get; init; }
     public int ReasoningTokens { get; init; }
 }
+
+/// <summary>Model identity observed by the adapter. A null value means the reply supplied no consistent identity.</summary>
+public sealed record ProviderModelIdentity(string? Model);
 
 /// <summary>
 /// Non-streaming response from a tool-use call.
@@ -211,8 +217,12 @@ public sealed record ChatToolUseResponse
     /// <summary>Provider that served the request.</summary>
     public required string Provider { get; init; }
 
-    /// <summary>Model that served the request.</summary>
+    /// <summary>Operational model used to route subsequent tool iterations.</summary>
     public required string Model { get; init; }
+    /// <summary>Adapters that distinguish their route from wire evidence supply this even when the reported ID is missing.</summary>
+    public ProviderModelIdentity? ModelIdentity { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ReportedModel => ModelIdentity is { } identity ? identity.Model : Model;
 
     /// <summary>Token usage if reported.</summary>
     public ChatUsage? Usage { get; init; }
@@ -229,6 +239,13 @@ public sealed record NativeAsyncToolReadyEvent(ToolUsePart Call) : ToolUseStream
 
 /// <summary>Incremental text chunk appended to the assistant message.</summary>
 public sealed record TextDeltaEvent(string Delta) : ToolUseStreamEvent;
+
+/// <summary>
+/// The current conventional model reply was rejected before any of its tool calls
+/// ran. Earlier transcript/tool results remain authoritative. The next terminal
+/// response replaces provisional text from this reply; this notice is not prose.
+/// </summary>
+public sealed record ModelRecoveryStartedEvent(string Message) : ToolUseStreamEvent;
 
 /// <summary>
 /// Incremental chain-of-thought chunk from a thinking-capable model

@@ -1,0 +1,134 @@
+@implements IDisposable
+
+<section class="chat-md chat-paged-markdown @Class" aria-label="Document reader" aria-busy="@_loading.ToString().ToLowerInvariant()">
+    @if (_pages.Count > 1)
+    {
+        <nav class="chat-paged-markdown__controls" aria-label="Document pages">
+            @if (_page > 0)
+            {
+                <button type="button" @onclick="() => ShowPageAsync(_page - 1)">Previous page</button>
+            }
+            <span role="status">Page @(_page + 1) of @_pages.Count</span>
+            @if (_page + 1 < _pages.Count)
+            {
+                <button type="button" @onclick="() => ShowPageAsync(_page + 1)">Next page</button>
+            }
+            <label>Go to page <input type="number" min="1" max="@_pages.Count" @bind="_requestedPage" /></label>
+            <button type="button" @onclick="GoAsync">Go</button>
+        </nav>
+        <p class="chat-paged-markdown__hint">The entire document is available across these pages.</p>
+    }
+    @if (_error is not null)
+    {
+        <p role="alert">@_error</p>
+    }
+    @if (_loading)
+    {
+        <p role="status">Opening page…</p>
+    }
+    else
+    {
+        <div @ref="_element" class="chat-paged-markdown__body">@((MarkupString)_html)</div>
+    }
+</section>
+
+@code {
+    [Inject] private IJSRuntime JS { get; set; } = default!;
+    [Parameter] public string? Markdown { get; set; }
+    [Parameter] public string? Class { get; set; }
+    [Parameter] public ChatMarkdownOptions? Options { get; set; }
+    [Parameter] public int PageCharacters { get; set; } = 24000;
+
+    private string? _source;
+    private ChatMarkdownOptions? _options;
+    private int _pageCharacters;
+    private IReadOnlyList<MarkdownPages.Page> _pages = [];
+    private int _page;
+    private int _requestedPage = 1;
+    private string _html = "";
+    private string? _error;
+    private bool _loading;
+    private bool _enhance;
+    private ElementReference _element;
+    private int _generation;
+    private bool _disposed;
+    private CancellationTokenSource? _renderCancellation;
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (ReferenceEquals(_source, Markdown) && Equals(_options, Options) && _pageCharacters == PageCharacters)
+            return Task.CompletedTask;
+        _source = Markdown;
+        _options = Options;
+        _pageCharacters = PageCharacters;
+        _pages = [];
+        return ShowPageAsync(0, rebuild: true);
+    }
+
+    private Task GoAsync()
+    {
+        if (_requestedPage < 1 || _requestedPage > _pages.Count)
+        {
+            _error = $"Choose a page from 1 to {_pages.Count}.";
+            return Task.CompletedTask;
+        }
+        return ShowPageAsync(_requestedPage - 1);
+    }
+
+    private async Task ShowPageAsync(int page, bool rebuild = false)
+    {
+        if (_disposed) return;
+        _renderCancellation?.Cancel();
+        _renderCancellation?.Dispose();
+        _renderCancellation = new();
+        var token = _renderCancellation.Token;
+        var generation = ++_generation;
+        var source = _source ?? "";
+        var options = _options;
+        var pageCharacters = _pageCharacters;
+        var pages = _pages;
+        _loading = true;
+        _error = null;
+        _html = "";
+        _page = page;
+        _requestedPage = page + 1;
+        try
+        {
+            // Neither indexing a large document nor Markdown/sanitizer work
+            // belongs on a host dispatcher. Only one bounded page reaches HTML.
+            var rendered = await Task.Run(() =>
+            {
+                if (rebuild) pages = MarkdownPages.Create(source, pageCharacters, token);
+                token.ThrowIfCancellationRequested();
+                var html = ChatMarkdown.ToHtml(pages[page].Read(source), options);
+                token.ThrowIfCancellationRequested();
+                return html;
+            }, token);
+            if (_disposed || generation != _generation) return;
+            _pages = pages;
+            _html = rendered;
+            _enhance = (options ?? ChatMarkdownOptions.Default).DecorateBlocks
+                && _html.Contains("<pre class=\"chat-code\">", StringComparison.Ordinal);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            if (!_disposed && generation == _generation) _loading = false;
+        }
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_enhance || _disposed) return;
+        _enhance = false;
+        await ChatJs.InvokeVoidAsync(JS, "enhanceCodeBlocks", _element);
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _generation++;
+        _renderCancellation?.Cancel();
+        _renderCancellation?.Dispose();
+    }
+}

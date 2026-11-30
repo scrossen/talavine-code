@@ -170,6 +170,8 @@ public sealed class SwarmCodeMemoryCapture(IServiceScopeFactory scopes, SwarmCod
             try
             {
                 using var scope = scopes.CreateScope();
+                using var budget = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(scope.ServiceProvider.GetService<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore>(), turn.ConversationId);
+                if (await SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.IsCappedAsync(_lifetime.Token).ConfigureAwait(false)) return;
                 var service = scope.ServiceProvider.GetRequiredService<PersonalMemoryService>();
                 var results = await service.CaptureTurnAsync(turn, _lifetime.Token).ConfigureAwait(false);
                 var dirty = results.Any(r => r.Captured && !r.Duplicate);
@@ -373,7 +375,7 @@ public sealed class SwarmCodeMemoryMaintenance(
 }
 
 /// <summary>Publishes the personal-memory and repository-memory tools to the capability catalog (API lanes).</summary>
-public sealed class SwarmCodeMemoryToolRegistration(IServiceProvider services) : IHostedService
+public sealed class SwarmCodeMemoryToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

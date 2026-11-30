@@ -14,7 +14,7 @@ public partial class App : Application
     {
         var window = new Window(new MainPage())
         {
-            Title = "Talavine Code",
+            Title = DesktopHost.ApplicationTitle,
             MinimumWidth = MainWindowMinimumWidth,
             MinimumHeight = MainWindowMinimumHeight,
         };
@@ -23,6 +23,37 @@ public partial class App : Application
             if (DesktopHost.GetServiceProvider()?.GetService(typeof(Services.MyAppsService)) is Services.MyAppsService apps)
                 await apps.Runtime.DisposeAsync();
         };
+        window.Created += (_, _) =>
+        {
+            if (window.Handler?.PlatformView is not { } native) return;
+            DesktopHost.WindowCreated?.Invoke(native);
+            if (native is Microsoft.UI.Xaml.Window desktopWindow) DrainDownloadsOnClose(desktopWindow);
+        };
         return window;
+    }
+
+    private static void DrainDownloadsOnClose(Microsoft.UI.Xaml.Window window)
+    {
+        var closing = false;
+        var drained = false;
+        window.AppWindow.Closing += (sender, args) =>
+        {
+            if (args.Cancel || drained) return;
+            args.Cancel = true;
+            if (closing) return;
+            closing = true;
+            _ = CloseAfterDownloadsAsync();
+        };
+
+        async Task CloseAfterDownloadsAsync()
+        {
+            await Services.DesktopPlatform.DrainDownloadsAsync().ConfigureAwait(false);
+            await Services.DesktopPlatform.DrainTaskPreviewsAsync().ConfigureAwait(false);
+            window.DispatcherQueue.TryEnqueue(() =>
+            {
+                drained = true;
+                window.Close();
+            });
+        }
     }
 }

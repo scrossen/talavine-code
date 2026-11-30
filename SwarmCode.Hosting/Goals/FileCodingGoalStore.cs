@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Agent.Continual;
 using SwarmCore.Coding.Goals;
+using SwarmCore.Abstractions.Storage;
 
 namespace SwarmCode.Hosting.Goals;
 
@@ -35,6 +36,8 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
     private readonly string _bodies = Path.GetFullPath(Path.Combine(paths.RootDirectory, "goals", "receipt-bodies"));
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     public bool SupportsRetainedVerificationCandidates => true;
+    public bool SupportsRemainingWorkContinuation => true;
+    internal SwarmCodeDataPaths DataPaths => paths;
 
     public Task<ContinualObjectiveSnapshot> CreateOrJoinAsync(ContinualObjectiveStart start, DateTimeOffset nowUtc, CancellationToken ct = default)
         => Access(async (document, store) =>
@@ -56,7 +59,10 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
     public Task<IReadOnlyList<ContinualObjectiveSnapshot>> GetDueAsync(DateTimeOffset nowUtc, int take, CancellationToken ct = default)
         => Access((_, store) => store.GetDueAsync(nowUtc, take, ct), false, ct);
     public Task<ContinualObjectiveLease?> TryClaimAsync(Guid id, long expectedVersion, string ownerId, DateTimeOffset nowUtc, DateTimeOffset leaseExpiresAtUtc, CancellationToken ct = default)
-        => Access((_, store) => store.TryClaimAsync(id, expectedVersion, ownerId, nowUtc, leaseExpiresAtUtc, ct), true, ct);
+        => Access((document, store) => document.Rows.FirstOrDefault(row => row.Id == id) is { } row
+            && CodingGoalTransferPolicy.Ownership(row)?.State == "Staged"
+                ? Task.FromResult<ContinualObjectiveLease?>(null)
+                : store.TryClaimAsync(id, expectedVersion, ownerId, nowUtc, leaseExpiresAtUtc, ct), true, ct);
     public Task<bool> HeartbeatAsync(Guid id, string leaseToken, DateTimeOffset nowUtc, DateTimeOffset leaseExpiresAtUtc, CancellationToken ct = default)
         => Access((_, store) => store.HeartbeatAsync(id, leaseToken, nowUtc, leaseExpiresAtUtc, ct), true, ct);
     public Task<bool> UpsertReceiptAsync(Guid id, string leaseToken, ContinualToolReceipt receipt, CancellationToken ct = default)
@@ -82,6 +88,8 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             // be consumed and audited before completion can commit. Protected mission verification
             // retains its existing authority and evidence contract.
             var current = document.Rows.FirstOrDefault(row => row.Id == id);
+            string? emailPayload = null;
+            if (current is not null) transition = EmailWaitTransition(current, transition, out emailPayload);
             if (transition.Status == ContinualObjectiveStatus.Completed && current is { Mission: null }
                 && current.PartitionKey == CodingGoalOrchestrator.Partition
                 && !FileGoalMailbox.CanComplete(paths, current, transition.LastOutput))
@@ -94,10 +102,18 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
                 }, ct).ConfigureAwait(false);
                 // The requested completion did not commit. The processor's existing reread observes
                 // the durable continuation instead of a stale active lease or false success event.
+                document.Rows = store.SnapshotAll().ToList();
                 return false;
             }
-            return await store.ApplyTransitionAsync(id, leaseToken, transition, ct).ConfigureAwait(false);
-        }, true, ct);
+            var applied = await store.ApplyTransitionAsync(id, leaseToken, transition, ct).ConfigureAwait(false);
+            document.Rows = store.SnapshotAll().ToList();
+            if (applied && emailPayload is not null)
+            {
+                var index = document.Rows.FindIndex(row => row.Id == id);
+                document.Rows[index] = document.Rows[index] with { ExecutorPayloadJson = emailPayload };
+            }
+            return applied;
+        }, true, ct, replaceRows: false);
     public Task<bool> SaveVerificationCandidateAsync(Guid id, string leaseToken, string output, DateTimeOffset atUtc, CancellationToken ct = default)
         => Access((_, store) => store.SaveVerificationCandidateAsync(id, leaseToken, output, atUtc, ct), true, ct);
     public Task<bool> TryStopAsync(Guid id, long expectedVersion, string reason, DateTimeOffset nowUtc, CancellationToken ct = default)
@@ -113,11 +129,23 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             // Own one payload field under the same checked inventory mutation. Preserve references,
             // instruction chronology, and fields written by newer hosts.
             var payload = ReadPayloadObject(row);
+            payload.Remove(nameof(CodingGoalPayload.HostSuspension));
             payload[nameof(CodingGoalPayload.LastUserControl)] = JsonSerializer.SerializeToNode(
                 new CodingGoalUserControl(row.Id, control, now, row.Version + 1, row.Status, status));
+            payload.Remove(nameof(CodingGoalPayload.RepairBlocker));
+            payload.Remove(nameof(CodingGoalPayload.RepairContinuation));
+            payload[nameof(CodingGoalPayload.RepairObservationAfterAttempt)] = row.AttemptCount;
+            // Explicit control changes task authority. Ordinary Code checkpoints must be
+            // replaced by fresh focused proof; strict mission/correction provenance stays held.
+            var retireCheckpoint = row.Mission is null && row.PartitionKey == CodingGoalOrchestrator.Partition
+                && row.ExecutorKey == CodingGoalOrchestrator.ExecutorKey
+                && row.VerificationCandidate is { Provenance: "execution-checkpoint" } checkpoint
+                && !ContinualVerificationCandidatePolicy.HasCorrectionFields(checkpoint);
             return row with
             {
                 Status = status, ExecutorPayloadJson = payload.ToJsonString(),
+                VerificationCandidate = retireCheckpoint ? null : row.VerificationCandidate,
+                VerificationCandidatePending = !retireCheckpoint && row.VerificationCandidatePending,
                 NextAttemptAtUtc = control == CodingGoalControl.Resume ? now : null,
                 ContinuationFeedback = control == CodingGoalControl.Resume
                     ? row.ContinuationFeedback == "Paused by the user." ? null : row.ContinuationFeedback
@@ -127,6 +155,31 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             };
         }, ct);
 
+    public Task<bool> TryParkForRepairAsync(Guid id, long expectedVersion, SwarmCore.Coding.SelfImprovement.CodingBlocker blocker,
+        DateTimeOffset now, CancellationToken ct = default)
+        => Mutate(id, expectedVersion, row =>
+        {
+            if (row.Status != ContinualObjectiveStatus.RetryScheduled || row.LeaseToken is not null || row.LeaseExpiresAtUtc > now
+                || row.Mission is not null || row.PartitionKey != CodingGoalOrchestrator.Partition || row.PausedByParentId is not null
+                || row.ExternalDependency is not null || row.TargetClarification is not null || row.ConstraintConflict is not null
+                || row.IntegrationConflict is not null || row.VerificationCandidatePending || row.CompletionVerificationPending
+                || row.VerificationCandidate is not null && (row.VerificationCandidate.Provenance != "execution-checkpoint"
+                    || ContinualVerificationCandidatePolicy.HasCorrectionFields(row.VerificationCandidate)
+                    || !ContinualVerificationCandidatePolicy.Matches(row, row.LastOutput ?? string.Empty))
+                || CodingGoalPayload.Read(row).RepairContinuation is not null
+                || blocker.GoalId != row.Id || blocker.WorkIntentDigest != SwarmCore.Coding.SelfImprovement.GoalRepairLink.Intent(row, true)) return null;
+            var observed = SwarmCore.Coding.SelfImprovement.CodingBlockerPolicy.FromReceipts(row, now);
+            if (observed is null || !observed.Repairable || observed.Kind != blocker.Kind || observed.Component != blocker.Component
+                || observed.EvidenceId != blocker.EvidenceId || !observed.ToolCallIds.SequenceEqual(blocker.ToolCallIds)) return null;
+            var payload = ReadPayloadObject(row);
+            payload[nameof(CodingGoalPayload.RepairBlocker)] = JsonSerializer.SerializeToNode(blocker with
+                { RetiredVerificationCandidate = row.VerificationCandidate });
+            return row with { Status = ContinualObjectiveStatus.Uncertain, LastFailure = "A repeatable harness blocker is awaiting verified repair.",
+                ContinuationFeedback = "A repairable blocker was saved. Repair capture and verification are pending. Saved actions must not be repeated.",
+                NextAttemptAtUtc = null, ExecutorPayloadJson = payload.ToJsonString(), VerificationCandidate = null,
+                UpdatedAtUtc = now, Version = row.Version + 1 };
+        }, ct, requireCurrentGoal: true);
+
     public Task<bool> TryResumeAfterRepairAsync(SwarmCore.Coding.SelfImprovement.GoalRepairLink baseline,
         string repairItemId, string installedFixEvidence, DateTimeOffset now, CancellationToken ct = default)
         => Mutate(baseline.GoalId, baseline.GoalVersion, row =>
@@ -134,6 +187,7 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             if (!SwarmCore.Coding.SelfImprovement.JsonFileSelfImprovementBacklog.IsValidId(repairItemId)
                 || string.IsNullOrWhiteSpace(installedFixEvidence) || !baseline.CanResume(row, now)) return null;
             var payload = ReadPayloadObject(row);
+            payload.Remove(nameof(CodingGoalPayload.RepairBlocker));
             payload[nameof(CodingGoalPayload.RepairContinuation)] = JsonSerializer.SerializeToNode(
                 new CodingGoalRepairContinuation(repairItemId, row.Version + 1, baseline.IntentDigest));
             return row with
@@ -146,7 +200,7 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
                     + installedFixEvidence,
                 UpdatedAtUtc = now, CurrentToolName = null, Version = row.Version + 1,
             };
-        }, ct);
+        }, ct, requireCurrentGoal: true);
 
     public Task<bool> ReconcileAsync(Guid id, string leaseToken, string evidence, DateTimeOffset now, CancellationToken ct = default)
         => Access((document, _) =>
@@ -201,6 +255,99 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             return Task.FromResult(true);
         }, true, ct, replaceRows: false);
 
+    public Task<bool> ConfirmReviewedReceiptsAsync(Guid id, long expectedVersion,
+        IReadOnlyList<CodingGoalReviewedReceiptTarget> targets, string? note, DateTimeOffset now,
+        CancellationToken ct = default)
+        => Access((document, _) =>
+        {
+            if (targets is null || targets.Count == 0) return Task.FromResult(false);
+            var index = document.Rows.FindIndex(row => row.Id == id);
+            if (index < 0) return Task.FromResult(false);
+            var row = document.Rows[index];
+            var checkedAt = _time.GetUtcNow();
+            if (row.Version != expectedVersion || row.Mission is not null
+                || row.Status != ContinualObjectiveStatus.Uncertain
+                || (row.LeaseToken is not null && row.LeaseExpiresAtUtc > checkedAt)
+                || now > checkedAt)
+                return Task.FromResult(false);
+
+            var unique = targets.DistinctBy(t => (t.Attempt, t.ToolCallId)).ToArray();
+            if (unique.Length != targets.Count) return Task.FromResult(false);
+
+            var matched = new Dictionary<(int Attempt, string ToolCallId), (ContinualToolReceipt Receipt, string Fingerprint)>();
+            foreach (var target in unique)
+            {
+                var receipt = row.Receipts.SingleOrDefault(r => r.Attempt == target.Attempt && r.ToolCallId == target.ToolCallId);
+                if (receipt is null || receipt.ObjectiveId != id
+                    || !ContinualReceiptResolutionPolicy.NeedsInspection(receipt, row.Receipts))
+                    return Task.FromResult(false);
+                var fp = ContinualReceiptResolutionPolicy.Fingerprint(receipt);
+                if (!string.Equals(fp, target.ReceiptSha256, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult(false);
+                matched[(target.Attempt, target.ToolCallId)] = (receipt, fp);
+            }
+
+            var sanitizer = new CredentialScrubbingContinualObjectiveTextSanitizer();
+            var cleanNote = sanitizer.Sanitize(note, 500);
+            var evidenceText = string.IsNullOrWhiteSpace(cleanNote)
+                ? "Owner reviewed the unresolved prior actions and confirmed continuation without replaying them."
+                : $"Owner reviewed the unresolved prior actions and confirmed continuation without replaying them. Note: {cleanNote}";
+
+            var verifiedAt = checkedAt;
+            foreach (var item in matched.Values)
+            {
+                var completed = item.Receipt.CompletedAtUtc ?? item.Receipt.StartedAtUtc;
+                if (verifiedAt < completed) verifiedAt = completed;
+            }
+
+            var observationSequence = row.LastEventSequence + 1;
+            var observation = new ContinualToolReceipt(id, row.AttemptCount, observationSequence,
+                "human-review-" + Guid.NewGuid().ToString("N"), "host.human-outcome-review",
+                ContinualToolReceiptState.Completed, ContinualSideEffectClass.ReadOnly,
+                JsonSerializer.Serialize(unique, Json), evidenceText, false, verifiedAt, verifiedAt)
+            {
+                WasDispatched = true,
+                LocalProcessCompleted = true,
+            };
+            var observationFp = ContinualReceiptResolutionPolicy.Fingerprint(observation);
+            var binding = new ContinualReceiptObservationBinding(observation.Attempt, observation.ToolCallId, observationFp);
+
+            var updatedReceipts = row.Receipts.Select(prior =>
+            {
+                if (!matched.TryGetValue((prior.Attempt, prior.ToolCallId), out var item)) return prior;
+                var proof = new ContinualReceiptResolution(id, prior.Attempt, prior.ToolCallId, item.Fingerprint,
+                    ContinualReceiptResolutionOutcome.KnownOutcome, "swarmcore.coding.human-reviewed-outcome/v1",
+                    evidenceText, [binding], verifiedAt);
+                return prior with { HostResolution = proof };
+            }).Append(observation).ToArray();
+
+            foreach (var key in matched.Keys)
+            {
+                var resolved = updatedReceipts.Single(r => r.Attempt == key.Attempt && r.ToolCallId == key.ToolCallId);
+                if (!ContinualReceiptResolutionPolicy.IsResolved(resolved, updatedReceipts))
+                    return Task.FromResult(false);
+            }
+
+            var stillNeedsInspection = updatedReceipts.Any(r => ContinualReceiptResolutionPolicy.NeedsInspection(r, updatedReceipts));
+            document.Rows[index] = row with
+            {
+                Receipts = updatedReceipts,
+                LastEventSequence = observationSequence,
+                Status = stillNeedsInspection ? ContinualObjectiveStatus.Uncertain : ContinualObjectiveStatus.Paused,
+                LastFailure = stillNeedsInspection ? row.LastFailure : null,
+                ConsecutiveNoProgress = 0,
+                NextAttemptAtUtc = null,
+                LeaseOwner = null,
+                LeaseToken = null,
+                LeaseExpiresAtUtc = null,
+                CurrentToolName = null,
+                Version = row.Version + 1,
+                UpdatedAtUtc = now,
+                LastProgressAtUtc = now,
+            };
+            return Task.FromResult(true);
+        }, true, ct, replaceRows: false);
+
     public Task<bool> UpdateAsync(Guid id, long expectedVersion, string objective, DateTimeOffset now, CancellationToken ct = default,
         IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment>? attachments = null)
     {
@@ -209,9 +356,16 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
         {
             if (ContinualObjectiveStateMachine.IsTerminal(row.Status)) return null;
             var payload = ReadPayloadObject(row);
+            if (objective != row.ObjectiveText)
+                payload[nameof(CodingGoalPayload.InstructionHistory)] = JsonSerializer.SerializeToNode(
+                    SwarmCore.Agent.Runtime.AgentInstructionRevisionPolicy.Retain(CodingGoalPayload.Read(row).InstructionHistory, row.ObjectiveText, now));
             if (attachments is not null)
                 payload[nameof(CodingGoalPayload.Attachments)] = JsonSerializer.SerializeToNode(attachments);
             payload[nameof(CodingGoalPayload.AuthorityUpdatedAtUtc)] = JsonSerializer.SerializeToNode(now);
+            payload.Remove(nameof(CodingGoalPayload.HostSuspension));
+            payload.Remove(nameof(CodingGoalPayload.RepairBlocker));
+            payload.Remove(nameof(CodingGoalPayload.RepairContinuation));
+            payload[nameof(CodingGoalPayload.RepairObservationAfterAttempt)] = row.AttemptCount;
             payload[nameof(CodingGoalPayload.AuthorityAfterMessageCount)] = FileGoalMailbox.InstructionCount(paths, id);
             return row with
             {
@@ -240,23 +394,34 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
             LeaseExpiresAtUtc = null, CurrentToolName = null, Version = row.Version + 1,
         }, ct);
 
+    public Task<Guid[]> GetConversationGoalIdsAsync(string conversationId, CancellationToken ct = default)
+        => Access((document, _) => Task.FromResult(document.Rows.Where(r => r.ConversationId == conversationId).Select(r => r.Id).ToArray()), false, ct);
+
     public async Task DeleteConversationAsync(string conversationId, CancellationToken ct = default)
     {
         StorageIds.Validate(conversationId);
         await Access((document, _) =>
         {
+            var ids = document.Rows.Where(row => row.ConversationId == conversationId).Select(row => row.Id.ToString("N") + "/").ToArray();
             document.Rows.RemoveAll(row => row.ConversationId == conversationId);
+            foreach (var key in document.Bodies.Keys.Where(key => ids.Any(id => key.StartsWith(id, StringComparison.Ordinal))).ToArray()) document.Bodies.Remove(key);
             if (!document.DeletedConversations.Contains(conversationId, StringComparer.Ordinal)) document.DeletedConversations.Add(conversationId);
             return Task.FromResult(true);
         }, true, ct, replaceRows: false).ConfigureAwait(false);
     }
 
-    private Task<bool> Mutate(Guid id, long expectedVersion, Func<ContinualObjectiveSnapshot, ContinualObjectiveSnapshot?> mutation, CancellationToken ct)
+    private Task<bool> Mutate(Guid id, long expectedVersion, Func<ContinualObjectiveSnapshot, ContinualObjectiveSnapshot?> mutation, CancellationToken ct, bool requireCurrentGoal = false)
         => Access((document, _) =>
         {
             var index = document.Rows.FindIndex(row => row.Id == id);
             if (index < 0 || document.Rows[index].Version != expectedVersion) return Task.FromResult(false);
-            var replacement = mutation(document.Rows[index]);
+            var current = document.Rows[index];
+            // Only the trusted handoff commit may release a staged execution transfer. A
+            // delayed UI edit/resume must not bypass source relinquishment or closure proof.
+            if (CodingGoalTransferPolicy.Ownership(current)?.State == "Staged") return Task.FromResult(false);
+            if (requireCurrentGoal && document.Rows.Where(row => row.ConversationId == current.ConversationId && row.PartitionKey == current.PartitionKey)
+                .OrderByDescending(row => row.CreatedAtUtc).ThenByDescending(row => row.UpdatedAtUtc).FirstOrDefault()?.Id != id) return Task.FromResult(false);
+            var replacement = mutation(current);
             if (replacement is null) return Task.FromResult(false);
             document.Rows[index] = replacement;
             return Task.FromResult(true);
@@ -265,6 +430,21 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
     /// <summary>Mailbox mutations share goal deletion/control's cross-process serialization boundary.</summary>
     internal Task<T> WithGoalsAsync<T>(Func<IReadOnlyList<ContinualObjectiveSnapshot>, Task<T>> action,
         CancellationToken ct = default) => Access((document, _) => action(document.Rows), false, ct);
+
+    /// <summary>Host-only cross-store commit after external proof. Holds the canonical goal read baseline
+    /// while committing ONLY another local store; the callback must never perform network/model work
+    /// or re-enter this goal store. No goal field, receipt or lease is changed.</summary>
+    public Task<T> WithUnchangedSnapshotAsync<T>(Guid id, long expectedVersion,
+        Func<ContinualObjectiveSnapshot, Task<T>> localCommit, CancellationToken ct = default)
+        => Access((document, _) =>
+        {
+            var current = document.Rows.SingleOrDefault(row => row.Id == id);
+            if (current is null || current.Version != expectedVersion)
+                throw new InvalidOperationException("The saved worker changed or was removed. Refresh before checking its result.");
+            if (FileGoalMailbox.HasPending(paths, id) || !FileGoalMailbox.HasOnlyInitialInstructionSource(paths, current))
+                throw new InvalidOperationException("The saved worker has pending human input. Open its conversation before checking completion.");
+            return localCommit(current);
+        }, false, ct);
 
     private async Task<T> Access<T>(Func<Document, InMemoryContinualObjectiveStore, Task<T>> operation, bool write, CancellationToken ct, bool replaceRows = true)
     {
@@ -320,7 +500,10 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
         if (!File.Exists(_path)) return new Document();
         var stamp = ReadStamp(_path);
         if (stamp is not null && Cache.TryGetValue(_path, out var cached) && cached.Stamp == stamp) return cached.Document.Clone();
-        var document = JsonSerializer.Deserialize<Document>(await File.ReadAllTextAsync(_path, ct).ConfigureAwait(false), Json)
+        await using var input = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            4096, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var reader = new StreamReader(input, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        var document = JsonSerializer.Deserialize<Document>(await reader.ReadToEndAsync(ct).ConfigureAwait(false), Json)
             ?? throw new InvalidDataException("The saved goal inventory is unreadable.");
         Rehydrate(document);
         if (stamp is not null && document.Stamp == stamp) Cache[_path] = new CachedDocument(stamp, document.Clone());
@@ -332,7 +515,7 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
     {
         var head = new byte[96];
         int read;
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) read = stream.Read(head, 0, head.Length);
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) read = stream.Read(head, 0, head.Length);
         var match = StampPattern().Match(Encoding.UTF8.GetString(head, 0, read));
         return match.Success ? match.Groups[1].Value : null;
     }
@@ -360,7 +543,7 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
                 foreach (var pair in ScanLog(log))
                     if (pair.Key.StartsWith(prefix, StringComparison.Ordinal)) document.Bodies[pair.Key] = pair.Value;
             }
-            using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var receipts = row.Receipts.ToArray();
             var changed = false;
             Dictionary<(string Key, string Sha256), BodyReference>? scanned = null;
@@ -424,7 +607,25 @@ public sealed partial class FileCodingGoalStore(SwarmCodeDataPaths paths, TimePr
                 await JsonSerializer.SerializeAsync(stream, persisted, Json, ct).ConfigureAwait(false);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temporary, _path, overwrite: true);
+            // Only retry publication of these already-flushed bytes. The existing cross-process
+            // store lock remains held: no row mutation, body append or external tool is replayed.
+            await Task.Run(() => TransientFileLock.Retry(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                // MoveFileEx replacement can deny an open Windows destination even when its
+                // readers share Delete. ReplaceFile supports those cooperative readers.
+                if (OperatingSystem.IsWindows() && File.Exists(_path))
+                    File.Replace(temporary, _path, destinationBackupFileName: null);
+                else
+                    File.Move(temporary, _path, overwrite: !OperatingSystem.IsWindows());
+            }, accessDeniedIsTransient: true, canRetry: () =>
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!File.Exists(temporary)) return false;
+                logger?.LogDebug(new EventId(487, "GoalInventoryPublicationRetry"),
+                    "Goal inventory publication is briefly busy; retrying the same checked write.");
+                return true;
+            }), ct).ConfigureAwait(false);
             document.Dirty = false;
             document.SavedRows = document.Rows.ToArray();
             document.SavedDeleted = document.DeletedConversations.Count;

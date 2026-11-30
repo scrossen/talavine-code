@@ -87,6 +87,7 @@ public static class AgentTeamPrompts
         {
             text.AppendLine();
             text.Append("## ").Append(agent.Title).Append(" (").Append(agent.Id).Append(", ").Append(agent.State.ToString().ToLowerInvariant()).AppendLine(")");
+            if (agent.Handoff is { } handoff) text.Append("Report receipt: ").AppendLine(handoff.Id);
             if (!string.IsNullOrWhiteSpace(agent.Error)) text.Append("Error: ").AppendLine(agent.Error);
             if (!string.IsNullOrWhiteSpace(agent.RoutingNote)) text.Append("Model selection: ").AppendLine(agent.RoutingNote);
             if (agent.Worktree is { } wt) text.AppendLine(WorktreeLine(wt));

@@ -1,0 +1,44 @@
+@namespace SwarmCode.App.Components.Shared
+@using SwarmCore.Coding.Agents
+@using SwarmCore.Coding.Observability
+@using SwarmCode.App.Services
+<article class="sc-card sc-agent-detail" @key="Agent.Id">
+    <div class="sc-observe-eyebrow">Agent details</div>
+    <h2>@GoalProgressView.Text(Agent.Title, 160)</h2><span class="sc-chip">@TeamMapView.Status(Agent)</span>
+    @if (Agent.State == AgentState.Idle) { <p class="sc-muted">This turn finished; the goal may still need more work.</p> }
+    @if (Agent.RuntimeStatus is { NeedsInputCount: > 0 } needs)
+    { <h3>Needs your input</h3><p>@GoalProgressView.Text(needs.NeedsInputReason, 600)</p> }
+    else if (Agent.State == AgentState.Running && Agent.RuntimeStatus?.Activity == AgentActivity.Working)
+    { <h3>Current work</h3><p>@GoalProgressView.Text(Agent.Activity, 600)</p> }
+    <details class="sc-agent-detail__section"><summary>Assignment</summary><p class="sc-observe-prose">@GoalProgressView.Text(Agent.Task, 4000)</p></details>
+    <details class="sc-agent-detail__section"><summary>Agent information</summary><dl class="sc-observe-facts">
+        <dt>Parent</dt><dd><a href="@AppNavigation.SessionUrl(Agent.ParentId)">@GoalProgressView.Text(Titles.GetValueOrDefault(Agent.ParentId, "Open parent conversation"), 160)</a></dd>
+        <dt>Model at start</dt><dd>@(Agent.Model ?? "Not recorded")</dd>
+        <dt>Recorded steps</dt><dd>@Agent.ToolCalls</dd>
+        <dt>Last updated</dt><dd>@AppNavigation.FullTime(Agent.UpdatedUtc)</dd>
+        <dt>Runtime observation</dt><dd>@(Agent.RuntimeStatus?.ObservedUtc is { } observed ? AppNavigation.FullTime(observed) : "No current observation")</dd>
+        @if (Agent.Worktree is { } worktree) { <dt>Work branch</dt><dd>@worktree.Branch</dd> }
+    </dl></details>
+    @if (Agent.Handoff is { } handoff)
+    {
+        <h3>Report delivery</h3><p><span class="sc-chip">@handoff.State</span> @handoff.Attempts delivery attempts</p>
+        <p>@GoalProgressView.Text(handoff.Attention ?? handoff.Reason, 600)</p>
+    }
+    @if (Agent.Error is { Length: > 0 } error) { <div class="sc-notice sc-notice--error">@GoalProgressView.Text(error, 800)</div> }
+    <details class="sc-agent-detail__section"><summary>Model history</summary>
+    <p class="sc-muted">Starting choice and the latest 12 route observations in this host are separate. After restart, only the saved last route may be available. This is not token or cost accounting. A locally running CLI can use a cloud model.</p>
+    @if (Agent.RuntimeStatus?.ModelRoutes is { Count: > 0 } routes)
+    { <ol class="sc-model-history">@foreach (var route in routes.Reverse()) { <li><strong>@GoalProgressView.Text(route.Model, 160)</strong><span>@GoalProgressView.Text(route.Provider ?? route.Lane, 80) · @TeamMapView.LocationLabel(route.Location)</span><span class="sc-muted">@route.Origin · @AppNavigation.FullTime(route.ObservedUtc)</span>@if (route.Model.Contains(":default", StringComparison.OrdinalIgnoreCase)) { <span class="sc-muted">Default selector; backend model not confirmed.</span> }</li> }</ol> }
+    else { <p>No fresh runtime route observation. The saved starting model is shown above.</p> }
+    </details>
+    <details class="sc-agent-detail__section"><summary>Saved result</summary>
+    <p class="sc-observe-prose">@(string.IsNullOrWhiteSpace(Agent.Result) ? "No saved answer yet." : GoalProgressView.Text(Agent.Result, 6000))</p>
+    </details>
+    <div class="sc-row"><a class="sc-btn sc-btn--primary" href="@AppNavigation.SessionUrl(Agent.Id)">Open conversation</a>
+    @if (!Agent.IsTerminal) { <button type="button" class="sc-btn" @onclick="() => Stop.InvokeAsync(Agent.Id)">Stop agent</button> }</div>
+</article>
+@code {
+    [Parameter, EditorRequired] public AgentRecord Agent { get; set; } = null!;
+    [Parameter] public IReadOnlyDictionary<string, string> Titles { get; set; } = new Dictionary<string, string>();
+    [Parameter] public EventCallback<string> Stop { get; set; }
+}

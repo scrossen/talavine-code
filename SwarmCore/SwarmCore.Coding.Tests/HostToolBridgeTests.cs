@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
@@ -7,17 +8,39 @@ using SwarmCore.Coding.Native;
 using SwarmCore.Coding.Planning;
 using SwarmCore.Coding.Computer;
 using SwarmCore.Coding.SelfImprovement;
+using SwarmCore.Missions;
 using Talavine.TestSupport;
 using Xunit;
 
 namespace SwarmCore.Coding.Tests;
 
-public class HostToolBridgeTests
+public partial class HostToolBridgeTests
 {
     public sealed record EchoInput(string Text = "");
     public sealed record EchoOutput(string Text, string? Owner);
     public sealed record ShotOutput(string Text, [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyList<ImagePart> Images) : IToolResultImages;
     public sealed record FailOutput(bool Success, string Error);
+    private sealed record ObservationOutput(bool Success, bool ReadCompleted) :
+        SwarmCore.Abstractions.Tools.IToolDispatchEvidence, SwarmCore.Abstractions.Tools.IToolReadEvidence
+    { public bool NoPhysicalAction => true; }
+
+    [Theory]
+    [InlineData(ToolSideEffect.ReadOnly, true, true, true)]
+    [InlineData(ToolSideEffect.ReadOnly, true, false, false)]
+    [InlineData(ToolSideEffect.ReadOnly, false, true, false)]
+    [InlineData(ToolSideEffect.ExternalSend, true, true, false)]
+    public async Task Completed_observations_are_executed_without_claiming_unsent_actions(
+        ToolSideEffect effect, bool success, bool observed, bool executed)
+    {
+        var tool = ToolDescriptor.Create<EchoInput, ObservationOutput>("desktop.inspect-test", "test", "Read the screen",
+            ToolCostClass.Trivial, effect, (_, _) => Task.FromResult(new ObservationOutput(success, observed)));
+        var host = new FakeHost(Tools(tool));
+        host.Running["root"] = HostToolProfile.Full;
+        await using var broker = new HostToolBridgeBroker(host);
+        var result = await broker.CallAsync("root", "desktop_inspect_test", Args(new { }), default);
+        Assert.Equal(!success, result.IsError);
+        Assert.Equal(executed, result.WasDispatched);
+    }
 
     /// <summary>A host with a fixed tool list, scripted admission and guard, and a record of ambient calls.</summary>
     private sealed class FakeHost(IReadOnlyList<ToolDescriptor> tools) : IHostToolBridgeHost, IHostToolBridgeAttemptHost
@@ -168,6 +191,30 @@ public class HostToolBridgeTests
         Assert.Equal("InvalidOperationException: no such app", generic.Text);
     }
 
+    [Theory]
+    [InlineData(0, "abcd", true)]
+    [InlineData(int.MaxValue, "abcdef", false)]
+    public async Task File_reads_normalize_byte_limits_through_the_native_bridge(int maxBytes, string content, bool truncated)
+    {
+        using var root = TestTempDirectory.Create("read-file-bridge");
+        byte[] bytes = [.. "abcdef"u8];
+        await File.WriteAllBytesAsync(Path.Combine(root.Path, "file.txt"), bytes);
+        var sandbox = new SandboxPathResolver(Options.Create(new SandboxOptions { Root = root.Path }));
+        var host = new FakeHost([new ReadFileTool(sandbox).Descriptor]);
+        host.Running["root"] = HostToolProfile.Full;
+        await using var broker = new HostToolBridgeBroker(host);
+        var proxy = new HostToolBridgeProxy(broker.GetEndpoint(), "root", "test-attempt");
+
+        var result = await proxy.CallAsync("fs_read_file", Args(new { path = "file.txt", maxBytes }), default);
+
+        Assert.False(result.IsError, result.Text);
+        var read = JsonSerializer.Deserialize<ReadFileTool.Output>(result.Text, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(content, read.Content);
+        Assert.Equal(bytes.Length, read.ByteCount);
+        Assert.Equal(truncated, read.Truncated);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)), read.Sha256);
+    }
+
     [Fact]
     public async Task Chrome_setup_reaches_the_native_client_without_becoming_a_product_defect()
     {
@@ -297,6 +344,37 @@ public class HostToolBridgeTests
         }
         Assert.Null(await broker.ListAsync("conv", default));
         Assert.Null(AsyncLocalCurrentTurnContextAccessor.Ambient);
+    }
+
+    [Fact]
+    public async Task Repeated_failing_bridged_calls_are_blocked_like_an_api_lane()
+    {
+        // browser.open failing the same way on the same URL, over and over: the exact shape of the
+        // reported defect (a native lane's tool never gets stopped because the guard never sees its history).
+        var attempts = 0;
+        var unstable = ToolDescriptor.Create<EchoInput, EchoOutput>("browser.open", "test", "Open", ToolCostClass.External, ToolSideEffect.ExternalSend,
+            (EchoInput _, CancellationToken _) =>
+            {
+                attempts++;
+                throw new InvalidOperationException("Could not connect to your Chrome.");
+            });
+        var guard = new SwarmCore.Coding.Routing.RepeatedToolCallGuard(
+            Microsoft.Extensions.Options.Options.Create(new SwarmCore.Coding.CodingOptions { RepeatedCallLimit = 3 }));
+        var host = new FakeHost(Tools(unstable)) { Guard = request => guard.InspectAsync(request).GetAwaiter().GetResult() };
+        host.Running["root"] = HostToolProfile.Full;
+        await using var broker = new HostToolBridgeBroker(host);
+        // The scope a native lane runner holds for its whole attempt (CodexNativeLaneRunner and friends call
+        // this once per launch); without it the bridge has nowhere to keep a transcript for the guard to read.
+        using var attempt = SwarmCore.Coding.Native.NativeHostReceiptJournal.Begin("root", "test-attempt");
+
+        for (var i = 0; i < 3; i++)
+            Assert.True((await broker.CallAsync("root", "browser_open", Args(new { text = "same-url" }), default, "test-attempt")).IsError);
+        Assert.Equal(3, attempts); // each of the first three calls really ran the (failing) tool
+
+        var blocked = await broker.CallAsync("root", "browser_open", Args(new { text = "same-url" }), default, "test-attempt");
+        Assert.True(blocked.IsError);
+        Assert.Contains("repeated identical call", blocked.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(3, attempts); // the guard stopped the fourth call before it ever reached the tool
     }
 
     private sealed class FakeResolver(IReadOnlyList<ToolDescriptor> tools, Action onResolve) : IProfileResolver

@@ -42,7 +42,7 @@ internal sealed class BridgedWorkspace : IAsyncDisposable
         };
         foreach (var (key, value) in overrides ?? new Dictionary<string, string?>()) settings[key] = value;
         // With a bridge configured the coding options post-configure the bridge endpoint: composition must finish promptly.
-        var workspace = await Task.Run(() => WorkspaceHost.CreateAsync(new SwarmCodeHostOptions
+        var options = new SwarmCodeHostOptions
         {
             RepositoryRoot = repo,
             DataPaths = paths,
@@ -52,7 +52,15 @@ internal sealed class BridgedWorkspace : IAsyncDisposable
                 services.AddSingleton<IOsKeyStore>(new EncryptedTestKeyStore());
                 configure?.Invoke(services);
             },
-        })).WaitAsync(TimeSpan.FromSeconds(60));
+        };
+        var workspace = await Task.Run(async () =>
+        {
+            // These fixtures exercise the authenticated bridge, with all models supplied by the fixture.
+            // Scanning machine listeners can send metadata probes into a different concurrent test's app.
+            var host = await WorkspaceHost.PrepareAsync(options, null, default, discoverModels: false);
+            try { await host.StartAsync(default); return host; }
+            catch { await host.DisposeAsync(); throw; }
+        }).WaitAsync(TimeSpan.FromSeconds(60));
         return new BridgedWorkspace(workspace, repo);
     }
 

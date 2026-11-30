@@ -3,7 +3,7 @@ namespace SwarmCode.App.Design;
 
 internal static class TalavineCodeDesign
 {
-    internal const string Version = "1.0.16";
+    internal const string Version = "1.0.34";
     internal const double FontBody = 14;
     internal const double FontSmall = 12;
     internal const double FontMeta = 10;
@@ -18,6 +18,7 @@ internal static class TalavineCodeDesign
     internal const double SidebarMaxWidth = 320;
     internal const double ConversationMaxWidth = 840;
     internal const double ComposerMaxWidth = 860;
+    internal const double TerminalViewportMaxHeight = 224;
     internal const double WindowWidth = 1320;
     internal const double WindowHeight = 860;
     internal const double WindowMinWidth = 850;

@@ -1,0 +1,43 @@
+@inject AppState State
+@inject NavigationManager Nav
+
+@* One request box: whatever the person types opens a new chat and is sent there, so any setting or task can be asked for in words. *@
+<form class="sc-ask" @onsubmit="SubmitAsync" @onsubmit:preventDefault="true" aria-label="@Label">
+    <input class="sc-ask__input" aria-label="@Label" placeholder="@Placeholder" @bind="_text" @bind:event="oninput" disabled="@(_busy || Disabled)" maxlength="4000" />
+    <button type="submit" class="sc-btn sc-btn--primary sc-ask__send" disabled="@(_busy || Disabled || string.IsNullOrWhiteSpace(_text))">@(_busy ? "Opening…" : "Ask")</button>
+</form>
+@if (Examples.Count > 0)
+{
+    <div class="sc-ask__examples">
+        @foreach (var example in Examples)
+        {
+            var text = example;
+            <button type="button" class="sc-ask__example" disabled="@(_busy || Disabled)" @onclick="() => _text = text">@text</button>
+        }
+    </div>
+}
+@if (_error is not null) { <p class="sc-muted sc-ask__error" role="alert">@_error</p> }
+
+@code {
+    [Parameter] public string Label { get; set; } = "Ask Talavine Code";
+    [Parameter] public string Placeholder { get; set; } = "Ask for anything, or describe a setting to change…";
+    [Parameter] public IReadOnlyList<string> Examples { get; set; } = [];
+    [Parameter] public bool Disabled { get; set; }
+    private string _text = "";
+    private string? _error;
+    private bool _busy;
+
+    private async Task SubmitAsync()
+    {
+        if (_busy || Disabled || string.IsNullOrWhiteSpace(_text)) return;
+        _busy = true; _error = null;
+        try
+        {
+            var session = await State.StartChatAsync(_text);
+            _text = "";
+            Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
+        }
+        catch (Exception ex) { _error = ex.Message + " Your request was kept."; }
+        finally { _busy = false; }
+    }
+}

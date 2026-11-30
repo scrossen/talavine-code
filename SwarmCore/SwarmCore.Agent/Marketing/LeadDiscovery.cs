@@ -4,7 +4,19 @@ namespace SwarmCore.Agent.Marketing;
 
 public sealed record LeadSearchHit(string Title, string Url);
 public sealed record LeadPage(string Url, string Title, string Text, IReadOnlyList<string> ContactRoutes,
-    DateTimeOffset RetrievedAtUtc);
+    DateTimeOffset RetrievedAtUtc)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public LeadBusinessPageStructure? BusinessStructure { get; init; }
+}
+public enum LeadBusinessPageKind { Unknown, OwnBusiness, Article, Directory }
+/// <summary>Host-parser observations bound to the exact returned page, never a model's company assertion.</summary>
+public sealed record LeadBusinessPageStructure(string SourceUrl, string TextSha256, LeadBusinessPageKind Kind,
+    string[] OwnBusinessQuotes)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? MainHeadingQuotes { get; init; }
+}
 public sealed record LeadEvidence(string Phrase, string Quote, string SourceUrl, DateTimeOffset RetrievedAtUtc);
 /// <summary>Reference research retains attributed public facts about a separate organization; it is never an outreach candidate.</summary>
 public enum LeadResearchUseScope { Outreach, Reference }

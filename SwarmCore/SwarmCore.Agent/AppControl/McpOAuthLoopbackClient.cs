@@ -33,7 +33,8 @@ public sealed class McpOAuthLoopbackClient(HttpClient http)
         Func<Uri, Task> openBrowser, TimeSpan timeout, CancellationToken ct)
     {
         var resourceMetadata = await DiscoverResourceMetadataAsync(mcpEndpoint, ct).ConfigureAwait(false);
-        var resource = new Uri(resourceMetadata["resource"]?.GetValue<string>() ?? mcpEndpoint.ToString());
+        var resource = RequireResourceBinding(mcpEndpoint, resourceMetadata["resource"] is JsonValue value
+            && value.TryGetValue<string>(out var resourceId) ? resourceId : null);
         var issuer = resourceMetadata["authorization_servers"] is JsonArray servers && servers.Count > 0
             ? WebEndpoint(servers[0]?.GetValue<string>(), mcpEndpoint, "authorization server")
             : new Uri(mcpEndpoint.GetLeftPart(UriPartial.Authority));
@@ -43,7 +44,8 @@ public sealed class McpOAuthLoopbackClient(HttpClient http)
         if (server is null) throw new InvalidOperationException("The server did not publish OAuth authorization-server metadata.");
         var authorize = WebEndpoint(server["authorization_endpoint"]?.GetValue<string>(), mcpEndpoint, "authorization_endpoint");
         var token = WebEndpoint(server["token_endpoint"]?.GetValue<string>(), mcpEndpoint, "token_endpoint");
-        if (server["code_challenge_methods_supported"] is JsonArray methods && !methods.Any(m => m?.GetValue<string>() == "S256"))
+        if (server["code_challenge_methods_supported"] is not JsonArray methods
+            || !methods.OfType<JsonValue>().Any(method => method.TryGetValue<string>(out var name) && name == "S256"))
             throw new InvalidOperationException("The server does not support PKCE S256.");
 
         using var listener = new CallbackListener();
@@ -69,7 +71,7 @@ public sealed class McpOAuthLoopbackClient(HttpClient http)
             ["code_challenge"] = OAuthPkce.ComputeS256Challenge(verifier),
             ["code_challenge_method"] = "S256",
             ["state"] = state,
-            ["resource"] = resource.ToString().TrimEnd('/'),
+            ["resource"] = resource.AbsoluteUri,
             ["scope"] = string.IsNullOrWhiteSpace(scope) ? null : scope,
         };
         var url = new UriBuilder(authorize)
@@ -102,7 +104,7 @@ public sealed class McpOAuthLoopbackClient(HttpClient http)
                 ["redirect_uri"] = redirect,
                 ["client_id"] = clientId,
                 ["code_verifier"] = verifier,
-                ["resource"] = resource.ToString().TrimEnd('/'),
+                ["resource"] = resource.AbsoluteUri,
             }),
         };
         exchange.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -112,6 +114,15 @@ public sealed class McpOAuthLoopbackClient(HttpClient http)
         if (!response.IsSuccessStatusCode || json?["access_token"]?.GetValue<string>() is not { Length: > 0 } accessToken)
             throw new InvalidOperationException("The token exchange failed: " + (json?["error_description"] ?? json?["error"])?.ToString());
         return new McpOAuthResult(accessToken, json["scope"]?.GetValue<string>(), resource);
+    }
+
+    /// <summary>RFC 9728 resource metadata cannot redirect the credential's audience to another endpoint.</summary>
+    public static Uri RequireResourceBinding(Uri requestedEndpoint, string? resourceId)
+    {
+        if (!Uri.TryCreate(resourceId, UriKind.Absolute, out var resource) || resource.UserInfo.Length != 0
+            || resource.Fragment.Length != 0 || !string.Equals(resource.AbsoluteUri, requestedEndpoint.AbsoluteUri, StringComparison.Ordinal))
+            throw new InvalidOperationException("The server's OAuth resource does not match the selected MCP endpoint. Nothing was saved.");
+        return resource;
     }
 
     /// <summary>

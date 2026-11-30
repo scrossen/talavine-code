@@ -97,6 +97,7 @@
 
     /// <summary>Called with the prompt, the models and the judge when the person starts the comparison.</summary>
     [Parameter] public EventCallback<ModelCompareStart> OnStart { get; set; }
+    [Parameter] public string? StartBlockedReason { get; set; }
 
     private ElementReference _dialog;
     private string _question = "", _search = "", _judgeKey = "";
@@ -110,10 +111,10 @@
     private int CatalogCount => _catalog.Values.Sum(m => m.Count);
 
     private string? Problem
-        => string.IsNullOrWhiteSpace(_question) ? "Write the prompt every model should answer."
+        => StartBlockedReason ?? (string.IsNullOrWhiteSpace(_question) ? "Write the prompt every model should answer."
          : _selected.Count < 2 ? "Pick at least two models."
          : JudgePick is null ? "Choose a judge."
-         : null;
+         : null);
 
     private ModelPanelPick? JudgePick => ModelPanelPick.Parse(_judgeKey) is { Model: not null } pick ? pick : null;
 
@@ -147,9 +148,10 @@
     {
         if (Problem is not null || JudgePick is not { } judge) return;
         var models = _selected.ToList();
+        var start = new ModelCompareStart(_question.Trim(), models, judge);
         App.Preferences.Update(p => ModelCompareChoices.Remember(p, models, judge));
         await CloseAsync();
-        await OnStart.InvokeAsync(new ModelCompareStart(_question.Trim(), models, judge));
+        if (!_disposed && StartBlockedReason is null) await OnStart.InvokeAsync(start);
     }
 
     /// <summary>Each lane's model list, fetched off the renderer; the list updates as each lane answers.</summary>

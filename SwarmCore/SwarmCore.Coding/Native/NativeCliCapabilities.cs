@@ -25,6 +25,7 @@ public static class NativeCliCapabilities
     // in parallel (a shared static override made probe counts nondeterministic under parallel load).
     private static readonly AsyncLocal<Func<string, string[], string?>?> ProbeOverrideLocal = new();
     private static readonly AsyncLocal<Func<DateTime>?> UtcNowLocal = new();
+    private static readonly AsyncLocal<TimeSpan?> ProbeTimeoutLocal = new();
 
     /// <summary>Test seam (async-local): replaces the help probe (executable, help arguments) → help text.</summary>
     internal static Func<string, string[], string?>? ProbeOverride
@@ -38,6 +39,13 @@ public static class NativeCliCapabilities
     {
         get => UtcNowLocal.Value;
         set => UtcNowLocal.Value = value;
+    }
+
+    /// <summary>Test seam (async-local): how long a probe waits for the child to exit before killing it; null means 15s.</summary>
+    internal static TimeSpan? ProbeTimeoutOverride
+    {
+        get => ProbeTimeoutLocal.Value;
+        set => ProbeTimeoutLocal.Value = value;
     }
 
     private static DateTime UtcNow() => UtcNowLocal.Value?.Invoke() ?? DateTime.UtcNow;
@@ -84,12 +92,17 @@ public static class NativeCliCapabilities
             if (process is null) return null;
             var stdout = process.StandardOutput.ReadToEndAsync();
             var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(TimeSpan.FromSeconds(15)))
+            if (!process.WaitForExit(ProbeTimeoutOverride ?? TimeSpan.FromSeconds(15)))
             {
                 try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                // The kill races these reads against the pipes the "using" above is about to close on the
+                // way out; left unawaited, a read that loses that race faults after this method has already
+                // returned, and the fault reaches the finalizer as an unobserved task exception instead of
+                // this probe's own (already decided) null result.
+                Observe(stdout); Observe(stderr);
                 return null;
             }
-            if (process.ExitCode != 0) return null;
+            if (process.ExitCode != 0) { Observe(stdout); Observe(stderr); return null; }
             return stdout.GetAwaiter().GetResult() + "\n" + stderr.GetAwaiter().GetResult();
         }
         // ArgumentException: a shim path the batch bridge cannot carry safely is not a usable executable.
@@ -98,4 +111,8 @@ public static class NativeCliCapabilities
             return null;
         }
     }
+
+    /// <summary>Awaits a possibly-already-abandoned read and discards any exception; this probe has already
+    /// decided its own result, but the task itself still needs an observer so a fault never reaches the finalizer.</summary>
+    private static void Observe(Task<string> task) => task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.ExecuteSynchronously);
 }

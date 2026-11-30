@@ -11,6 +11,11 @@ namespace SwarmCore.Agent.ToolUseEngine;
 /// </summary>
 public sealed class AgentSession
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ContextAttemptObservation? ContextObservation { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Func<CancellationToken, Task<string?>>? CheckContextDispatchAsync { get; init; }
+    public AgentRouteSwitchBoundary? RouteSwitch { get; init; }
     public Guid? GoalId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? GoalMessageLeaseToken { get; init; }
@@ -28,12 +33,16 @@ public sealed class AgentSession
     /// <summary>Host-bound reusable workflow, including current inputs and deterministic verification.</summary>
     public SwarmCore.Agent.Procedures.AgentProcedureContext? ProcedureContext { get; init; }
     public LlmModelRequest? ModelRequest { get; init; }
+    public LocalInferenceRoute? LocalInferenceRoute { get; init; }
     public required string ConversationId { get; init; }
     /// <summary>
     /// User-visible turn identifier propagated into LLM routing audit records.
     /// It is ephemeral and is not part of transcript persistence.
     /// </summary>
     public string? TurnId { get; init; }
+    /// <summary>Optional live observer owned by the active turn, separate from transcript history.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Action<ModelScoutProgress, int?>? ModelScoutProgress { get; init; }
 
     /// <summary>
     /// The host has authenticated this turn as an explicit user request. Tool

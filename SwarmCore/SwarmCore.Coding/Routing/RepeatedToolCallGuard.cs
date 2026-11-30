@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Runtime;
+using SwarmCore.Agent.Catalog;
 
 namespace SwarmCore.Coding.Routing;
 
@@ -22,6 +23,7 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
 
     public static bool IsRecoveryBlock(string? result) => result?.Contains(BlockMarker, StringComparison.OrdinalIgnoreCase) == true
         || result?.Contains(RecoveryMarker, StringComparison.OrdinalIgnoreCase) == true;
+    public static bool IsFailureResult(bool isError, string content) => isError || LooksLikeError(content);
 
     private static readonly JsonSerializerOptions Canonical = new(JsonSerializerDefaults.Web) { WriteIndented = false };
 
@@ -34,6 +36,13 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
         string inputJson;
         try { inputJson = Normalize(JsonSerializer.SerializeToNode(request.Input, Canonical)); }
         catch (Exception ex) when (ex is NotSupportedException or JsonException) { return Task.FromResult(ToolGuardDecision.Allow()); }
+
+        if (request.EffectiveSideEffect is not (ToolSideEffect.ReadOnly or ToolSideEffect.ExecutionMetadata)
+            && CountEmptySuccesses(transcript, request.ToolId, inputJson) >= limit)
+            return Task.FromResult(ToolGuardDecision.Redirect(
+                $"{RecoveryMarker}: this identical command already returned success without output {limit} times. " +
+                "Inspect the actual files or owning service result before repeating it. A successful exit code does not prove the goal is complete. " +
+                "Use a different verification step or approach; do not repeat a completed or uncertain effect."));
 
         var failures = CountIdenticalFailures(transcript, request.ToolId, inputJson);
         if (failures < limit)
@@ -50,6 +59,34 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
             $"This is a {BlockMarker}: {request.ToolId} has already run {failures} times with exactly these arguments and failed every time. " +
             "Running it again will fail the same way. Read the earlier error, change the approach (different arguments, a different tool, or inspect the state first), " +
             "or explain the blocker to the user."));
+    }
+
+    private static int CountEmptySuccesses(IReadOnlyList<ChatMessage> transcript, string toolId, string inputJson)
+    {
+        var calls = new Dictionary<string, ToolUsePart>(StringComparer.Ordinal); var count = 0;
+        foreach (var message in CurrentTurn(transcript))
+        foreach (var part in message.Parts)
+        {
+            if (part is ToolUsePart use) calls[use.Id] = use;
+            if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call) || IsRecoveryBlock(result.Content)) continue;
+            var emptySuccess = false;
+            if (!result.IsError && call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase) && Normalize(call.Input) == inputJson)
+            {
+                try
+                {
+                    if (JsonNode.Parse(result.Content) is JsonObject obj)
+                    {
+                        var fields = obj.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+                        emptySuccess = fields.TryGetValue("exitCode", out var code) && code is JsonValue value && value.TryGetValue<int>(out var exit) && exit == 0
+                            && fields.TryGetValue("stdout", out var stdout) && stdout is JsonValue output && output.TryGetValue<string>(out var text) && string.IsNullOrWhiteSpace(text)
+                            && fields.TryGetValue("stderr", out var stderr) && stderr is JsonValue error && error.TryGetValue<string>(out var diagnostic) && string.IsNullOrWhiteSpace(diagnostic);
+                    }
+                }
+                catch (Exception ex) when (ex is JsonException or ArgumentException) { }
+            }
+            count = emptySuccess ? count + 1 : 0;
+        }
+        return count;
     }
 
     /// <summary>Counts earlier tool_use parts with the same tool and input whose matching tool_result was an error.</summary>

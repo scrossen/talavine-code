@@ -12,7 +12,7 @@ namespace SwarmCore.LlmRouting;
 /// logs each provider. Providers themselves initialize lazily on first use, so the app can
 /// start even if a provider's API is temporarily unavailable.
 /// </summary>
-internal class LlmProviderRegistrationService : IHostedService
+internal class LlmProviderRegistrationService : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     private readonly ILlmProviderRegistry _registry;
     private readonly IEnumerable<ILlmProvider> _providers;

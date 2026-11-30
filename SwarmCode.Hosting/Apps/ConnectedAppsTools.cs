@@ -21,8 +21,8 @@ public static class ConnectedAppsTools
         "Operating the person's apps: when a request is about Talavine (email, inbox, rules, appearance, agents, model choice, "
         + "\"why did Talavine do X\") or their CRM (contacts, companies, deals, tasks, tickets, settings), do it in the app itself, "
         + "not by editing source code or driving its window: apps.list shows what is running or connected; apps.connect connects "
-        + "an app by name (\"talavine\") or a server URL (a CRM's https://host/mcp; the person approves in their browser); "
-        + "apps.find_tools finds what the app can do; apps.call_tool runs one tool with the person's request; apps.ask asks the "
+        + "a running app or saved server by name (\"talavine\") or a server URL (a CRM's https://host/mcp; the person approves in their browser); "
+        + "apps.find_tools finds what the app can do; use apps.read_tool for tools declared readOnly (safe to retry a failed lookup), apps.call_tool for actions; apps.ask asks the "
         + "app's own assistant, which is best for why-questions about what the app did. Read the source only when the person asks "
         + "how the app is built.\n" + DeliverableHandback.Guidance;
 
@@ -34,7 +34,7 @@ public static class ConnectedAppsTools
             async (_, ct) => JsonSerializer.Serialize(new { apps = await apps.ListAsync(ct) }),
             keywords: ["apps", "talavine", "crm", "connected", "list"]),
         ToolDescriptor.Create<AppsConnectInput, string>("apps.connect", "apps",
-            "Connect an app so Talavine Code can operate it: target is an app name running on this computer (\"talavine\") or a server's MCP URL "
+            "Connect an app so Talavine Code can operate it: target is a running app or saved server name (\"talavine\") or a server's MCP URL "
             + "(\"https://crm.example.com/mcp\"). A URL opens the person's browser to approve; tokenSecret instead names a stored API key.",
             ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
             (input, ct) => apps.ConnectAsync(input.Target, input.Name, input.TokenSecret, input.Scope, ct),
@@ -45,10 +45,16 @@ public static class ConnectedAppsTools
             (input, ct) => apps.FindToolsAsync(input.App, input.Query, input.Skip, ct),
             keywords: ["find", "tools", "talavine", "crm"], dataAccess: ToolDataAccessClass.UnclassifiedExternal),
         ToolDescriptor.Create<AppsCallInput, string>("apps.call_tool", "apps",
-            "Run one of a connected app's tools for the person, through that app's own checks and activity log. Pass the exact tool id from apps.find_tools, an input matching its schema, and the person's request in their words.",
+            "Run one of a connected app's tools for the person, through that app's own checks and activity log. Pass the exact tool id from apps.find_tools, an input matching its schema, and the person's request in their words. "
+            + "A send or delete may answer with state ApprovalPending, an interactionId and an operationId instead of running: the person approves it in that app. Record it as a pending result, say so in your report, and retry later passing that operationId as operation_id (never another transport): while pending the retry answers ApprovalPending again, once approved it performs the action exactly once, and a declined one is final.",
             ToolCostClass.Moderate, ToolSideEffect.ExternalSend,
             (input, ct) => apps.CallToolAsync(input.App, input.Tool, input.Input ?? new JsonObject(), input.Request, input.OperationId, ct),
             keywords: ["call", "run", "talavine", "crm", "create", "update"], dataAccess: ToolDataAccessClass.UnclassifiedExternal),
+        ToolDescriptor.Create<AppsCallInput, string>("apps.read_tool", "apps",
+            "Run a read-only tool from apps.find_tools. Checks the app's current read-only contract before calling it. Use this for lookups so a lost connection cannot be mistaken for an uncertain send. Refuses actions, assistants with write access, and tools without an explicit read-only contract.",
+            ToolCostClass.Moderate, ToolSideEffect.ReadOnly,
+            (input, ct) => apps.ReadToolAsync(input.App, input.Tool, input.Input ?? new JsonObject(), input.Request, ct),
+            keywords: ["read", "lookup", "apps", "crm"], dataAccess: ToolDataAccessClass.UnclassifiedExternal),
         ToolDescriptor.Create<AppsOperationIdInput, string>("apps.operation_id", "apps",
             "Get the stable operation_id for one effect of a finished deliverable in one app (for example deliverable \"landing page\", app \"talavine\", effect \"task\"). "
             + "Pass it as operation_id to apps.call_tool; the same inputs always return the same id, so a retry never duplicates a task or note.",
@@ -65,7 +71,7 @@ public static class ConnectedAppsTools
 
 /// <summary>Publishes the <c>apps.*</c> tools into the workspace catalog when the workspace host starts.</summary>
 public sealed class ConnectedAppsToolRegistration(SwarmCore.Agent.Abstractions.ICapabilityCatalog catalog, ConnectedApps apps)
-    : Microsoft.Extensions.Hosting.IHostedService
+    : Microsoft.Extensions.Hosting.IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

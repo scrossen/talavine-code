@@ -212,8 +212,15 @@ public sealed class FailedGoalRepairActivationTests : TempDirTest
         }
         Assert.NotNull(failed.FallbackVerifiedAtUtc); Assert.Equal("build", failed.FailurePhase);
         var marker = Path.Combine(Paths.RootDirectory, "fallback-alive.txt");
-        for (var i = 0; i < 100 && !File.Exists(marker); ++i) await Task.Delay(20);
-        Assert.Equal(Paths.RootDirectory, await File.ReadAllTextAsync(marker));
+        // fopen creates the marker before the child writes and closes it.
+        string? markerContents = null;
+        for (var i = 0; i < 100; ++i)
+        {
+            if (File.Exists(marker)) markerContents = await File.ReadAllTextAsync(marker);
+            if (markerContents == Paths.RootDirectory) break;
+            await Task.Delay(20);
+        }
+        Assert.Equal(Paths.RootDirectory, markerContents);
         Assert.Equal(JsonSerializer.Serialize(original), JsonSerializer.Serialize(InstalledArtifactSnapshot.Capture(contents)));
         Assert.Equal(RelaunchInstalledFixVerifier.Binding((await f.Backlog.GetAsync(f.Item.Id))!), Assert.Single(failed.RepairedItems));
         Assert.True(failed.RepairedItems[0].GoalRepair!.CanResume((await f.Goals.GetAsync(f.Goal.Id))!, DateTimeOffset.UtcNow));

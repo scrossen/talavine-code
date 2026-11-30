@@ -42,7 +42,7 @@ public static class SwarmCodeServiceCatalog
         public string Resolve(string path) => paths.Resolve(path);
     }
 
-    private sealed class Registration(IServiceProvider services, ICapabilityCatalog capabilities) : IHostedService
+    private sealed class Registration(IServiceProvider services, ICapabilityCatalog capabilities) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
     {
         public async Task StartAsync(CancellationToken ct)
         {

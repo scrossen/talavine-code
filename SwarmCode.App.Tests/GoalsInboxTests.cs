@@ -132,6 +132,36 @@ public sealed class GoalsInboxTests : BunitContext
     }
 
     [Fact]
+    public async Task Only_unmatched_bare_prefixes_in_a_coding_task_can_fall_back_to_file_references()
+    {
+        var mailbox = new Mailbox();
+        var fileChecks = 0;
+
+        Task<GoalInboxSendResult> SendAsync(string text, string[] lanes, bool fileExists = true, bool usesInbox = false)
+        {
+            var scope = new GoalInboxSendScope("task", mailbox, new GoalInboxDraft(), usesInbox ? Goal : null, usesInbox,
+                text, GoalMessageKind.Idea, [], lanes);
+            return scope.SendAsync(text, () => { fileChecks++; return Task.FromResult(fileExists); });
+        }
+
+        Assert.NotNull((await SendAsync("@growth Send an idea", ["provider"])).Saved);
+        Assert.Single(mailbox.Sends);
+        Assert.False((await SendAsync("@provider Start work", ["provider"])).Handled);
+        Assert.NotNull((await SendAsync("@growth Ambiguous", ["growth"])).Warning);
+        Assert.NotNull((await SendAsync("@goal:missing No explicit destination", [])).Warning);
+        Assert.NotNull((await SendAsync("@\"missing\" No quoted destination", [])).Warning);
+        Assert.NotNull((await SendAsync("@sample.txt In a goal inbox", [], usesInbox: true)).Warning);
+        Assert.Equal(0, fileChecks);
+
+        var unknown = await SendAsync("@missing Unknown destination", [], fileExists: false);
+        Assert.True(unknown.Handled);
+        Assert.NotNull(unknown.Warning);
+        Assert.False((await SendAsync("@sample.txt", [])).Handled);
+        Assert.Equal(2, fileChecks);
+        Assert.Single(mailbox.Sends);
+    }
+
+    [Fact]
     public void Closed_named_goal_uses_host_metadata_and_rejects_before_provider_selection_without_changing_input()
     {
         const string raw = "@goal:growth Keep this draft";

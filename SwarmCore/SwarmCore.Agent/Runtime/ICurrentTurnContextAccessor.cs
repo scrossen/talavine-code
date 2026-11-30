@@ -77,6 +77,8 @@ public sealed record CurrentTurnContext(
     /// <summary>Current worker lease for an exact host mailbox acknowledgement; never provider input.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? GoalMessageLeaseToken { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IHostToolCompletionBarrier? HostCompletionBarrier { get; init; }
     public Guid? MissionObjectiveId { get; init; }
     /// <summary>Exact host-computed learning partition/bindings for this procedure turn; never from tool input.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -104,6 +106,9 @@ public sealed record CurrentTurnContext(
     public Func<CancellationToken, Task<string?>>? GetMissionTurnYieldReasonAsync { get; init; }
     /// <summary>Host-resolved profile tools after explicit exclusions; never read from tool input.</summary>
     public IReadOnlySet<string>? AdmittedToolIds { get; init; }
+    /// <summary>Host-owned discovery snapshot using the same profile filters/exclusions as dispatch. Never supplied by tool input.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Func<CancellationToken, Task<IReadOnlyList<Catalog.ToolDescriptor>>>? ResolveDiscoverableToolsAsync { get; init; }
     /// <summary>
     /// Host-selected workspace root for this turn (<see cref="AgentTurnRequest.WorkspaceRoot"/>).
     /// Sandbox path resolution uses it as the default root while the turn runs; never read from tool input.

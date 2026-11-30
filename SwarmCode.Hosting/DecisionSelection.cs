@@ -118,7 +118,7 @@ public sealed class DecisionSessionCoordinator(DecisionSettingsStore settings, W
             ?? throw new InvalidOperationException("The delegated session no longer exists.");
         if (child.ParentSessionId != parentId || child.Selection is not { } state)
             throw new InvalidOperationException("The delegated session does not belong to the starting conversation.");
-        if (explicitModelSelection || !ModelSelectionPolicy.ShouldAssess(state))
+        if (child.LocalInferenceOnly || (await sessions.ReadBudgetAsync(id, ct).ConfigureAwait(false)).LimitUsd.HasValue || explicitModelSelection || !ModelSelectionPolicy.ShouldAssess(state))
             return new(state.Route, state.Model, state.Revision, null, Provenance(state), RoutineDelegation(child));
         DecisionSelectionSettings config;
         try { config = await settings.ReadAsync(ct).ConfigureAwait(false); }
@@ -145,6 +145,7 @@ public sealed class DecisionSessionCoordinator(DecisionSettingsStore settings, W
             var safeTask = SwarmCore.Abstractions.Security.CredentialPatterns.Scrub(task, "[redacted]");
             var eligible = delegatedInventory is null ? [] : await delegatedInventory.GetEligibleAsync(id, safeTask,
                 config.Candidates, bounded.Token).WaitAsync(bounded.Token).ConfigureAwait(false);
+            using var chargeFence = await sessions.OpenUnmeteredAsync(child.Id, bounded.Token).ConfigureAwait(false);
             var decision = await selector.SelectDelegatedAsync(config.Connection, safeTask, eligible, inherited, bounded.Token)
                 .WaitAsync(bounded.Token).ConfigureAwait(false);
             choice = decision.Candidate;
@@ -193,8 +194,8 @@ public sealed class DecisionSessionCoordinator(DecisionSettingsStore settings, W
         => child?.ParentSessionId is not null && child.Selection is
             { UserSelected: false, Origin: ModelSelectionOrigin.Decision, DelegationClass: DelegationTaskClass.Routine };
 
-    public async Task<PreparedModelSelection> PrepareAsync(string id, string text, string? lane, string? model,
-        IReadOnlyList<CodingLane> lanes, bool continuation, CancellationToken ct)
+    /// <summary>Recover the saved execution route before a host displays or changes a legacy selection.</summary>
+    public async Task<WorkspaceSessionInfo?> RestoreSelectionAsync(string id, CancellationToken ct = default)
     {
         var session = await sessions.GetAsync(id, ct).ConfigureAwait(false);
         if (session is { Selection: null })
@@ -203,10 +204,40 @@ public sealed class DecisionSessionCoordinator(DecisionSettingsStore settings, W
             session = await sessions.RestoreLegacySelectionAsync(id, job?.ActiveLane, job?.ActiveModel, ct).ConfigureAwait(false)
                 ?? throw new InvalidOperationException("The session was deleted before model selection completed.");
         }
+        return session;
+    }
+
+    public async Task<PreparedModelSelection> PrepareAsync(string id, string text, string? lane, string? model,
+        IReadOnlyList<CodingLane> lanes, bool continuation, CancellationToken ct, bool failedGoalContinuation = false,
+        bool allowContinuationRecovery = true)
+    {
+        var session = await RestoreSelectionAsync(id, ct).ConfigureAwait(false);
         if (session?.Selection is not { } state) return new(lane, model, null, null);
-        var config = await settings.ReadAsync(ct).ConfigureAwait(false);
+        if (session.LocalInferenceOnly || (await sessions.ReadBudgetAsync(id, ct).ConfigureAwait(false)).LimitUsd.HasValue || SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required)
+            return new(state.Route ?? lane, state.Model ?? model, state.Revision, null, Provenance(state), RoutineDelegation(session));
+        // The continual engine can park a failed attempt without ending its runner.
+        // Reopening that exact failed goal still needs recovery, even if no outer-turn
+        // failure marker was written before shutdown. Never change a user's pin.
+        if (continuation && allowContinuationRecovery && failedGoalContinuation && !state.UserSelected && state.Origin != ModelSelectionOrigin.User
+            && !RoutineDelegation(session)) state = state with { Reassessment = ModelReassessment.Failure };
+        // A user choice needs no decision service or settings file to run. Recovery
+        // still belongs to the ordinary lane loop if this starting route fails.
+        // Healthy continuations retain their model. A failed automatic selection must be
+        // reassessed at the next admitted attempt; otherwise recovery stays pinned to the
+        // last failed fallback forever. Explicit choices and delegated workers stay scoped.
+        var assessFailure = continuation && allowContinuationRecovery && state.Reassessment == ModelReassessment.Failure && !RoutineDelegation(session);
+        if (continuation && !assessFailure || !ModelSelectionPolicy.ShouldAssess(state))
+            return new(state.Route ?? lane, state.Model ?? model, state.Revision, null, Provenance(state), RoutineDelegation(session));
+        DecisionSelectionSettings config;
+        try { config = await settings.ReadAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            return new(state.Route ?? lane, state.Model ?? model, state.Revision,
+                "Decision settings are unavailable. Continuing with the current model.", Provenance(state), RoutineDelegation(session));
+        }
         string? notice = null;
-        if (config.Enabled && !continuation && ModelSelectionPolicy.ShouldAssess(state))
+        if (config.Enabled && (!continuation || assessFailure) && ModelSelectionPolicy.ShouldAssess(state))
         {
             ModelDecisionCandidate? choice = null;
             try
@@ -215,12 +246,22 @@ public sealed class DecisionSessionCoordinator(DecisionSettingsStore settings, W
                 var available = config.Candidates.Where(c => lanes.Any(l => l.Name.Equals(c.Route, StringComparison.OrdinalIgnoreCase))).ToArray();
                 var stateText = state.Reassessment == ModelReassessment.None ? text
                     : $"Reassessment reason: {state.Reassessment}. Current model: {state.Route}/{state.Model}.\nCurrent user request:\n{text}";
+                using var chargeFence = await sessions.OpenUnmeteredAsync(session.Id, bounded.Token).ConfigureAwait(false);
                 choice = await selector.SelectAsync(config.Connection, stateText, available, bounded.Token)
                     .WaitAsync(bounded.Token).ConfigureAwait(false);
                 notice = $"Automatic selection: {choice.Route} / {choice.Model}.";
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception) { notice = "Decision selection is unavailable. Continuing with the current model."; }
+            catch (Exception)
+            {
+                // Recovery must also work when the selector itself is unavailable. The
+                // host's configured starting route is already offered, not a discovered
+                // provider or a new permission. Normal execution admission still applies.
+                choice = assessFailure ? config.Candidates.FirstOrDefault(c => c.Route == lane && c.Model == model
+                    && lanes.Any(l => l.Name == c.Route)) : null;
+                notice = choice is null ? "Decision selection is unavailable. Continuing with the current model."
+                    : "Automatic selection is unavailable. Retrying with the configured starting AI; saved work is kept.";
+            }
             try
             {
                 if ((await settings.ReadAsync(ct).ConfigureAwait(false)).Revision != config.Revision)

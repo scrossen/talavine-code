@@ -17,9 +17,10 @@ internal sealed class OpenAIResponsesProvider(
     Func<CancellationToken, Task<AuthenticationHeaderValue?>> authFactory,
     IHttpClientFactory clients,
     Func<Uri, AuthenticationHeaderValue?, CancellationToken, Task<WebSocket>>? connectSocket = null,
-    Func<CancellationToken, Task<LlmCredential>>? credentialFactory = null) : IToolUseProvider
+    Func<CancellationToken, Task<LlmCredential>>? credentialFactory = null) : IToolUseProvider, IInertTextTransport
 {
     public string ProviderName => "OpenAI";
+    public bool SupportsInertText(string model) => OpenAIResponsesContract.IsSelected(ProviderName, model);
     private static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -33,7 +34,8 @@ internal sealed class OpenAIResponsesProvider(
     {
         public bool Store => NativeAsync;
         [JsonIgnore] public bool NativeAsync { get; init; } = NativeAsync;
-        public string[] Include => ["reasoning.encrypted_content"];
+        [JsonIgnore] public bool InertText { get; init; }
+        public string[]? Include => InertText ? null : ["reasoning.encrypted_content"];
     }
     internal sealed record Function(string? Name, string? Description, JsonNode? Parameters, bool? Async = null)
     {
@@ -41,63 +43,75 @@ internal sealed class OpenAIResponsesProvider(
         // Preserve optional fields in the existing host tool schemas.
         public bool? Strict => Type == "function" ? false : null;
     }
-    internal sealed record Result(string? Id, string? Model, string? Status, JsonArray? Output,
-        Usage? Usage, JsonObject? Error, JsonObject? IncompleteDetails);
-    internal sealed record Usage(int? InputTokens, int? OutputTokens, int? TotalTokens,
-        JsonObject? InputTokensDetails, JsonObject? OutputTokensDetails);
+    internal sealed record Result(string? Id, [property: JsonIgnore] string? Model, string? Status, JsonArray? Output,
+        [property: JsonIgnore] ChatUsage? Usage, JsonObject? Error, JsonObject? IncompleteDetails);
     private sealed record Event(string Type, int? OutputIndex, string? ItemId, JsonObject? Item,
-        string? Delta, string? Arguments, Result? Response);
+        string? Delta, string? Arguments, JsonElement? Response);
 
     public async Task<ChatToolUseResponse> ChatAsync(ChatToolUseRequest request, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (request.RequireInertTextTransport) InertTextProtocol.ValidateCloudRequest(request, ProviderName);
         var bound = await BindAsync(request, ct).ConfigureAwait(false);
         request = bound.Request;
         if (request.IsContextCompaction) return await CompactAsync(request, bound.Auth, ct).ConfigureAwait(false);
         var payload = Build(request, false);
-        using var http = clients.CreateClient();
+        using var http = clients.CreateClient(request.RequireInertTextTransport ? LlmRouter.TaskBudgetHttpClient : string.Empty);
         http.Timeout = Timeout.InfiniteTimeSpan;
         using var message = await MessageAsync(payload, bound.Auth, ct).ConfigureAwait(false);
-        using var response = await http.SendAsync(message, ct).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, ct).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-        var result = JsonSerializer.Deserialize<Result>(body, Json)
-            ?? throw new InvalidDataException("Responses returned a null result.");
-        return Translate(result, request);
+        using var response = await http.SendAsync(message,
+            request.RequireInertTextTransport ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        if (!request.RequireInertTextTransport) await EnsureSuccessAsync(response, ct).ConfigureAwait(false);
+        var body = request.RequireInertTextTransport ? await InertTextProtocol.ReadBodyAsync(response, ct) : await response.Content.ReadAsStringAsync(ct);
+        using var document = request.RequireInertTextTransport ? InertTextProtocol.Parse(body) : JsonDocument.Parse(body);
+        if (request.RequireInertTextTransport) return ReadInertReply(document.RootElement, request.Options!.OverrideModel!);
+        return Translate(ReadResult(document.RootElement), request);
     }
 
     public async IAsyncEnumerable<ToolUseStreamEvent> StreamAsync(ChatToolUseRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (request.RequireInertTextTransport) throw new NotSupportedException("Tool-free edits require a single buffered response.");
         if (request.IsContextCompaction) throw new NotSupportedException("Compaction uses the explicit nonstreaming endpoint.");
         var bound = await BindAsync(request, ct).ConfigureAwait(false);
         request = bound.Request;
         var pending = new Dictionary<int, (string Id, string CallId, string Name, bool IsAsync, StringBuilder Arguments)>();
         var names = NameMap(request);
         var dispatchedAsync = new HashSet<string>(StringComparer.Ordinal);
+        var sawCreated = false;
+        string? createdId = null, createdModel = null;
         ChatUsage? precedingUsage = null;
         var precedingUsageMissing = false;
         void AccountParent(Result parent)
         {
             var usage = Translate(parent, request).Usage;
             precedingUsageMissing |= usage is null;
-            precedingUsage = AddUsage(precedingUsage, usage);
+            var combined = AddUsage(precedingUsage, usage);
+            precedingUsageMissing |= precedingUsage is not null && usage is not null && combined is null;
+            precedingUsage = combined;
+            sawCreated = false;
+            createdId = createdModel = null;
         }
         await foreach (var frame in ReadFramesAsync(request, bound.Auth, ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
             if (frame.Delivery is { } delivery) { yield return delivery; continue; }
             var wire = frame.Wire ?? throw new InvalidDataException("Missing Responses event.");
-            if ((string?)wire["type"] == "response.created")
-            {
-                if (dispatchedAsync.Count != 0) throw new InvalidDataException("A successor arrived before the native async parent was reconciled.");
-                pending.Clear();
-            }
             var ev = wire.Deserialize<Event>(Json)
                 ?? throw new InvalidDataException("Responses emitted a null event.");
             switch (ev.Type)
             {
+                case "response.created":
+                    if (dispatchedAsync.Count != 0) throw new InvalidDataException("A successor arrived before the native async parent was reconciled.");
+                    if (sawCreated) throw new InvalidDataException("A second Responses creation arrived before the first completed.");
+                    pending.Clear();
+                    sawCreated = true;
+                    createdId = ev.Response is { } created ? ReadString(created, "id") : null;
+                    createdModel = ev.Response is { } creation ? ToolUseResponseEvidence.ReadModel(creation, "model").Model : null;
+                    if (RequiresNativeIdentity(request) && (createdId is null || createdModel is null))
+                        throw new InvalidDataException("Native Responses creation omitted its response or model identity.");
+                    break;
                 case "response.output_item.done" when ((string?)ev.Item?["type"]) == "function_call"
                     && ((bool?)ev.Item?["async"]) == true:
                 {
@@ -153,7 +167,12 @@ internal sealed class OpenAIResponsesProvider(
                 case "response.incomplete":
                 case "response.failed":
                 {
-                    var terminal = ev.Response ?? throw new InvalidDataException("Missing terminal response.");
+                    var terminal = ev.Response is { } terminalWire
+                        ? ReadResult(terminalWire) : throw new InvalidDataException("Missing terminal response.");
+                    if (sawCreated && createdId is not null && createdId != terminal.Id)
+                        throw new InvalidDataException("Terminal response ID disagrees with the created response.");
+                    if (sawCreated && (createdId is null || createdModel != terminal.Model))
+                        terminal = terminal with { Model = null };
                     var expectedStatus = ev.Type["response.".Length..];
                     if (terminal.Status != expectedStatus) throw new InvalidDataException("Inconsistent terminal response status.");
                     var connection = request.SteeringSession?.Transport as ResponsesSteeringConnection;
@@ -213,8 +232,16 @@ internal sealed class OpenAIResponsesProvider(
     }
 
     private static ChatUsage? AddUsage(ChatUsage? first, ChatUsage? second)
-        => first is null ? second : second is null ? first : new(first.InputTokens + second.InputTokens, first.OutputTokens + second.OutputTokens)
-        { CachedInputTokens = first.CachedInputTokens + second.CachedInputTokens, ReasoningTokens = first.ReasoningTokens + second.ReasoningTokens };
+    {
+        if (first is null) return second;
+        if (second is null) return first;
+        if ((long)first.InputTokens + first.OutputTokens + second.InputTokens + second.OutputTokens > int.MaxValue) return null;
+        return new(first.InputTokens + second.InputTokens, first.OutputTokens + second.OutputTokens)
+        {
+            CachedInputTokens = first.CachedInputTokens + second.CachedInputTokens,
+            ReasoningTokens = first.ReasoningTokens + second.ReasoningTokens,
+        };
+    }
 
     private async IAsyncEnumerable<ResponsesSteeringConnection.Frame> ReadFramesAsync(ChatToolUseRequest request, AuthenticationHeaderValue? auth,
         [EnumeratorCancellation] CancellationToken ct)
@@ -256,7 +283,13 @@ internal sealed class OpenAIResponsesProvider(
         await foreach (var sse in SseParser.ParseAsync(body, ct).ConfigureAwait(false))
         {
             if (sse.Data == "[DONE]") break;
-            yield return new(JsonNode.Parse(sse.Data) as JsonObject ?? throw new InvalidDataException("Malformed Responses event."));
+            using var document = JsonDocument.Parse(sse.Data);
+            var envelope = document.RootElement;
+            if (string.IsNullOrWhiteSpace(ReadString(envelope, "type"))
+                || ToolUseResponseEvidence.ReadUniqueField(envelope, "response") is null)
+                throw new InvalidDataException("Responses event has a missing or ambiguous outer envelope.");
+            yield return new(envelope.Deserialize<JsonObject>(Json)
+                ?? throw new InvalidDataException("Malformed Responses event."));
         }
     }
 
@@ -276,6 +309,7 @@ internal sealed class OpenAIResponsesProvider(
         var credential = credentialFactory is null ? null : await credentialFactory(ct).ConfigureAwait(false);
         var auth = credential is null ? await authFactory(ct).ConfigureAwait(false)
             : string.IsNullOrEmpty(credential.Key) ? null : new AuthenticationHeaderValue("Bearer", credential.Key);
+        if (request.RequireInertTextTransport) return (request, auth);
         var template = request.ContextBinding ?? new ProviderContextBinding("OpenAI", request.Options?.OverrideModel ?? "",
             Guid.Empty, null, "unbound-direct-request", "direct-request", DateTimeOffset.UtcNow.AddHours(1));
         return (request with { ContextBinding = template with { Provider = "OpenAI", Model = request.Options?.OverrideModel ?? "",
@@ -303,15 +337,17 @@ internal sealed class OpenAIResponsesProvider(
         message.Headers.Authorization = auth;
         using var response = await http.SendAsync(message, ct).ConfigureAwait(false);
         await EnsureSuccessAsync(response, ct).ConfigureAwait(false);
-        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false)) as JsonObject
-            ?? throw new InvalidDataException("Missing canonical compaction response.");
-        if ((string?)body["object"] != "response.compaction" || body["output"] is not JsonArray { Count: > 0 } output
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        var body = document.RootElement;
+        if (ReadString(body, "object") != "response.compaction"
+            || ToolUseResponseEvidence.ReadUniqueField(body, "output") is not { ValueKind: JsonValueKind.Array } items
+            || items.Deserialize<JsonArray>(Json) is not { Count: > 0 } output
             || !output.Any(i => (string?)i?["type"] == "compaction" && (string?)i?["encrypted_content"] is { Length: > 0 }))
             throw new InvalidDataException("Compaction omitted its canonical opaque window.");
-        var usage = body["usage"]?.Deserialize<Usage>(Json);
-        return new ChatToolUseResponse { Provider = "OpenAI", Model = built.Model, ResponseId = (string?)body["id"], StopReason = ChatStopReason.EndTurn,
+        return new ChatToolUseResponse { Provider = "OpenAI", Model = built.Model, ModelIdentity = ToolUseResponseEvidence.ReadModel(body, "model"),
+            ResponseId = ReadString(body, "id"), StopReason = ChatStopReason.EndTurn,
             ToolCalls = [], OrderedParts = [new ResponsesCompactionPart((JsonArray)output.DeepClone(), request.ContextBinding!)],
-            Usage = usage?.InputTokens is { } input && usage.OutputTokens is { } tokens ? new(input, tokens) : null };
+            Usage = ReadMeasuredUsage(body) };
     }
 
     private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken ct)
@@ -427,6 +463,8 @@ internal sealed class OpenAIResponsesProvider(
             }
         }
         }
+        if (request.RequireInertTextTransport)
+            return new(model, input, false, [], "none", options.MaxTokens, null, null) { InertText = true };
         var settings = options.ExecutionSettings;
         ResponsesConfigurationUpdateValidation.Validate(input, model,
             request.SteeringSession is null ? "responses-http" : "responses-websocket", settings);
@@ -469,12 +507,11 @@ internal sealed class OpenAIResponsesProvider(
     internal static ChatToolUseResponse Translate(Result result, ChatToolUseRequest request)
     {
         var model = request.Options!.OverrideModel!;
-        if (string.IsNullOrEmpty(result.Id) || result.Output is null || string.IsNullOrEmpty(result.Model))
-            throw new InvalidDataException("Malformed Responses result: missing identity or output.");
-        var usage = result.Usage is { InputTokens: >= 0, OutputTokens: >= 0 } u
-            ? new ChatUsage(u.InputTokens.Value, u.OutputTokens.Value) {
-                CachedInputTokens = (int?)u.InputTokensDetails?["cached_tokens"] ?? 0,
-                ReasoningTokens = (int?)u.OutputTokensDetails?["reasoning_tokens"] ?? 0 } : null;
+        var reportedModel = ToolUseResponseEvidence.ValidModel(result.Model);
+        if (string.IsNullOrWhiteSpace(result.Id) || result.Output is null)
+            throw new InvalidDataException("Malformed Responses result: missing response ID or output.");
+        if (reportedModel is null && RequiresNativeIdentity(request))
+            throw new InvalidDataException("Native Responses result lacks a verified model identity.");
         var parts = new List<ChatContentPart>();
         var calls = new List<ToolUsePart>();
         var names = NameMap(request);
@@ -488,7 +525,8 @@ internal sealed class OpenAIResponsesProvider(
             switch (Required(item, "type"))
             {
                 case "reasoning":
-                    parts.Add(new ResponsesReasoningPart((JsonObject)item.DeepClone()) { Binding = request.ContextBinding });
+                    if (reportedModel is not null)
+                        parts.Add(new ResponsesReasoningPart((JsonObject)item.DeepClone()) { Binding = request.ContextBinding });
                     break;
                 case "message":
                     foreach (var content in item["content"] as JsonArray ?? throw new InvalidDataException("Missing message content."))
@@ -549,13 +587,102 @@ internal sealed class OpenAIResponsesProvider(
         if (failed) { calls.Clear(); parts.RemoveAll(p => p is ToolUsePart); }
         var stop = result.Status == "incomplete" && (string?)result.IncompleteDetails?["reason"] == "max_output_tokens"
             ? ChatStopReason.MaxTokens : failed ? ChatStopReason.Error : calls.Count > 0 ? ChatStopReason.ToolUse : ChatStopReason.EndTurn;
-        return new() { Provider = "OpenAI", Model = result.Model, ResponseId = result.Id, UsedNativeComputer = request.Computer is not null,
+        return new() { Provider = "OpenAI", Model = model, ModelIdentity = new(reportedModel),
+            ResponseId = result.Id, UsedNativeComputer = request.Computer is not null,
             RequestedReasoningEffort = ResolveRequestedEffort(request.Options),
             ToolExecutionProtocol = request.ToolExecutionProtocol, Text = string.Concat(parts.OfType<TextPart>().Select(p => p.Text)),
-            NativeOutput = (JsonArray)result.Output.DeepClone(), ContextBinding = request.ContextBinding, OrderedParts = parts, ToolCalls = calls, Usage = usage, StopReason = stop,
+            NativeOutput = reportedModel is null ? null : (JsonArray)result.Output.DeepClone(),
+            ContextBinding = reportedModel is null ? null : request.ContextBinding,
+            OrderedParts = parts, ToolCalls = calls, Usage = result.Usage, StopReason = stop,
             ErrorMessage = failed ? refused ? "OpenAI refused this request." : "OpenAI Responses did not complete successfully." : null,
             FailureCategory = failed ? refused ? LlmFailureCategory.ContentPolicy : LlmFailureCategory.ProviderError : null };
     }
+
+    private static ChatToolUseResponse ReadInertReply(JsonElement wire, string model)
+    {
+        if (InertTextProtocol.String(wire, "status") != "completed" || string.IsNullOrWhiteSpace(ReadString(wire, "id"))
+            || InertTextProtocol.HasData(wire, "error") || InertTextProtocol.HasData(wire, "incomplete_details")
+            || InertTextProtocol.Field(wire, "output") is not { ValueKind: JsonValueKind.Array } output)
+            throw InertTextProtocol.InvalidReply();
+        var text = new StringBuilder();
+        var final = false;
+        var refused = false;
+        foreach (var item in output.EnumerateArray())
+        {
+            if (final) throw InertTextProtocol.InvalidReply();
+            if (ReadString(item, "type") == "reasoning")
+            {
+                // Provider-internal reasoning may accompany the final message. Do not retain it or any replay state.
+                if (InertTextProtocol.HasData(item, "status") && ReadString(item, "status") != "completed") throw InertTextProtocol.InvalidReply();
+                continue;
+            }
+            if (ReadString(item, "type") != "message" || ReadString(item, "role") != "assistant"
+                || ReadString(item, "status") != "completed" || InertTextProtocol.Field(item, "content") is not { ValueKind: JsonValueKind.Array } parts
+                || parts.GetArrayLength() == 0) throw InertTextProtocol.InvalidReply();
+            // Older models omit phase. Commentary can accompany a later final answer but cannot itself supply an edit.
+            var phase = InertTextProtocol.Field(item, "phase");
+            final = phase.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                    || phase.ValueKind == JsonValueKind.String && phase.ValueEquals("final_answer");
+            if (!final && (phase.ValueKind != JsonValueKind.String || !phase.ValueEquals("commentary"))) throw InertTextProtocol.InvalidReply();
+            foreach (var part in parts.EnumerateArray())
+            {
+                if (!InertTextProtocol.EmptyOrAbsentArray(part, "annotations"))
+                    throw InertTextProtocol.InvalidReply();
+                if (ReadString(part, "type") == "refusal" && final && parts.GetArrayLength() == 1
+                    && ReadString(part, "refusal") is not null && InertTextProtocol.Field(part, "text").ValueKind == JsonValueKind.Undefined)
+                    refused = true;
+                else if (ReadString(part, "type") == "output_text" && ReadString(part, "text") is { } value
+                         && InertTextProtocol.Field(part, "refusal").ValueKind == JsonValueKind.Undefined)
+                {
+                    if (final) text.Append(value);
+                }
+                else throw InertTextProtocol.InvalidReply();
+            }
+        }
+        if (!final) throw InertTextProtocol.InvalidReply();
+        return new() { Provider = "OpenAI", Model = model, ModelIdentity = ToolUseResponseEvidence.ReadModel(wire, "model"),
+            ToolCalls = [], Text = refused ? null : text.ToString(), Usage = ReadMeasuredUsage(wire),
+            StopReason = refused ? ChatStopReason.Error : ChatStopReason.EndTurn, FailureCategory = refused ? LlmFailureCategory.ContentPolicy : null,
+            ErrorMessage = refused ? "OpenAI declined this request." : null };
+    }
+
+    private static bool RequiresNativeIdentity(ChatToolUseRequest request)
+        => request.SteeringSession is not null || request.Computer is not null || request.PreviousResponseId is not null
+           || request.ToolExecutionProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent;
+
+    private static Result ReadResult(JsonElement wire)
+    {
+        var result = wire.Deserialize<Result>(Json) ?? throw new InvalidDataException("Responses returned a null result.");
+        return result with
+        {
+            Id = ReadString(wire, "id"),
+            Model = ToolUseResponseEvidence.ReadModel(wire, "model").Model,
+            Usage = ReadMeasuredUsage(wire),
+        };
+    }
+
+    private static string? ReadString(JsonElement source, string name)
+        => ToolUseResponseEvidence.ReadUniqueField(source, name) is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
+
+    private static ChatUsage? ReadMeasuredUsage(JsonElement wire)
+    {
+        if (ToolUseResponseEvidence.ReadUniqueField(wire, "usage") is not { ValueKind: JsonValueKind.Object } usage
+            || ToolUseResponseEvidence.ReadCount(usage, "input_tokens") is not { } input
+            || ToolUseResponseEvidence.ReadCount(usage, "output_tokens") is not { } output
+            || (long)input + output > int.MaxValue) return null;
+        if (ToolUseResponseEvidence.ReadCount(usage, "total_tokens", missingValue: input + output) != input + output
+            || ReadSubset(usage, "input_tokens_details", "cached_tokens") is not { } cached || cached > input
+            || ReadSubset(usage, "output_tokens_details", "reasoning_tokens") is not { } reasoning || reasoning > output) return null;
+        return new(input, output) { CachedInputTokens = cached, ReasoningTokens = reasoning };
+    }
+
+    private static int? ReadSubset(JsonElement usage, string detailsName, string countName)
+        => ToolUseResponseEvidence.ReadUniqueField(usage, detailsName) switch
+        {
+            { ValueKind: JsonValueKind.Undefined } => 0,
+            { ValueKind: JsonValueKind.Object } details => ToolUseResponseEvidence.ReadCount(details, countName, missingValue: 0),
+            _ => null,
+        };
 
     private static string? ResolveRequestedEffort(LlmRouterOptions options)
     {

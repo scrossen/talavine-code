@@ -156,6 +156,11 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         // another window) must observe the prior turn's committed history.
         await using var execution = await _executions.AcquireAsync(request.ConversationId, ct);
         ct.ThrowIfCancellationRequested();
+        if (request.CheckTurnAdmissionAsync is { } check && await check(ct).ConfigureAwait(false) is { } hold)
+        {
+            yield return new TurnErrored(Guid.NewGuid().ToString("N"), hold);
+            yield break;
+        }
         request = request with
         {
             CommunicationScope = request.CommunicationScope ?? AgentCommunicationScope.None
@@ -306,6 +311,13 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
 
         var discoverableTools = ApplyToolExclusions(resolved.Tools, request.ExcludedToolIds);
         var routedTools = RouteTools(request, effectiveProfile, discoverableTools);
+        Func<CancellationToken, Task<IReadOnlyList<ToolDescriptor>>>? refreshDiscoverableTools = request.MissionObjectiveId is not null ? null : async token =>
+        {
+            var fresh = await _profileResolver.ResolveAsync(request.ConversationId, resolved.Snapshot.Id, token);
+            // Missing profiles never fall back to another profile's tool authority.
+            if (fresh.Snapshot.Id != resolved.Snapshot.Id) return [];
+            return ApplyToolExclusions(await FilterToolsAsync(request, fresh.Snapshot, fresh.Tools, token), request.ExcludedToolIds);
+        };
 
         // One attribution object serves both the runner's ambient set (for
         // tools that run during the engine stream) and the engine's
@@ -331,6 +343,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             RepairAuthority = request.RepairAuthority,
             GoalMessageGoalId = request.GoalId,
             GoalMessageLeaseToken = request.GoalMessageLeaseToken,
+            HostCompletionBarrier = request.HostCompletionBarrier,
             MissionObjectiveId = request.MissionObjectiveId,
             MissionAttempt = request.MissionAttempt,
             MissionBudgetReference = request.MissionBudgetReference,
@@ -340,6 +353,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             GetMissionWriteBaseAsync = request.GetMissionWriteBaseAsync,
             GetMissionTurnYieldReasonAsync = request.GetMissionTurnYieldReasonAsync,
             AdmittedToolIds = discoverableTools.Select(t => t.ToolId).ToHashSet(StringComparer.Ordinal),
+            ResolveDiscoverableToolsAsync = refreshDiscoverableTools ?? (_ => Task.FromResult(discoverableTools)),
             ValidateMissionToolDispatchAsync = request.ValidateMissionToolDispatchAsync,
             WorkspaceRoot = string.IsNullOrWhiteSpace(request.WorkspaceRoot) ? null : request.WorkspaceRoot,
         };
@@ -454,14 +468,35 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                 }
             }
         }
+        // Keep the most recent stage while the engine is awaiting routing.
+        // It belongs to this live stream, not to the durable transcript.
+        ModelCheckProgress? pendingModelCheck = null;
+        ModelCheckProgress? pendingModelCheckRetry = null;
         var session = new AgentSession
         {
             GoalId = request.GoalId, GoalMailbox = request.GoalMailbox, GoalMessageLeaseToken = request.GoalMessageLeaseToken,
+            ContextObservation = request.ContextObservation,
+            CheckContextDispatchAsync = request.ContextObservation is null ? null : request.CheckTurnAdmissionAsync,
             VisionRecovery = request.VisionRecovery,
             DisableRouteFallback = request.DisableRouteFallback,
             CompactWorkingContextFirst = request.CompactWorkingContextFirst,
             ProcedureContext = request.ProcedureContext,
             ModelRequest = request.ModelRequest?.Snapshot(),
+            LocalInferenceRoute = request.LocalInferenceRoute,
+            RouteSwitch = request.RouteSwitch,
+            ModelScoutProgress = (stage, completedChecks) =>
+            {
+                var update = new ModelCheckProgress(turnId, stage, completedChecks);
+                if (stage == ModelScoutProgress.RetryingModelCheck)
+                {
+                    Interlocked.Exchange(ref pendingModelCheck, null);
+                    Interlocked.Exchange(ref pendingModelCheckRetry, update);
+                }
+                else
+                {
+                    Interlocked.Exchange(ref pendingModelCheck, update);
+                }
+            },
             ConversationId = request.ConversationId,
             // Routing/control audit joins against the durable AgentChatTurn row,
             // not the ephemeral event-stream id used by TurnEvent rendering.
@@ -476,13 +511,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             InvokeSoleReadOnlyToolOnFirstMiss = routedTools.Metadata.InvokeSoleReadOnlyToolOnFirstMiss,
             AllowToolResultFinalAnswer = routedTools.Metadata.AllowToolResultFinalAnswer,
             DiscoverableTools = discoverableTools,
-            RefreshDiscoverableToolsAsync = request.MissionObjectiveId is not null ? null : async token =>
-            {
-                var fresh = await _profileResolver.ResolveAsync(request.ConversationId, resolved.Snapshot.Id, token);
-                // Missing profiles must not silently fall back to a different profile's tools.
-                if (fresh.Snapshot.Id != resolved.Snapshot.Id) return [];
-                return ApplyToolExclusions(await FilterToolsAsync(request, fresh.Snapshot, fresh.Tools, token), request.ExcludedToolIds);
-            },
+            RefreshDiscoverableToolsAsync = refreshDiscoverableTools,
             TurnContext = currentTurnContext,
             SteeringSource = steeringSource,
             WorkingContext = workingContext,
@@ -672,6 +701,11 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                         inFlightMoveNext = engineEnumerator.MoveNextAsync().AsTask();
                         while (!inFlightMoveNext.IsCompleted)
                         {
+                            if (!ct.IsCancellationRequested && Interlocked.Exchange(ref pendingModelCheckRetry, null) is { } retry)
+                                yield return retry;
+                            if (!ct.IsCancellationRequested && Interlocked.Exchange(ref pendingModelCheck, null) is { } modelCheck)
+                                yield return modelCheck;
+
                             // Drain permission requests while the engine is blocked
                             // inside a tool waiting for consent. Without this polling
                             // path, the UI only saw permission prompts after the tool
@@ -718,6 +752,11 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                             if (engineQuiesced) inFlightMoveNext = null;
                             break;
                         }
+
+                        if (Interlocked.Exchange(ref pendingModelCheckRetry, null) is { } lastRetry)
+                            yield return lastRetry;
+                        if (Interlocked.Exchange(ref pendingModelCheck, null) is { } lastModelCheck)
+                            yield return lastModelCheck;
 
                         bool movedNext;
                         try
@@ -1230,7 +1269,8 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             didError,
             durablePrefixAdvanced,
             interventionMarker,
-            CancellationToken.None);
+            CancellationToken.None,
+            ct);
 
         if (completionValidationFailure is not null)
         {
@@ -1624,7 +1664,26 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         CancellationToken ct)
     {
         var injectorNames = _injectorList?.GetForProfile(resolved.Snapshot.Id) ?? Array.Empty<string>();
-        if (injectorNames.Count == 0) return resolved.Snapshot.SystemPrompt;
+        var basePrompt = resolved.Snapshot.SystemPrompt;
+        var standingSupplement = string.IsNullOrWhiteSpace(request.SystemPromptSupplement)
+            ? null
+            : request.SystemPromptSupplement.Trim();
+        var sources = new List<ContextSourceView>();
+        if (request.ContextObservation is not null && basePrompt.Length > 0)
+            sources.Add(new("Policy", null, "System instructions", "Included", basePrompt.Length));
+        if (standingSupplement is not null)
+        {
+            basePrompt = string.IsNullOrWhiteSpace(basePrompt)
+                ? standingSupplement
+                : basePrompt + "\n\n" + standingSupplement;
+            if (request.ContextObservation is not null)
+                sources.Add(new("Policy", null, "Standing instructions", "Included", standingSupplement.Length));
+        }
+        if (injectorNames.Count == 0)
+        {
+            request.ContextObservation?.SystemSources(sources);
+            return basePrompt;
+        }
 
         var ctxRequest = new ContextInjectionRequest(
             ConversationId: request.ConversationId,
@@ -1644,6 +1703,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             RegisterWorkingContextAuthorityRefresh: registerAuthorityRefresh,
             WorkspaceRoot: string.IsNullOrWhiteSpace(request.WorkspaceRoot) ? null : request.WorkspaceRoot)
         {
+            ObserveSource = request.ContextObservation is null ? null : row => { if (sources.Count < 128) sources.Add(row); },
             ToolsWithheldByUser = UserToolUseRestriction.WithholdsAllTools(request),
             AuthenticatedOriginalUserMessage = request.MissionObjectiveId is not null ? request.MissionOriginalUserIntent : request.AuthenticatedOriginalUserMessage,
             UnattendedAgentTurn = request.UnattendedAgentTurn,
@@ -1651,9 +1711,10 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         };
 
         var block = await _injectors.BuildCombinedAsync(injectorNames, ctxRequest, ct);
-        if (string.IsNullOrWhiteSpace(block)) return resolved.Snapshot.SystemPrompt;
+        request.ContextObservation?.SystemSources(sources);
+        if (string.IsNullOrWhiteSpace(block)) return basePrompt;
 
-        return resolved.Snapshot.SystemPrompt + "\n\n" + block;
+        return string.IsNullOrWhiteSpace(basePrompt) ? block : basePrompt + "\n\n" + block;
     }
 
     /// <summary>
@@ -1995,7 +2056,8 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         bool didError,
         bool durablePrefixAdvanced,
         long interventionMarker,
-        CancellationToken ct)
+        CancellationToken ct,
+        CancellationToken completionCt)
     {
         string? metadataJson = null;
         var completedOk = false;
@@ -2088,6 +2150,10 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             return TurnPersistenceResult.Failure;
         }
 
+        // Retaining completed receipts is non-cancellable; further model work
+        // is still owned by the foreground turn and must honor Stop.
+        if (completedOk && completionCt.IsCancellationRequested)
+            return TurnPersistenceResult.ValidationFailure;
         if (!completedOk || _completionHandlers.Count == 0)
             return didError ? TurnPersistenceResult.Success : new(completedOk);
 
@@ -2121,7 +2187,14 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         {
             try
             {
-                await handler.OnTurnCompletedAsync(completedContext, ct);
+                completionCt.ThrowIfCancellationRequested();
+                await handler.OnTurnCompletedAsync(completedContext, completionCt);
+                completionCt.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException) when (completionCt.IsCancellationRequested)
+            {
+                _logger.LogInformation("Completion work stopped for turn {TurnId}; saved output remains unverified.", turnRow.Id);
+                return TurnPersistenceResult.ValidationFailure;
             }
             catch (Exception ex)
             {

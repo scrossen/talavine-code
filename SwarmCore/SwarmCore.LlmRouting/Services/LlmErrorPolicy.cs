@@ -108,6 +108,7 @@ public static class LlmErrorPolicy
     [
         "context length",
         "context_length_exceeded",
+        "input character limit exceeded",
         "context window",
         "maximum context",
         "too many tokens",
@@ -160,7 +161,8 @@ public static class LlmErrorPolicy
     /// structured HTTP status over the message text when one is available.
     /// </summary>
     public static LlmFailureCategory Classify(Exception? exception)
-        => exception is LlmProviderHttpException typed ? typed.Category : exception is null
+        => exception is ModelResponseFailureException responseFailure ? responseFailure.Category
+            : exception is LlmProviderHttpException typed ? typed.Category : exception is null
             ? LlmFailureCategory.ProviderError
             : Classify(exception.Message, TryGetHttpStatusCode(exception));
 

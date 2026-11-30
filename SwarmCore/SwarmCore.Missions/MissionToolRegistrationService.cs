@@ -10,7 +10,7 @@ namespace SwarmCore.Missions;
 
 /// <summary>Assistant capability catalog is also the host's public tool/API discovery surface.</summary>
 public sealed class MissionToolRegistrationService(ICapabilityCatalog catalog, IServiceProvider services,
-    OptionalHostCapabilityPolicy? hostCapabilities = null) : IHostedService
+    OptionalHostCapabilityPolicy? hostCapabilities = null) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     private readonly OptionalHostCapabilityPolicy _hostCapabilities = hostCapabilities
         ?? services.GetService<OptionalHostCapabilityPolicy>() ?? OptionalHostCapabilityPolicy.Unrestricted;

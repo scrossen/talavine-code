@@ -20,10 +20,12 @@ public sealed class FilePendingToolCallJournal : IPendingToolCallJournal
         Converters = { new JsonStringEnumConverter() },
     };
     private readonly string _directory;
+    private readonly FileTaskOwnership _ownership;
     private readonly object _gate = new();
 
     public FilePendingToolCallJournal(SwarmCodeDataPaths paths)
     {
+        _ownership = new(paths);
         _directory = paths.PendingToolCallsDirectory;
         Directory.CreateDirectory(_directory);
     }
@@ -47,6 +49,7 @@ public sealed class FilePendingToolCallJournal : IPendingToolCallJournal
     /// </summary>
     private void AppendLines(string conversationId, IEnumerable<string> lines)
     {
+        using var owner = _ownership.Write(conversationId);
         lock (_gate)
         {
             using var stream = new FileStream(PathFor(conversationId), FileMode.Append, FileAccess.Write, FileShare.Read);
@@ -95,6 +98,7 @@ public sealed class FilePendingToolCallJournal : IPendingToolCallJournal
 
     public Task ClearAsync(string conversationId, CancellationToken ct = default)
     {
+        using var owner = _ownership.Write(conversationId, cleanup: true);
         lock (_gate)
         {
             var path = PathFor(conversationId);

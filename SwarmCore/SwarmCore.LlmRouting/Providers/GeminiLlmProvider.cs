@@ -49,7 +49,9 @@ public class GeminiLlmProvider : LlmProviderBase, ILlmModelCatalogProvider
 
     private async Task<List<string>> DiscoverModelsAsync(bool strict, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var apiKey = await ApiKeyProvider.GetApiKeyAsync(ProviderName);
+        ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(apiKey))
         {
             Logger.LogTrace("Gemini model discovery skipped because no API key is configured; using defaults");
@@ -81,7 +83,7 @@ public class GeminiLlmProvider : LlmProviderBase, ILlmModelCatalogProvider
             Logger.LogInformation("Gemini: fetched {Count} models from API", _cachedModels.Count);
             return _cachedModels;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             if (strict) throw new InvalidOperationException("Could not load the provider model catalog. Check the connection and refresh, or enter a custom model ID.", ex);
             Logger.LogDebug(ex, "Failed to fetch Gemini model list from API; using defaults");

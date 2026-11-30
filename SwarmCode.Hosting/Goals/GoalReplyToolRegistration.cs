@@ -22,7 +22,7 @@ public sealed record GoalReportsListInput(int Offset = 0, int Take = 30);
 
 /// <summary>Only a goal's real worker can reply. There is deliberately no model-facing send-to-goal or resume tool.</summary>
 public sealed class GoalReplyToolRegistration(ICapabilityCatalog catalog, IGoalMailbox mailbox, ICodingGoalStore goals, IGoalResultLedger? results = null,
-    IGoalReportLedger? reports = null) : IHostedService
+    IGoalReportLedger? reports = null) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken ct)
     {

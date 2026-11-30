@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Abstractions.LlmRouting.Decisions;
+using SwarmCore.Coding.Agents;
 
 namespace SwarmCode.Hosting;
 
@@ -19,6 +20,16 @@ public sealed record WorkspaceSessionInfo(
     /// <summary>Temporary session: personal memory is neither read nor written for its turns.</summary>
     public bool Temporary { get; init; }
     public long AssistanceRevision { get; init; }
+    public bool LocalInferenceOnly { get; init; }
+    public bool InheritedLocalInferenceOnly { get; init; }
+    // Only explicit choices/return-to-automatic advance this field. Execution observations have their own selection revision.
+    public long StartingPreferenceRevision { get; init; }
+    public Guid? LastStartingCommand { get; init; }
+    public long DestinationRevision { get; init; }
+    public bool HasModelBudgetAccount { get; init; }
+    // A fork publishes its empty, independently funded account atomically with its catalog row.
+    // This seed is retired before the first physical charge. It cannot recreate a used ledger.
+    public decimal? InitialForkBudgetUsd { get; init; }
     public SwarmCore.Abstractions.Collaboration.TurnAssistanceOptions Assistance { get; init; } = new();
     // Null means legacy: never silently reclassify an existing conversation as new.
     public SessionModelSelection? Selection { get; init; }
@@ -35,6 +46,12 @@ public sealed record WorkspaceSessionInfo(
     /// </summary>
     public string? WorkingRoot { get; init; }
 
+    /// <summary>Git identity and ownership recorded when an explicit task worktree was selected.</summary>
+    public TaskWorktreeBinding? TaskWorktree { get; init; }
+    // The operation UUID is the task ID. This receipt retires with the task's normal deletion tombstone.
+    public string? CreationFingerprint { get; init; }
+    public SwarmCore.Coding.Ide.TaskCreationSelection? CreationSelection { get; init; }
+
     /// <summary>An agent's inherited permission mode (the starting session's mode at spawn); its turns never run less cautiously.</summary>
     public string? PermissionMode { get; init; }
 }
@@ -43,7 +60,7 @@ public sealed record WorkspaceSessionInfo(
 /// Durable index of sessions and recently opened repositories, stored as JSON under the
 /// data directory. Small enough to rewrite whole on every change.
 /// </summary>
-public sealed class WorkspaceSessionCatalog
+public sealed partial class WorkspaceSessionCatalog
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private readonly string _path;
@@ -109,14 +126,32 @@ public sealed class WorkspaceSessionCatalog
     public async Task<IReadOnlyList<string>> RecentRepositoriesAsync(CancellationToken ct = default)
         => (await LoadAsync(ct).ConfigureAwait(false)).RecentRepositories.Where(r => !_paths.IsChatWorkspace(r)).ToList();
 
+    public async Task<IReadOnlyList<string>> ObserveRecentRepositoriesAsync(CancellationToken ct = default)
+        => !File.Exists(_path) ? [] : (await ParseAsync(ct).ConfigureAwait(false)).RecentRepositories.Where(r => !_paths.IsChatWorkspace(r)).ToList();
+
+    internal async Task<bool> ObservePendingIntegrationAsync(string workingRoot, CancellationToken ct)
+        => File.Exists(_path) && (await ParseAsync(ct).ConfigureAwait(false)).PendingTaskIntegrations.Any(
+            item => IsWithinCheckout(workingRoot, item.Binding.DestinationPath));
+
     public async Task<WorkspaceSessionInfo> CreateAsync(string repositoryRoot, string? title = null, string? laneName = null, CancellationToken ct = default, string? model = null, string? parentSessionId = null,
-        string? workingRoot = null, string? permissionMode = null)
+        string? workingRoot = null, string? permissionMode = null, bool userSelected = false)
+        => await CreateCoreAsync(repositoryRoot, title, laneName, ct, model, parentSessionId, workingRoot, permissionMode, userSelected,
+            Guid.NewGuid().ToString("N"), null, null).ConfigureAwait(false);
+
+    private async Task<WorkspaceSessionInfo> CreateCoreAsync(string repositoryRoot, string? title, string? laneName,
+        CancellationToken ct, string? model, string? parentSessionId, string? workingRoot, string? permissionMode,
+        bool userSelected, string id, TaskWorktreeBinding? taskWorktree, Func<Task>? materializeWorktree,
+        Func<Task>? verifyWorktreeBeforePublication = null, CheckedTaskPublication? creation = null)
     {
+        if (userSelected && (string.IsNullOrWhiteSpace(laneName) || string.IsNullOrWhiteSpace(model)))
+            throw new ArgumentException("A user-selected starting route requires both a lane and model.");
         var root = Normalize(repositoryRoot);
         var now = DateTime.UtcNow;
-        var session = new WorkspaceSessionInfo(Guid.NewGuid().ToString("N"), string.IsNullOrWhiteSpace(title) ? "New session" : title.Trim(), root, now, now, laneName)
+        var session = new WorkspaceSessionInfo(id, string.IsNullOrWhiteSpace(title) ? "New session" : title.Trim(), root, now, now, laneName)
         {
-            Selection = new SessionModelSelection { Route = laneName, Model = model },
+            Selection = userSelected
+                ? ModelSelectionPolicy.UserChoice(new(), laneName!, model!)
+                : new SessionModelSelection { Route = laneName, Model = model },
             ModelChoices = !string.IsNullOrWhiteSpace(laneName) && !string.IsNullOrWhiteSpace(model)
                 ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [laneName] = model.Trim() }
                 : new Dictionary<string, string>(),
@@ -124,13 +159,72 @@ public sealed class WorkspaceSessionCatalog
             ParentSessionId = parentSessionId,
             Temporary = parentSessionId is not null,
             WorkingRoot = string.IsNullOrWhiteSpace(workingRoot) ? null : Normalize(workingRoot),
+            TaskWorktree = taskWorktree,
             PermissionMode = permissionMode,
         };
-        await MutateAsync(doc =>
+        var replay = false;
+        await MutateAsync(async doc =>
         {
+            if (creation is not null)
+            {
+                if (doc.DeletedSessionIds.Contains(id))
+                    throw new SwarmCore.Coding.Ide.TaskCreationException("retired", "This task was deleted.");
+                if (doc.Sessions.SingleOrDefault(existing => existing.Id == id) is { } saved)
+                {
+                    creation.CheckFingerprint(saved.CreationFingerprint);
+                    session = saved;
+                    replay = true;
+                    return;
+                }
+                var pending = doc.PendingTaskWorktrees.SingleOrDefault(item => item.TaskId == id);
+                if (pending is not null)
+                {
+                    creation.CheckFingerprint(pending.CreationFingerprint);
+                    if (doc.Sessions.Any(other => ReferencesWorktree(other, pending.Binding)))
+                        throw new SwarmCore.Coding.Ide.TaskCreationException("pending", "Another task uses the interrupted worktree. Its files were kept.");
+                }
+                var plan = await creation.Prepare(pending?.Binding).ConfigureAwait(false);
+                taskWorktree = plan.Binding;
+                materializeWorktree = plan.Materialize;
+                verifyWorktreeBeforePublication = plan.Verify;
+                session = session with { TaskWorktree = taskWorktree, WorkingRoot = taskWorktree.Worktree.WorkingRoot,
+                    CreationFingerprint = creation.Fingerprint, CreationSelection = creation.Selection };
+                if (pending is not null) doc.PendingTaskWorktrees.Remove(pending);
+            }
+            if (parentSessionId is not null)
+            {
+                var parent = doc.Sessions.SingleOrDefault(s => s.Id == parentSessionId)
+                    ?? throw new InvalidOperationException("The parent task was deleted. A child task cannot inherit its settings.");
+                session = session with { LocalInferenceOnly = parent.LocalInferenceOnly, InheritedLocalInferenceOnly = parent.LocalInferenceOnly };
+            }
+            if (taskWorktree is not null)
+            {
+                if (doc.Sessions.Any(existing => existing.Id == id)) throw new InvalidOperationException("The task was already published.");
+                if (materializeWorktree is not null)
+                {
+                    if (doc.PendingTaskWorktrees.Count >= 32)
+                        throw new InvalidOperationException("Too many incomplete worktrees are retained. Review them before creating another.");
+                    doc.PendingTaskWorktrees.Add(new(id, taskWorktree, creation?.Fingerprint));
+                    await SaveUnderLeaseAsync(doc, ct, remember: false).ConfigureAwait(false);
+                    await materializeWorktree().ConfigureAwait(false);
+                }
+                await TaskWorktrees.ValidateBindingAsync(taskWorktree, ct).ConfigureAwait(false);
+                if (verifyWorktreeBeforePublication is not null) await verifyWorktreeBeforePublication().ConfigureAwait(false);
+                if (creation is not null)
+                    session = session with { TaskWorktree = taskWorktree with {
+                        CheckedSourceIdentity = null, CheckedProjectPath = null,
+                        CheckedCommonIdentity = SwarmCore.Coding.Ide.TaskCreationIdentity.Capture(taskWorktree.CommonGitDirectory),
+                        CheckedWorkingIdentity = SwarmCore.Coding.Ide.TaskCreationIdentity.Capture(taskWorktree.Worktree.Path, taskWorktree.Worktree.WorkingRoot) } };
+                doc.PendingTaskWorktrees.RemoveAll(item => item.TaskId == id);
+            }
+            else if (parentSessionId is not null && session.WorkingRoot is { } inheritedRoot
+                && doc.Sessions.Any(existing => existing.TaskWorktree is { } task
+                    && IsWithinCheckout(inheritedRoot, task.Worktree.Path))
+                && !Directory.Exists(inheritedRoot))
+                throw new InvalidOperationException("The parent task's working folder is unavailable.");
             doc.Sessions.Add(session);
             if (!_paths.IsChatWorkspace(root)) Touch(doc.RecentRepositories, root);
-        }, ct).ConfigureAwait(false);
+        }, ct, skipSave: () => replay, requireReadable: creation is not null).ConfigureAwait(false);
         return session;
     }
 
@@ -154,12 +248,19 @@ public sealed class WorkspaceSessionCatalog
                 ?? throw new InvalidOperationException("The source session no longer exists.");
             if (source.ParentSessionId is not null)
                 throw new InvalidOperationException("Fork a main conversation, rather than an agent's session.");
+            if (source.TaskWorktree is { } sourceWorktree)
+                await TaskWorktrees.ValidateBindingAsync(sourceWorktree, ct).ConfigureAwait(false);
             var now = DateTime.UtcNow;
+            var forkAllowance = (await LoadBudgetUnderLeaseAsync(source.Id, ct).ConfigureAwait(false)).View(source.Id).RemainingUsd;
             fork = source with
             {
-                Id = Guid.NewGuid().ToString("N"), Title = "Fork: " + source.Title,
+                Id = Guid.NewGuid().ToString("N"), Title = "Fork: " + source.Title, CreationFingerprint = null, CreationSelection = null,
                 CreatedUtc = now, LastActivityUtc = now, ForkedFromSessionId = source.Id,
+                DestinationRevision = 0,
+                HasModelBudgetAccount = forkAllowance.HasValue, InitialForkBudgetUsd = forkAllowance,
+                InheritedLocalInferenceOnly = false,
                 ModelChoices = new Dictionary<string, string>(source.ModelChoices, StringComparer.OrdinalIgnoreCase),
+                TaskWorktree = source.TaskWorktree is { } taskWorktree ? taskWorktree with { Ownership = TaskWorktreeOwnership.Shared } : null,
             };
             await prepare(source, fork).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
@@ -182,6 +283,7 @@ public sealed class WorkspaceSessionCatalog
     public Task EnsureAsync(string id, string repositoryRoot, CancellationToken ct = default)
         => MutateAsync(doc =>
         {
+            if (doc.DeletedSessionIds.Contains(id)) throw new InvalidOperationException("This task was deleted. Start a new task.");
             if (!doc.Sessions.Any(s => s.Id == id)) doc.Sessions.Add(new(id, "New session", Normalize(repositoryRoot), DateTime.UtcNow, DateTime.UtcNow)
             { Selection = new() });
         }, ct);
@@ -201,8 +303,46 @@ public sealed class WorkspaceSessionCatalog
             Title = s.Title == "New session" && !string.IsNullOrWhiteSpace(titleHint) ? TitleFrom(titleHint) : s.Title,
         }, ct);
 
-    public Task DeleteAsync(string id, CancellationToken ct = default)
-        => MutateAsync(doc => doc.Sessions.RemoveAll(s => s.Id == id), ct);
+    public async Task DeleteAsync(string id, CancellationToken ct = default)
+    {
+        var ownership = new FileTaskOwnership(_paths);
+        using var owner = ownership.Write(id, explicitOperation: true, cleanup: true);
+        await MutateAsync(async doc =>
+        {
+            if (doc.Sessions.Any(s => s.Id == id && s.HasModelBudgetAccount))
+            {
+                var account = await LoadBudgetUnderLeaseAsync(id, ct).ConfigureAwait(false);
+                if (account.View(id).HeldUsd > 0)
+                    throw new InvalidOperationException("A provider charge is outstanding. Reconcile the root budget before deleting this task.");
+            }
+            if (doc.Sessions.RemoveAll(s => s.Id == id) > 0)
+            {
+                doc.DeletedSessionIds.Add(id);
+                doc.PendingPayloadCleanup.Add(id);
+            }
+        }, ct, committed: doc => { if (doc.DeletedSessionIds.Contains(id)) ownership.MarkDeleting(id); }).ConfigureAwait(false);
+    }
+
+    internal static bool IsDeleted(SwarmCodeDataPaths paths, string id)
+    {
+        if (!File.Exists(paths.SessionIndexPath)) return false;
+        using var stream = new FileStream(paths.SessionIndexPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var doc = JsonSerializer.Deserialize<Document>(stream, Json) ?? throw new InvalidDataException("The task catalog could not be read.");
+        return doc.DeletedSessionIds.Contains(id);
+    }
+
+    /// <summary>A passive view never repairs or quarantines the profile index.</summary>
+    public async Task<WorkspaceSessionInfo?> ObserveAsync(string id, CancellationToken ct = default)
+        => File.Exists(_path) ? (await ParseAsync(ct).ConfigureAwait(false)).Sessions.SingleOrDefault(s => s.Id == id) : null;
+
+    public async Task<IReadOnlyList<WorkspaceSessionInfo>> ObserveListAsync(string? repositoryRoot = null, CancellationToken ct = default)
+    {
+        if (!File.Exists(_path)) return [];
+        var doc = await ParseAsync(ct).ConfigureAwait(false);
+        var root = repositoryRoot is null ? null : Normalize(repositoryRoot);
+        return doc.Sessions.Where(s => root is null || s.RepositoryRoot.Equals(root, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.LastActivityUtc).ToArray();
+    }
 
     /// <summary>Marks a session temporary (memory off for its turns) or ordinary.</summary>
     public Task SetAssistanceAsync(string id, SwarmCore.Abstractions.Collaboration.TurnAssistanceOptions value, long expectedRevision, CancellationToken ct = default)
@@ -226,7 +366,7 @@ public sealed class WorkspaceSessionCatalog
         => Update(id, s =>
         {
             var models = new Dictionary<string, string>(s.ModelChoices, StringComparer.OrdinalIgnoreCase) { [lane] = model };
-            return s with { ModelChoices = models, LaneName = lane,
+            return s with { ModelChoices = models, LaneName = lane, StartingPreferenceRevision = checked(s.StartingPreferenceRevision + 1), LastStartingCommand = null,
                 Selection = ModelSelectionPolicy.UserChoice(s.Selection ?? new(), lane, model) };
         }, ct);
 
@@ -276,7 +416,7 @@ public sealed class WorkspaceSessionCatalog
     }
 
     public Task RequestReassessmentAsync(string id, CancellationToken ct = default)
-        => Update(id, s => s with { Selection = (s.Selection ?? new()) with
+        => Update(id, s => s with { StartingPreferenceRevision = checked(s.StartingPreferenceRevision + 1), LastStartingCommand = null, Selection = (s.Selection ?? new()) with
         { Revision = (s.Selection?.Revision ?? 0) + 1, UserSelected = false, Origin = ModelSelectionOrigin.Decision,
             Reassessment = ModelReassessment.UserRequested } }, ct);
 
@@ -293,23 +433,39 @@ public sealed class WorkspaceSessionCatalog
             if (i >= 0) doc.Sessions[i] = change(doc.Sessions[i]);
         }, ct).ConfigureAwait(false);
 
-    private async Task MutateAsync(Action<Document> change, CancellationToken ct)
+    private Task MutateAsync(Action<Document> change, CancellationToken ct, Action<Document>? committed = null)
+        => MutateAsync(doc => { change(doc); return Task.CompletedTask; }, ct, committed);
+
+    private async Task MutateAsync(Func<Document, Task> change, CancellationToken ct, Action<Document>? committed = null,
+        Func<bool>? skipSave = null, bool requireReadable = false)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using var lease = await AcquireLeaseAsync(ct).ConfigureAwait(false);
+            using var lease = await AcquireLeaseAsync(ct, requireExistingDirectory: requireReadable).ConfigureAwait(false);
             // A fresh copy under the lease: never the cached document, which readers share.
-            var doc = await ReadOrQuarantineUnderLeaseAsync(ct).ConfigureAwait(false);
-            change(doc);
-            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-            var tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(doc, Json), ct).ConfigureAwait(false);
-            File.Move(tmp, _path, overwrite: true);
-            Remember(doc);
+            var doc = requireReadable && File.Exists(_path) ? await ParseAsync(ct).ConfigureAwait(false)
+                : await ReadOrQuarantineUnderLeaseAsync(ct).ConfigureAwait(false);
+            await change(doc).ConfigureAwait(false);
+            if (skipSave?.Invoke() == true) return;
+            await SaveUnderLeaseAsync(doc, ct, committed: committed).ConfigureAwait(false);
         }
         finally { _gate.Release(); }
         Changed?.Invoke();
+    }
+
+    private async Task SaveUnderLeaseAsync(Document doc, CancellationToken ct, bool remember = true, Action<Document>? committed = null)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        var tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(doc, Json), ct).ConfigureAwait(false);
+            File.Move(tmp, _path, overwrite: true);
+            committed?.Invoke(doc);
+            if (remember) Remember(doc);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
     private async Task<Document> LoadAsync(CancellationToken ct)
@@ -381,9 +537,9 @@ public sealed class WorkspaceSessionCatalog
         else _cached = null;
     }
 
-    private async Task<FileStream> AcquireLeaseAsync(CancellationToken ct)
+    private async Task<FileStream> AcquireLeaseAsync(CancellationToken ct, bool requireExistingDirectory = false)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        if (!requireExistingDirectory) Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var until = DateTime.UtcNow.AddSeconds(10);
         while (true)
         {
@@ -397,6 +553,9 @@ public sealed class WorkspaceSessionCatalog
         }
     }
 
+    // Keep the saved checkout and selector fixed from validation through local command admission.
+    internal Task<FileStream> AcquireControlAdmissionAsync(CancellationToken ct) => AcquireLeaseAsync(ct);
+
     private static void Touch(List<string> recent, string root)
     {
         recent.RemoveAll(r => string.Equals(r, root, StringComparison.OrdinalIgnoreCase));
@@ -408,7 +567,16 @@ public sealed class WorkspaceSessionCatalog
 
     private sealed class Document
     {
+        // Console sessions choose their own ID before first send. A delayed send may not
+        // recreate a deleted task as a fresh unrestricted task.
+        public HashSet<string> DeletedSessionIds { get; set; } = new(StringComparer.Ordinal);
+        public HashSet<string> PendingPayloadCleanup { get; set; } = new(StringComparer.Ordinal);
         public List<WorkspaceSessionInfo> Sessions { get; set; } = [];
         public List<string> RecentRepositories { get; set; } = [];
+        public List<PendingTaskWorktree> PendingTaskWorktrees { get; set; } = [];
+        public List<PendingTaskIntegration> PendingTaskIntegrations { get; set; } = [];
     }
+
+    private sealed record PendingTaskWorktree(string TaskId, TaskWorktreeBinding Binding, string? CreationFingerprint = null);
+    private sealed record PendingTaskIntegration(string TaskId, TaskWorktreeBinding Binding, TaskWorktreeReview Reviewed, string OperationId);
 }

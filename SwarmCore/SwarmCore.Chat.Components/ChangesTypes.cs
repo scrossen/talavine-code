@@ -3,7 +3,7 @@ namespace SwarmCore.Chat.Components;
 /// <summary>One changed file in a working tree, shaped like a <c>git status --porcelain</c> entry.</summary>
 /// <param name="Path">Repository-relative path.</param>
 /// <param name="Status">Two-character porcelain code, for example " M", "A ", "??".</param>
-public sealed record ChangedFile(string Path, string Status)
+public sealed record ChangedFile(string Path, string Status, string? OriginalPath = null)
 {
     /// <summary>add | del | mod: the colour class of the status code.</summary>
     public string Kind

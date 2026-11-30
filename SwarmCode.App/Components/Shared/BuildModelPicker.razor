@@ -26,6 +26,9 @@
 
 @code {
     [Parameter] public EventCallback<CodingModelChoice?> SelectionChanged { get; set; }
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly HashSet<Task> _catalogReads = [];
+    private Task? _initialization;
     private ModelSelectionCatalog? _catalog;
     private IReadOnlyList<CodingLane> _lanes = [];
     private IReadOnlyList<string> _models = [];
@@ -38,54 +41,91 @@
     private CodingLane? SelectedLane => _lanes.FirstOrDefault(l => l.Name == _lane);
     private string DefaultNote => App.Preferences.Current.DefaultModel is { Length: > 0 } model
         ? $"Your default is {App.Preferences.Current.DefaultLane} / {model}." : "Talavine Code will choose the starting model.";
-    protected override async Task OnInitializedAsync()
+    protected override Task OnInitializedAsync() => _initialization = InitializeAsync(_lifetime.Token);
+
+    protected virtual ModelSelectionCatalog CreateCatalog() => App.CreateModelSelectionCatalog();
+
+    private async Task InitializeAsync(CancellationToken ct)
     {
         try
         {
             var result = await Task.Run(async () =>
             {
-                var catalog = App.CreateModelSelectionCatalog();
-                try { await catalog.RefreshAsync(); return (Catalog: catalog, Lanes: catalog.Lanes); }
+                var catalog = CreateCatalog();
+                try { await catalog.RefreshAsync(ct); return (Catalog: catalog, Lanes: catalog.Lanes); }
                 catch { await catalog.DisposeAsync(); throw; }
-            });
+            }, ct);
             if (_disposed) { await result.Catalog.DisposeAsync(); return; }
             _catalog = result.Catalog;
             _lanes = result.Lanes;
         }
-        catch { _error = "Providers could not be loaded. Check your provider settings and reopen this form."; }
-        finally { _providersLoading = false; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch { if (!_disposed) _error = "Providers could not be loaded. Check your provider settings and reopen this form."; }
+        finally { if (!_disposed) _providersLoading = false; }
     }
     private async Task LaneChangedAsync(string name)
     {
+        if (_disposed) return;
         _lane = name;
         var generation = ++_generation;
         _error = null; _loading = false; _details = [];
-        if (SelectedLane is not { } lane || _catalog is null)
+        if (SelectedLane is not { } lane || _catalog is not { } catalog)
         {
             _model = ""; _models = []; await SelectionChanged.InvokeAsync(null); return;
         }
         _model = lane.Model; _models = [lane.Model]; _provider = lane.Provider;
         await SelectionChanged.InvokeAsync(new(_lane, _model));
-        var provider = await Task.Run(() => _catalog.Provider(lane));
-        if (_disposed || generation != _generation) return;
-        _provider = provider;
+        if (!IsCurrent(generation)) return;
         _loading = true;
+        var read = LoadModelsAsync(catalog, lane, generation, _lifetime.Token);
+        _catalogReads.Add(read);
+        try { await read; }
+        finally { _catalogReads.Remove(read); }
+    }
+
+    private async Task LoadModelsAsync(ModelSelectionCatalog catalog, CodingLane lane, int generation, CancellationToken ct)
+    {
         try
         {
-            var models = await Task.Run(() => _catalog.GetModelsAsync(lane));
-            if (!_disposed && generation == _generation) { _models = models.Models; _details = models.Details; }
+            var provider = await Task.Run(() => catalog.Provider(lane), ct);
+            if (!IsCurrent(generation)) return;
+            _provider = provider;
+            var models = await Task.Run(() => catalog.GetModelsAsync(lane, ct), ct);
+            if (IsCurrent(generation))
+            {
+                _models = models.Models;
+                _details = models.Details;
+                _error = models.UnavailableReason;
+            }
         }
-        catch { if (!_disposed && generation == _generation) _error = "The model list is unavailable. You can still enter a model ID or choose another provider."; }
-        finally { if (!_disposed && generation == _generation) _loading = false; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch { if (IsCurrent(generation)) _error = "The model list is unavailable. You can still enter a model ID or choose another provider."; }
+        finally { if (IsCurrent(generation)) _loading = false; }
     }
+
+    private bool IsCurrent(int generation) => !_disposed && generation == _generation;
+
     private Task ModelChangedAsync(string model)
     {
+        if (_disposed) return Task.CompletedTask;
         _model = model;
         return SelectionChanged.InvokeAsync(new(_lane, model));
     }
     public async ValueTask DisposeAsync()
     {
-        _disposed = true; ++_generation;
-        if (_catalog is not null) await _catalog.DisposeAsync();
+        if (_disposed) return;
+        _disposed = true;
+        ++_generation;
+        _lifetime.Cancel();
+        var pending = _catalogReads.ToArray();
+        try
+        {
+            if (_initialization is not null) await _initialization;
+            await Task.WhenAll(pending);
+            var catalog = _catalog;
+            _catalog = null;
+            if (catalog is not null) await catalog.DisposeAsync();
+        }
+        finally { _lifetime.Dispose(); }
     }
 }

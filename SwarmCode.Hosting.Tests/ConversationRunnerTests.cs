@@ -27,7 +27,12 @@ public class ConversationRunnerTests : TempDirTest
 
     private sealed record Harness(ServiceProvider Provider, UiPermissionBroker Broker, FileConversationStore Store, ConversationRunner Runner, FakeOrchestrator Orchestrator) : IDisposable
     {
-        public void Dispose() { Runner.Dispose(); Provider.Dispose(); }
+        public void SeedJob(ConversationJob job)
+        {
+            using var authority = Runner.BeginTaskMaintenance();
+            Provider.GetRequiredService<FileConversationJobStore>().Save(Runner.ConversationId, job);
+        }
+        public void Dispose() { Runner.DisposeAsync().AsTask().GetAwaiter().GetResult(); Provider.Dispose(); }
     }
 
     private Harness Build(Func<IServiceProvider, Func<CodingTurnRequest, CancellationToken, IAsyncEnumerable<TurnEvent>>> script, string conversationId = "conv", bool withJournal = false, Action<IServiceCollection>? configure = null)
@@ -100,6 +105,96 @@ public class ConversationRunnerTests : TempDirTest
         Assert.True(h.Runner.QueuePaused);
         Assert.Single(h.Runner.QueuedMessages);
         Assert.Null(h.Orchestrator.LastRequest);
+    }
+
+    [Fact]
+    public async Task Restored_queue_retains_the_destination_floor_of_the_enqueued_or_edited_message()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp);
+        using var h = Build(_ => (_, _) => Yield(new TurnCompleted("t", "done", TimeSpan.Zero)), session.Id,
+            configure: services => services.AddSingleton(catalog));
+        h.Runner.Cancel();
+        Assert.True(await h.Runner.EnqueueAsync("original", null));
+        await catalog.SetLocalInferenceOnlyAsync(session.Id, true, 0);
+        Assert.True(await h.Runner.UpdateQueuedAsync(Assert.Single(h.Runner.QueuedMessages).Id, "private-edited-marker"));
+        Assert.True(await h.Runner.EnqueueAsync("private-queued-marker", null));
+        Assert.All(h.Provider.GetRequiredService<FileConversationJobStore>().Load(session.Id)!.Queue, item => Assert.True(item.LocalInferenceOnly));
+        await catalog.SetLocalInferenceOnlyAsync(session.Id, false, 1);
+        await h.Runner.DisposeAsync();
+        await using var reopened = new ConversationRunner(h.Provider, session.Id);
+        await reopened.LoadHistoryAsync();
+        await reopened.RemoveQueuedAsync(1);
+        var finish = NextFinish(reopened);
+        await reopened.ResumeQueueAsync();
+        await finish;
+        Assert.True(h.Orchestrator.LastRequest?.LocalInferenceOnly);
+        Assert.Equal("private-edited-marker", h.Orchestrator.LastRequest?.UserMessage);
+    }
+
+    [Fact]
+    public async Task Active_switch_persists_distinct_requests_and_never_targets_another_run()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async IAsyncEnumerable<TurnEvent> Native([EnumeratorCancellation] CancellationToken ct)
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            yield return new TurnCompleted("native-run", "Finished on the native route.", TimeSpan.Zero);
+        }
+        using var h = Build(_ => (_, ct) => Native(ct));
+        var finish = NextFinish(h.Runner);
+        Assert.True(h.Runner.TrySend("inspect once", "native"));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var turn = h.Runner.ActiveRouteSwitchTurnId!;
+        var stale = await h.Runner.RequestRouteSwitchAsync("prior-run", "stale", "api", "fixture", "model");
+        Assert.Equal(RouteSwitchStatus.Held, stale.Status);
+        Assert.Empty(h.Runner.RouteSwitches);
+        var first = await h.Runner.RequestRouteSwitchAsync(turn, "one", "api", "fixture", "model");
+        Assert.Equal(first, await h.Runner.RequestRouteSwitchAsync(turn, "one", "api", "fixture", "model"));
+        Assert.Equal(RouteSwitchStatus.Held, (await h.Runner.RequestRouteSwitchAsync(turn, "one", "api", "fixture", "different")).Status);
+        void BrokenSubscriber() => throw new InvalidOperationException("View already disposed.");
+        h.Runner.Changed += BrokenSubscriber;
+        try { Assert.Equal(RouteSwitchStatus.Queued, (await h.Runner.RequestRouteSwitchAsync(turn, "two", "api", "fixture", "model-two")).Status); }
+        finally { h.Runner.Changed -= BrokenSubscriber; }
+        var store = h.Provider.GetRequiredService<FileConversationJobStore>();
+        var pending = store.Load("conv")!;
+        Assert.Equal([RouteSwitchStatus.Superseded, RouteSwitchStatus.Queued], pending.RouteSwitches.Select(r => r.Status));
+        release.TrySetResult();
+        await finish;
+        Assert.Equal(RouteSwitchStatus.Held, store.Load("conv")!.RouteSwitches.Last().Status);
+        await h.Runner.DisposeAsync();
+        // Restore the captured crash image to a separate profile, without replacing the completed live job.
+        var crashPaths = new SwarmCodeDataPaths(Path.Combine(Tmp, "crash-profile"));
+        var crashStore = new FileConversationJobStore(crashPaths);
+        using (var fixtureOwner = new FileTaskOwnership(crashPaths).Acquire("conv"))
+        using (new FileTaskOwnership(crashPaths).Bind(fixtureOwner)) crashStore.Save("conv", pending);
+        await using var restoredServices = new ServiceCollection().AddLogging().AddSingleton(crashPaths)
+            .AddSingleton<FileTaskOwnership>().AddSingleton(crashStore).AddSingleton<IConversationStore, FileConversationStore>().BuildServiceProvider();
+        await using var reopened = new ConversationRunner(restoredServices, "conv");
+        await reopened.LoadHistoryAsync();
+        Assert.Equal(RouteSwitchStatus.Interrupted, reopened.RouteSwitches.Last().Status);
+        Assert.Null(reopened.ActiveRouteSwitchTurnId);
+        Assert.Equal(RouteSwitchStatus.Interrupted, crashStore.Load("conv")!.RouteSwitches.Last().Status);
+    }
+
+    [Fact]
+    public async Task Interrupted_work_retains_its_local_inference_floor_after_catalog_relaxation()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp);
+        await catalog.SetLocalInferenceOnlyAsync(session.Id, true, 0);
+        var jobs = new FileConversationJobStore(Paths);
+        jobs.Save(session.Id, new() { State = "Running", Request = "private-fixture-marker", LocalInferenceOnly = true });
+        await catalog.SetLocalInferenceOnlyAsync(session.Id, false, 1);
+        using var h = Build(_ => (_, _) => Yield(new TurnCompleted("t", "done", TimeSpan.Zero)), session.Id,
+            configure: services => services.AddSingleton(new WorkspaceSessionCatalog(Paths)));
+        await h.Runner.LoadHistoryAsync();
+        var finish = NextFinish(h.Runner);
+        Assert.True(h.Runner.ContinueInterruptedWork(null, SwarmCore.Coding.Permissions.CodingPermissionMode.Auto, true));
+        await finish;
+        Assert.True(h.Orchestrator.LastRequest?.LocalInferenceOnly);
     }
 
     [Fact]
@@ -313,10 +408,11 @@ public class ConversationRunnerTests : TempDirTest
     {
         using var h = Build(_ => (_, _) => Yield());
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
-        journal.Save("conv", new ConversationJob { State = "Stopped", Queue = [new("old", "claude", false, false) { Id = "stable", ModelOverride = "chosen-model" }] });
+        h.SeedJob(new ConversationJob { State = "Stopped", Queue = [new("old", "claude", false, false) { Id = "stable", ModelOverride = "chosen-model" }] });
         await h.Runner.LoadHistoryAsync();
         Assert.True(await h.Runner.UpdateQueuedAsync("stable", "edited"));
         Assert.False(await h.Runner.UpdateQueuedAsync("missing", "wrong"));
+        await h.Runner.DisposeAsync();
         await using var reopened = new ConversationRunner(h.Provider, "conv");
         await reopened.LoadHistoryAsync();
         var item = Assert.Single(reopened.QueuedMessages);
@@ -428,7 +524,9 @@ public class ConversationRunnerTests : TempDirTest
         Assert.DoesNotContain(key, System.Text.Json.JsonSerializer.Serialize(saved));
         Assert.DoesNotContain(key, string.Join("\n", h.Runner.Entries.OfType<UserEntry>().Select(e => e.Text)));
         await h.Runner.DisposeAsync();
-        jobs.Save("conv", saved with { State = "Running" }); // simulate an interrupted process, after the previous owner exited
+        var fixtures = new FileTaskOwnership(Paths);
+        using (var owner = fixtures.Acquire("conv"))
+        using (fixtures.Bind(owner)) jobs.Save("conv", saved with { State = "Running" }); // simulate an interrupted process, after the previous owner exited
         await using var restarted = new ConversationRunner(h.Provider, "conv");
         await restarted.LoadHistoryAsync();
         var finish = NextFinish(restarted);
@@ -457,7 +555,7 @@ public class ConversationRunnerTests : TempDirTest
         var vault = h.Provider.GetRequiredService<SwarmCore.Secrets.ISecretVault>();
         await Web.SwarmCodeWebSearch.SaveKeyAsync(vault, currentKey);
         var jobs = h.Provider.GetRequiredService<FileConversationJobStore>();
-        jobs.Save("conv", new ConversationJob { State = "Running", Request = "Explain the result. Here is the brave key\n" + oldKey });
+        h.SeedJob(new ConversationJob { State = "Running", Request = "Explain the result. Here is the brave key\n" + oldKey });
         await h.Runner.LoadHistoryAsync();
         var finish = NextFinish(h.Runner);
         Assert.True(h.Runner.ContinueInterruptedWork("claude", SwarmCore.Coding.Permissions.CodingPermissionMode.Auto, false));
@@ -586,7 +684,7 @@ public class ConversationRunnerTests : TempDirTest
         using var h = Build(_ => (request, _) => Script(request));
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
         // Stops, failures and steering can leave an empty queue paused, including across restarts.
-        journal.Save("conv", new ConversationJob { State = "Completed", QueuePaused = true });
+        h.SeedJob(new ConversationJob { State = "Completed", QueuePaused = true });
         await h.Runner.LoadHistoryAsync();
         Assert.True(h.Runner.QueuePaused);
         Assert.True(h.Runner.TrySend("fresh request", "claude"));
@@ -613,7 +711,7 @@ public class ConversationRunnerTests : TempDirTest
     {
         using var h = Build(_ => (_, _) => Yield(new TurnCompleted("t", "ok", TimeSpan.Zero)));
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
-        journal.Save("conv", new ConversationJob { State = "Stopped", QueuePaused = true, Queue = [new("older task", null, false, null)] });
+        h.SeedJob(new ConversationJob { State = "Stopped", QueuePaused = true, Queue = [new("older task", null, false, null)] });
         await h.Runner.LoadHistoryAsync();
         var finished = NextFinish(h.Runner);
         Assert.True(h.Runner.TrySend("fresh request", "claude"));
@@ -761,10 +859,13 @@ public class ConversationRunnerTests : TempDirTest
     public async Task LoadHistoryAsync_ReproducesPersistedTurns()
     {
         using var h = Build(_ => (_, _) => Yield());
-        await h.Store.GetOrCreateAsync("conv", "t");
-        var t1 = await h.Store.AppendUserTurnAsync("conv", "question one");
-        await h.Store.CompleteAssistantTurnAsync(t1.Id, "answer one", null, TimeSpan.Zero, "reasoning one");
-        await h.Store.AppendUserTurnAsync("conv", "question two"); // unanswered
+        using (h.Runner.BeginTaskMaintenance())
+        {
+            await h.Store.GetOrCreateAsync("conv", "t");
+            var t1 = await h.Store.AppendUserTurnAsync("conv", "question one");
+            await h.Store.CompleteAssistantTurnAsync(t1.Id, "answer one", null, TimeSpan.Zero, "reasoning one");
+            await h.Store.AppendUserTurnAsync("conv", "question two"); // unanswered
+        }
 
         var changed = 0;
         h.Runner.Changed += () => changed++;
@@ -791,7 +892,7 @@ public class ConversationRunnerTests : TempDirTest
     {
         using var h = Build(_ => (_, _) => Yield(new TurnCompleted("t", "ok", TimeSpan.Zero)));
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
-        journal.Save("conv", new ConversationJob
+        h.SeedJob(new ConversationJob
         {
             State = "Running", Request = "publish the artifact", ActiveLane = "claude",
             Queue = [new("next task", "claude", false, false)],
@@ -847,7 +948,7 @@ public class ConversationRunnerTests : TempDirTest
     {
         using var h = Build(_ => (_, _) => Yield(new TurnCompleted("t", "ok", TimeSpan.Zero)));
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
-        journal.Save("conv", new ConversationJob { State = "Stopped", Queue = [new("remove", null, false, null), new("retain", null, false, null)] });
+        h.SeedJob(new ConversationJob { State = "Stopped", Queue = [new("remove", null, false, null), new("retain", null, false, null)] });
         await h.Runner.LoadHistoryAsync();
         await h.Runner.RemoveQueuedAsync(0);
         Assert.Equal("retain", Assert.Single(journal.Load("conv")!.Queue).Text);
@@ -880,11 +981,13 @@ public class ConversationRunnerTests : TempDirTest
         services.AddSingleton<IConversationStore>(h.Store);
         var transcript = new FileAgentSessionStore(Paths);
         services.AddSingleton<SwarmCore.Agent.ToolUseEngine.IAgentSessionStore>(transcript);
-        await transcript.AppendRangeAsync("conv", [
+        using (h.Runner.BeginTaskMaintenance())
+            await transcript.AppendRangeAsync("conv", [
             new(SwarmCore.Abstractions.LlmRouting.ChatRole.User, [new SwarmCore.Abstractions.LlmRouting.TextPart("check")]),
             new(SwarmCore.Abstractions.LlmRouting.ChatRole.Assistant, [new SwarmCore.Abstractions.LlmRouting.ToolUsePart("call", "git.status", new JsonObject())]),
             new(SwarmCore.Abstractions.LlmRouting.ChatRole.Tool, [new SwarmCore.Abstractions.LlmRouting.ToolResultPart("call", "clean")]),
         ]);
+        await h.Runner.DisposeAsync();
         using var provider = services.BuildServiceProvider();
         await using var runner = new ConversationRunner(provider, "conv");
         await runner.LoadHistoryAsync();
@@ -920,9 +1023,10 @@ public class ConversationRunnerTests : TempDirTest
     {
         using var h = Build(_ => (_, _) => Yield());
         var journal = h.Provider.GetRequiredService<FileConversationJobStore>();
-        journal.Save("conv", new ConversationJob { State = "Running", Request = "write file", Entries = [new() { Kind = "tool", ToolCallId = "call", Text = "fs.write_file", ToolState = ToolCallState.Running }] });
+        h.SeedJob(new ConversationJob { State = "Running", Request = "write file", Entries = [new() { Kind = "tool", ToolCallId = "call", Text = "fs.write_file", ToolState = ToolCallState.Running }] });
         var transcript = new FileAgentSessionStore(Paths);
-        await transcript.AppendRangeAsync("conv", [
+        using (h.Runner.BeginTaskMaintenance())
+            await transcript.AppendRangeAsync("conv", [
             new(SwarmCore.Abstractions.LlmRouting.ChatRole.Assistant, [new SwarmCore.Abstractions.LlmRouting.ToolUsePart("call", "fs.write_file", new JsonObject())]),
             new(SwarmCore.Abstractions.LlmRouting.ChatRole.Tool, [new SwarmCore.Abstractions.LlmRouting.ToolResultPart("call", "file written")]),
         ]);
@@ -930,6 +1034,7 @@ public class ConversationRunnerTests : TempDirTest
         services.AddSingleton<IConversationStore>(h.Store);
         services.AddSingleton(journal);
         services.AddSingleton<SwarmCore.Agent.ToolUseEngine.IAgentSessionStore>(transcript);
+        await h.Runner.DisposeAsync();
         using var provider = services.BuildServiceProvider();
         await using var runner = new ConversationRunner(provider, "conv");
         await runner.LoadHistoryAsync();
@@ -944,7 +1049,7 @@ public class ConversationRunnerTests : TempDirTest
     public async Task ReopeningInterruptedWork_DoesNotDuplicateRecoveryNotices()
     {
         using var h = Build(_ => (_, _) => Yield());
-        h.Provider.GetRequiredService<FileConversationJobStore>().Save("conv", new ConversationJob { State = "Running", Request = "work" });
+        h.SeedJob(new ConversationJob { State = "Running", Request = "work" });
         await h.Runner.LoadHistoryAsync();
         var first = Assert.Single(h.Runner.Entries.OfType<NoticeEntry>());
         await h.Runner.LoadHistoryAsync();

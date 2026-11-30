@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Coding.Tools;
+using SwarmCore.LlmRouting.LocalRuntime;
 
 namespace SwarmCore.Coding.Routing;
 
@@ -30,16 +31,20 @@ public sealed partial class CodingTurnOrchestrator(
     Prompting.CodingCredentialIntakeContext? credentialIntake = null,
     Permissions.ActiveCodingPermissions? activePermissions = null) : ICodingTurnOrchestrator
 {
-    /// <summary>Tool ids whose successful completion means the lane changed the workspace (engine and native agent names).</summary>
-    public static readonly HashSet<string> MutatingToolIds = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> FileEditingToolIds = new(StringComparer.OrdinalIgnoreCase)
     {
-        "fs.write_file", "code.edit_file", "git.commit", "shell.exec", Tools.NotebookEditTool.ToolId,
-        "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell",
-        // SwarmCode's bridge notebook edit as Claude Code and Gemini CLI name it (Codex: IsMutating below).
+        "fs.write_file", "code.edit_file", Tools.NotebookEditTool.ToolId,
+        "Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "replace",
+        "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file",
         Native.NativeToolSideEffects.ClaudeBridgePrefix + Native.NativeToolSideEffects.BridgeNotebookEdit,
         Native.NativeToolSideEffects.BridgeNotebookEdit,
-        Native.CodexNativeLaneRunner.CommandToolName, Native.CodexNativeLaneRunner.FileChangeToolName,
-        "write_file", "replace", "run_shell_command",
+        Native.CodexNativeLaneRunner.FileChangeToolName,
+    };
+
+    /// <summary>Tools whose successful dispatch can change the workspace (engine and native agent names).</summary>
+    public static readonly HashSet<string> MutatingToolIds = new(FileEditingToolIds, StringComparer.OrdinalIgnoreCase)
+    {
+        "git.commit", "shell.exec", "Bash", "PowerShell", "run_shell_command", "run_command", Native.CodexNativeLaneRunner.CommandToolName,
     };
 
     /// <summary>Text the next lane reads in place of a previous lane's refusal.</summary>
@@ -105,7 +110,7 @@ public sealed partial class CodingTurnOrchestrator(
         using (var requestScope = scopes.CreateScope())
         {
             var source = requestScope.ServiceProvider.GetService<ICodingLaneSource>();
-            options = source is null ? CodingLaneSet.Empty : await source.GetLanesAsync(request.ConversationId, ct).ConfigureAwait(false);
+            options = source is null ? CodingLaneSet.Empty : await source.GetLanesAsync(request.ModelPolicyTask, ct).ConfigureAwait(false);
             // A native agent whose CLI cannot be held to the requested containment is never used for it.
             var nativeRunners = requestScope.ServiceProvider.GetServices<INativeLaneRunner>().ToList();
             var nativeCandidates = options.Lanes.Where(l => l.IsNative).ToList();
@@ -136,6 +141,19 @@ public sealed partial class CodingTurnOrchestrator(
         if (!Directory.Exists(root))
         {
             yield return new TurnErrored(startTurnId, $"The coding workspace '{root}' does not exist.");
+            yield break;
+        }
+        Func<CancellationToken, Task<string?>>? checkWorkspace = request.Permissions is { WorkspaceIdentity: not null } permissions
+            ? token => permissions.CheckWorkspaceAdmissionAsync(root, token) : null;
+        if (request.CheckContextCheckoutAsync is { } checkContext)
+        {
+            var checkPermissions = checkWorkspace;
+            checkWorkspace = async token => await checkContext(token).ConfigureAwait(false)
+                ?? (checkPermissions is null ? null : await checkPermissions(token).ConfigureAwait(false));
+        }
+        if (checkWorkspace is not null && await checkWorkspace(ct).ConfigureAwait(false) is { } initialWorkspaceHold)
+        {
+            yield return new TurnErrored(startTurnId, initialWorkspaceHold);
             yield break;
         }
         workspace = workspace with { RepositoryRoot = root };
@@ -176,7 +194,13 @@ public sealed partial class CodingTurnOrchestrator(
             else reducedRefusalLease ??= _permissions.Enter(request.ConversationId, floor);
         }
         if (nativeAllowed && permissionBlock is not null) nativeDenial = permissionBlock;
-        string? NativeBlock(CodingLane candidate) => !candidate.IsNative ? null
+        var turnArtifacts = options.Lanes.Select(l => l.ArtifactBinding).OfType<OllamaArtifactBinding>().Distinct().ToArray();
+        var switchLanes = new Dictionary<string, CodingLane>(StringComparer.Ordinal);
+        LocalInferenceRoute? VerifiedRoute(CodingLane candidate) => candidate.IsNative ? null
+            : candidate.LocalInferenceRoute?.Matches(candidate.Provider, candidate.Model) == true ? candidate.LocalInferenceRoute
+            : options.Lanes.Select(l => l.LocalInferenceRoute).FirstOrDefault(proof => proof?.Matches(candidate.Provider, candidate.Model) == true);
+        string? LaneBlock(CodingLane candidate) => request.LocalInferenceOnly && VerifiedRoute(candidate) is null
+            ? LocalInferenceTaskScope.HoldReason : !candidate.IsNative ? null
             : toolsWithheld ? "the authenticated request withholds all tools; native file and command tools are not admitted"
             : !nativeAllowed ? nativeDenial
             : permissionBlock is not null ? permissionBlock
@@ -208,7 +232,7 @@ public sealed partial class CodingTurnOrchestrator(
         var requestedLane = !string.IsNullOrWhiteSpace(request.LaneName) ? request.LaneName
             : options.Find(SelectedRouteLane) is not null && !string.IsNullOrWhiteSpace(request.RouteProvider) ? SelectedRouteLane
             : workspace.LaneName;
-        if (request.RequireSelectedRoute && string.IsNullOrWhiteSpace(requestedLane)) requestedLane = options.Resolve(null)?.Name;
+        if ((request.RequireSelectedRoute || request.SelectionEdit is not null) && string.IsNullOrWhiteSpace(requestedLane)) requestedLane = options.Resolve(null)?.Name;
         var limits = request.ExecutionLimits ?? coding.ExecutionLimits;
         using var requestBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (limits.Timeout > TimeSpan.Zero && limits.Timeout != Timeout.InfiniteTimeSpan)
@@ -216,8 +240,43 @@ public sealed partial class CodingTurnOrchestrator(
         var requestStarted = System.Diagnostics.Stopwatch.StartNew();
         var completedTools = 0;
         long? reportedTokens = null;
+        long? tokensForLimit = null;
         var repairAttempts = 0;
         var workspaceRepairAttempts = 0;
+        var savedFileEdit = false;
+        var attempt = 1;
+        var switchHistory = request.RouteSwitch is null ? null : new RouteSwitchHistory();
+        if (switchHistory is not null)
+        {
+            using var scope = scopes.CreateScope();
+            try { await switchHistory.CaptureAsync(scope.ServiceProvider.GetService<SwarmCore.Agent.ToolUseEngine.IAgentSessionStore>(), request.ConversationId, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            { logger.LogDebug(ex, "The transcript baseline is unavailable for manual cross-attempt switching."); }
+        }
+        async Task<AgentRouteAdmission> AdmitSwitchAsync(RouteSwitchReceipt target, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!scopeAuthority.UserInitiated || request.RequireSelectedRoute || request.ReadOnlyInspection || request.UnattendedAgentTurn || request.Assistance.Enabled)
+                return new(Hold: "This turn requires its host-selected route.");
+            using var scope = scopes.CreateScope();
+            if (!switchLanes.TryGetValue(target.RequestId, out var configured))
+            {
+                if (scope.ServiceProvider.GetService<ICodingLaneSource>() is ICodingArtifactSwitchSource source)
+                    configured = await source.GetExplicitArtifactLaneAsync(request.ConversationId, target.LaneName, target.Provider, target.Model, token).ConfigureAwait(false);
+                configured ??= options.Find(target.LaneName);
+                if (configured is not null) switchLanes.Add(target.RequestId, configured);
+            }
+            if (configured is null || !string.Equals(configured.Provider, target.Provider, StringComparison.OrdinalIgnoreCase))
+                return new(Hold: "The selected provider and lane are no longer available.");
+            var exact = configured with { Model = target.Model };
+            if (LaneBlock(exact) is { } reason) return new(Hold: reason);
+            if (scope.ServiceProvider.GetService<ITaskInferenceDestinationPolicy>() is { } policy
+                && await policy.RequiresLocalInferenceAsync(request.ModelPolicyTask, token).ConfigureAwait(false) && !request.LocalInferenceOnly)
+                return new(Hold: "The task now requires local inference. Resume under its saved restriction.");
+            var capped = await SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.IsCappedAsync(token).ConfigureAwait(false);
+            if (capped && exact.IsNative) return new(Hold: "Native model charges have no enforceable provider USD ceiling.");
+            return new(request.LocalInferenceOnly || capped ? VerifiedRoute(exact) : null, WaitForLaneBoundary: exact.IsNative);
+        }
 
         // An explicitly named lane is honoured (even while cooling down) unless it is a native lane the
         // host's authority does not allow; then it is skipped visibly and the default pick takes over.
@@ -228,7 +287,9 @@ public sealed partial class CodingTurnOrchestrator(
         if (!string.IsNullOrWhiteSpace(requestedLane))
         {
             lane = options.Resolve(requestedLane);
-            if (lane is not null && NativeBlock(lane) is { } blockedNamed)
+            if (request.LocalInferenceOnly && lane is not null && !string.IsNullOrWhiteSpace(request.ModelOverride))
+                lane = lane with { Model = request.ModelOverride.Trim() };
+            if (lane is not null && LaneBlock(lane) is { } blockedNamed)
             {
                 yield return new CodingLaneSkipped(startTurnId, lane, blockedNamed);
                 blockReason = blockedNamed;
@@ -236,13 +297,13 @@ public sealed partial class CodingTurnOrchestrator(
             }
             else namedLaneUsable = true;
         }
-        if (!namedLaneUsable && !request.SelectionPinned && !request.RequireSelectedRoute)
+        if (!namedLaneUsable && !request.SelectionPinned && !request.RequireSelectedRoute && request.SelectionEdit is null)
         {
             var skippedNamed = !string.IsNullOrWhiteSpace(requestedLane);
             lane = null;
             foreach (var candidate in DefaultOrder(options))
             {
-                if (NativeBlock(candidate) is { } blockedDefault)
+                if (LaneBlock(candidate) is { } blockedDefault)
                 {
                     if (!(skippedNamed && string.Equals(candidate.Name, requestedLane, StringComparison.OrdinalIgnoreCase)))
                         yield return new CodingLaneSkipped(startTurnId, candidate, blockedDefault);
@@ -258,11 +319,17 @@ public sealed partial class CodingTurnOrchestrator(
                 break;
             }
             // Every eligible lane is cooling down: try the first eligible one anyway rather than refuse to work.
-            lane ??= DefaultOrder(options).FirstOrDefault(l => NativeBlock(l) is null);
+            lane ??= DefaultOrder(options).FirstOrDefault(l => LaneBlock(l) is null);
         }
 
         if (lane is null)
         {
+            if (request.LocalInferenceOnly && (blockReason == LocalInferenceTaskScope.HoldReason || options.Lanes.Count == 0))
+            {
+                yield return new CodingLanesExhausted(startTurnId, LocalInferenceTaskScope.HoldReason)
+                    { HeldForInferenceDestination = true, ReassessModel = false };
+                yield break;
+            }
             yield return new CodingLanesExhausted(startTurnId, namedLaneUsable || (!string.IsNullOrWhiteSpace(requestedLane) && options.Find(requestedLane) is null)
                 ? $"Unknown lane '{requestedLane}'."
                 : options.Lanes.Count == 0 ? "No coding lanes are configured."
@@ -274,17 +341,62 @@ public sealed partial class CodingTurnOrchestrator(
         if (!string.IsNullOrWhiteSpace(request.ModelOverride) && (namedLaneUsable || string.IsNullOrWhiteSpace(requestedLane)))
             lane = lane with { Model = request.ModelOverride.Trim() };
 
+        string? Unavailable(CodingLane candidate) => LaneBlock(candidate) ??
+            (_health.IsUnavailable(candidate.HealthKeyOrName, out var why, options.HealthScope) ? why : null);
+
         var handOff = CodingRoutingPolicy.CanHandOff(request, options.HandOffOnRefusal);
         var tried = new List<CodingLane> { lane };
         var message = request.PlanMode && !request.ReviewOnly ? Planning.CodingPlanMode.FrameRequest(request.UserMessage) : request.UserMessage;
-        var attempt = 1;
         var fallbackCatalogLoaded = false;
         var continuation = request.IsContinuation;
         NativeCommitScope? finishingCommit = null;
+        Func<CodingLane, string>? formatContinuation = null;
 
         while (true)
         {
+            if (ct.IsCancellationRequested) yield break;
             var orchestratorTurnId = NewId();
+            RouteSwitchReceipt? betweenAttempts = null;
+            if (attempt > 1 && request.RouteSwitch is { } manual && manual.Pending is { } selected)
+            {
+                var admission = finishingCommit is not null
+                    ? new AgentRouteAdmission(Hold: "The previous attempt has a restricted or unresolved tool action to reconcile.")
+                    : await AdmitSwitchAsync(selected, requestBudget.Token).ConfigureAwait(false);
+                if (admission.Hold is null && switchHistory is not null)
+                {
+                    using var receiptScope = scopes.CreateScope();
+                    var store = receiptScope.ServiceProvider.GetService<SwarmCore.Agent.ToolUseEngine.IAgentSessionStore>();
+                    if (!await switchHistory.ConfirmAsync(store, request.ConversationId, admission.WaitForLaneBoundary ? coding.MaxNativeHandoffCharacters : null, requestBudget.Token).ConfigureAwait(false))
+                        admission = new(Hold: "The shared transcript does not confirm every completed tool action.");
+                }
+                if (admission.Hold is { } held)
+                {
+                    if (await manual.ChangeAsync(selected.RequestId, RouteSwitchStatus.Queued, RouteSwitchStatus.Held, held).ConfigureAwait(false))
+                    {
+                        yield return new TurnErrored(orchestratorTurnId, held) { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                        yield break;
+                    }
+                }
+                else if (await manual.ChangeAsync(selected.RequestId, RouteSwitchStatus.Queued, RouteSwitchStatus.Applying).ConfigureAwait(false))
+                {
+                    lane = switchLanes[selected.RequestId] with { Model = selected.Model, LocalInferenceRoute = admission.Proof };
+                    if (formatContinuation is not null) message = formatContinuation(lane);
+                    tried.Add(lane);
+                    betweenAttempts = selected;
+                }
+            }
+            if (request.LocalInferenceOnly)
+            {
+                if (VerifiedRoute(lane) is not { } proof)
+                {
+                    yield return new CodingLanesExhausted(orchestratorTurnId, LocalInferenceTaskScope.HoldReason)
+                        { HeldForInferenceDestination = true, ReassessModel = false };
+                    yield break;
+                }
+                lane = lane with { LocalInferenceRoute = proof };
+            }
+            formatContinuation = null;
+            var unconfirmedSwitch = betweenAttempts;
             // The previous-worker check runs under the conversation's execution ownership: otherwise a second message
             // sent while a native attempt is running sees that attempt's live worker and is rejected instead of
             // waiting its turn. A native attempt checks once it owns the conversation (below); an engine lane's runner
@@ -311,7 +423,46 @@ public sealed partial class CodingTurnOrchestrator(
                     yield break;
                 }
             }
-            yield return new CodingLaneSelected(orchestratorTurnId, lane, attempt);
+            yield return new CodingLaneSelected(orchestratorTurnId, lane, attempt) { AwaitingSwitchConfirmation = betweenAttempts is not null };
+            if (request.SelectionEdit is { } edit)
+            {
+                var outputLimit = limits.MaxCumulativeTokens > 0 ? (int)Math.Min(4096L, limits.MaxCumulativeTokens - (tokensForLimit ?? 0)) : 4096;
+                CodingSelectionEditResult proposal;
+                using (OllamaArtifactSnapshot.Enter(turnArtifacts))
+                    proposal = await RequestSelectionEditAsync(orchestratorTurnId, request, edit, lane, VerifiedRoute(lane), outputLimit, requestBudget.Token).ConfigureAwait(false);
+                if (proposal.Usage is { } usage)
+                {
+                    tokensForLimit = (tokensForLimit ?? 0) + Math.Max(0, (long)usage.InputTokens) + Math.Max(0, (long)usage.OutputTokens);
+                    yield return new TurnUsageReported(orchestratorTurnId, lane.Provider, proposal.ReportedModel ?? "", usage.InputTokens, usage.OutputTokens, usage.CachedInputTokens)
+                        { Estimated = usage.Estimated };
+                }
+                if (limits.MaxCumulativeTokens > 0 && tokensForLimit >= limits.MaxCumulativeTokens)
+                {
+                    yield return new CodingSelectionEditResult(orchestratorTurnId, "The configured token budget was reached.", ReportedModel: proposal.ReportedModel);
+                    yield break;
+                }
+                ct.ThrowIfCancellationRequested();
+                yield return proposal;
+                if (!proposal.Refused || !handOff || request.StopOnRefusal || attempt >= Math.Min(2, options.MaxLanesPerRequest)) yield break;
+                var fallback = CodingRoutingPolicy.HandOffCandidates(options.Lanes, tried, LaneOutcomeKind.Refused)
+                    .FirstOrDefault(candidate => candidate.PreferOnDecline && !candidate.IsNative && Unavailable(candidate) is null);
+                if (fallback is null) yield break;
+                yield return new CodingLaneHandOff(orchestratorTurnId, lane, fallback, "The selected route declined the edit.")
+                    { Outcome = LaneOutcomeKind.Refused };
+                ApplyReducedRefusalFloor(fallback.ReducedRefusal);
+                if (fallback.ReducedRefusal)
+                    yield return new CodingLaneNotice(orchestratorTurnId, fallback.Name, ReducedRefusalApprovalNotice);
+                lane = fallback;
+                tried.Add(lane);
+                attempt++;
+                continue;
+            }
+            if (betweenAttempts is { } startingTarget && (await AdmitSwitchAsync(startingTarget, requestBudget.Token).ConfigureAwait(false)).Hold is { } setupHold)
+            {
+                await request.RouteSwitch!.ChangeAsync(startingTarget.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Held, setupHold).ConfigureAwait(false);
+                yield return new TurnErrored(orchestratorTurnId, setupHold) { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                yield break;
+            }
 
             string? finalText = null;
             string? resolvedModel = null;
@@ -319,7 +470,12 @@ public sealed partial class CodingTurnOrchestrator(
             string? error = null;
             LlmFailureCategory? category = null;
             DeclineSignal? decline = null;
+            var pendingDeclines = new Dictionary<(string Turn, string Call), ToolCallStarted>();
+            var hostRecoveryRequired = false;
+            var userDeniedTool = false;
+            var toolPolicyRefused = false;
             var mutated = false;
+            var nativeCommandCompleted = false;
             var codexBridgeFileChanges = new HashSet<string>(StringComparer.Ordinal);
             var cancelled = false;
             var stuck = false;
@@ -337,6 +493,19 @@ public sealed partial class CodingTurnOrchestrator(
             using (var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(requestBudget.Token))
             {
                 var attemptCt = attemptCts.Token;
+                IDisposable? unmeteredNative = null;
+                string? budgetHold = null;
+                if (lane.IsNative && SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Current is { } account)
+                {
+                    try { unmeteredNative = await account.Store.OpenUnmeteredAsync(account.TaskId, attemptCt).ConfigureAwait(false); }
+                    catch (SwarmCore.Abstractions.Budgets.MissionBudgetExceededException ex) { budgetHold = ex.Message; }
+                }
+                using var nativeChargeLease = unmeteredNative;
+                if (budgetHold is not null)
+                {
+                    yield return new CodingLanesExhausted(orchestratorTurnId, budgetHold) { ReassessModel = false };
+                    yield break;
+                }
                 var nativeReceiptClassifier = new Native.NativeHostToolReceiptClassifier(
                     scope.ServiceProvider.GetService<SwarmCore.Agent.Abstractions.ICapabilityCatalog>());
                 var nativeReceiptEffects = new Dictionary<string, SwarmCore.Agent.Catalog.ToolSideEffect?>(StringComparer.Ordinal);
@@ -362,14 +531,16 @@ public sealed partial class CodingTurnOrchestrator(
                     stream = native is null
                         ? Single(new TurnErrored(orchestratorTurnId, $"No native runner is registered for provider {lane.Provider}; the lane is unavailable.")
                             { FailureCategory = LlmFailureCategory.ModelNotFound })
-                        : native.RunAsync(new NativeLaneTurn(request.ConversationId, message, lane, root, scopeAuthority.Authority, continuation)
+                        : InvokeLaneAsync(() => native.RunAsync(new NativeLaneTurn(request.ConversationId, message, lane, root, scopeAuthority.Authority, continuation)
                             { GoalId = request.GoalId, GoalMailbox = request.GoalMailbox, GoalMessageLeaseToken = request.GoalMessageLeaseToken,
+                                ContextObservation = request.ContextObservation,
                                 HostToolBridgeCapability = _active.BridgeCapability(request.ConversationId),
                                 ExecutionLimits = limits, Attachments = request.Attachments, ProfileId = profileId, CredentialIntake = intake,
                                 ProfileName = request.ProfileName, Metadata = request.Metadata,
+                                SystemPromptSupplement = request.SystemPromptSupplement,
                                 Containment = containment, HostContext = hostContext, PlanMode = request.PlanMode, ReadOnlyInspection = request.ReadOnlyInspection,
                                 AgentTeamEnabled = scope.ServiceProvider.GetService<Agents.AgentTeam>() is not null
-                                    && scope.ServiceProvider.GetService<IOptions<Agents.AgentTeamOptions>>()?.Value.Enabled == true }, attemptCt);
+                                    && scope.ServiceProvider.GetService<IOptions<Agents.AgentTeamOptions>>()?.Value.Enabled == true }, attemptCt), attemptCt);
                 }
                 else
                 {
@@ -385,16 +556,27 @@ public sealed partial class CodingTurnOrchestrator(
                     catch (Exception ex) when (ex is not OperationCanceledException) { attachmentError = ex.Message; }
                     if (attachmentError is not null) { yield return new TurnErrored(orchestratorTurnId, attachmentError); yield break; }
                     var engineRequest = CodingLaneRequestFactory.CreateEngine(request, lane, root,
-                        scopeAuthority, profileId, message, continuation, limits, reportedTokens, images, files,
+                        scopeAuthority, profileId, message, continuation, limits, tokensForLimit, images, files,
                         finishingCommit is not null ? NativeCommitFinishing.Metadata(request.Metadata)
-                            : request.PlanMode ? Planning.CodingPlanMode.Metadata(request.Metadata) : request.Metadata);
+                            : request.PlanMode ? Planning.CodingPlanMode.Metadata(request.Metadata) : request.Metadata)
+                        with { CheckTurnAdmissionAsync = checkWorkspace };
+                    if (!request.LocalInferenceOnly && VerifiedRoute(lane) is { } localProof && await SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.IsCappedAsync(attemptCt).ConfigureAwait(false))
+                        engineRequest = engineRequest with { LocalInferenceRoute = localProof };
+                    if (request.RouteSwitch is { } switches)
+                        engineRequest = engineRequest with { RouteSwitch = new(switches, AdmitWithinAttempt, betweenAttempts),
+                            DisableRouteFallback = engineRequest.DisableRouteFallback || betweenAttempts is not null };
+                    Task<AgentRouteAdmission> AdmitWithinAttempt(RouteSwitchReceipt target, CancellationToken token)
+                        => attempt >= Math.Max(1, options.MaxLanesPerRequest) && target.RequestId != betweenAttempts?.RequestId
+                            && request.RouteSwitch?.Pending?.RequestId == target.RequestId
+                            ? Task.FromResult(new AgentRouteAdmission(Hold: "The configured lane-attempt budget was reached."))
+                            : AdmitSwitchAsync(target, token);
                     if (!request.PlanMode && !request.UnattendedAgentTurn && scopeAuthority.UserInitiated
-                        && scope.ServiceProvider.GetService<ModelVisionRecovery>() is { } recovery)
+                        && !request.LocalInferenceOnly && scope.ServiceProvider.GetService<ModelVisionRecovery>() is { } recovery)
                         engineRequest = engineRequest with { VisionRecovery = new(ModelVisionRecovery.ToolId,
                             (provider, model, token) => recovery.AutomaticallyAsync(request, profileId, provider, model, token)) };
                     using (credentialIntake?.Enter(intake))
-                        stream = finishingCommit is null ? runner.RunAsync(engineRequest, attemptCt)
-                            : NativeCommitFinishing.RunAsync(runner, engineRequest, finishingCommit, attemptCt);
+                        stream = InvokeLaneAsync(() => finishingCommit is null ? runner.RunAsync(engineRequest, attemptCt)
+                            : NativeCommitFinishing.RunAsync(runner, engineRequest, finishingCommit, attemptCt), attemptCt);
                 }
 
                 yield return new CodingTurnProgress(orchestratorTurnId, lane.Name, requestStarted.Elapsed, completedTools, reportedTokens, "working");
@@ -418,6 +600,11 @@ public sealed partial class CodingTurnOrchestrator(
                         // While this attempt owns the conversation no live turn here can have a worker running, so a
                         // worker still recorded for it belongs to a crashed or abandoned process and must be proven
                         // stopped before another one starts in the repository.
+                        else if (checkWorkspace is not null && await checkWorkspace(attemptCt).ConfigureAwait(false) is { } nativeWorkspaceHold)
+                        {
+                            yield return new TurnErrored(orchestratorTurnId, nativeWorkspaceHold);
+                            yield break;
+                        }
                         else if (!await Native.NativeLaneSupport.EnsurePreviousWorkerStoppedAsync(root, request.ConversationId, logger, attemptCt).ConfigureAwait(false))
                         {
                             yield return new TurnErrored(orchestratorTurnId, PreviousWorkerNotStopped);
@@ -425,7 +612,23 @@ public sealed partial class CodingTurnOrchestrator(
                         }
                         if (ownership is not null && confinedClaude)
                             nativeCommitSnapshot = await NativeCommitSnapshot.CaptureAsync(root, attemptCt).ConfigureAwait(false);
+                        if (ownership is not null && betweenAttempts is { } nativeTarget
+                            && (await AdmitSwitchAsync(nativeTarget, attemptCt).ConfigureAwait(false)).Hold is { } privacyHold)
+                        {
+                            await request.RouteSwitch!.ChangeAsync(nativeTarget.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Held, privacyHold).ConfigureAwait(false);
+                            yield return new TurnErrored(orchestratorTurnId, privacyHold) { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                            yield break;
+                        }
                     }
+                    if ((!lane.IsNative || ownership is not null) && checkWorkspace is not null
+                        && await checkWorkspace(attemptCt).ConfigureAwait(false) is { } attemptWorkspaceHold)
+                    {
+                        yield return new TurnErrored(orchestratorTurnId, attemptWorkspaceHold);
+                        yield break;
+                    }
+                    if (!lane.IsNative || ownership is not null)
+                        request.ContextObservation?.Begin(attempt, lane.Name, lane.IsNative,
+                            message.Contains(request.UserMessage, StringComparison.Ordinal) ? request.SuppliedContext : []);
                     while (!lane.IsNative || ownership is not null)
                     {
                         TurnEvent evt;
@@ -433,6 +636,7 @@ public sealed partial class CodingTurnOrchestrator(
                         // Async iterators restore the caller's ExecutionContext at each yield. Re-enter
                         // host evidence for every move so a later finisher/fallback sees the same receipt.
                         Task<bool> nextEvent;
+                        using (OllamaArtifactSnapshot.Enter(lane.ArtifactBinding is { } selectedArtifact ? [selectedArtifact, .. turnArtifacts] : turnArtifacts))
                         using (credentialIntake?.Enter(intake))
                             nextEvent = events.MoveNextAsync().AsTask();
                         while (!nextEvent.IsCompleted)
@@ -468,17 +672,43 @@ public sealed partial class CodingTurnOrchestrator(
 
                         if (lane.IsNative) evt = nativeReceiptClassifier.Enrich(evt, nativeReceiptEffects);
 
-                        if (evt is ToolCallCompleted) completedTools++;
+                        if (evt is WorkingContextCompactionCompleted compacted) request.ContextObservation?.Compacted(compacted);
+                        switchHistory?.Observe(evt);
+                        if (evt is ToolCallCompleted completed)
+                        {
+                            completedTools++;
+                            userDeniedTool |= completed.PermissionDeniedByUser;
+                        }
                         if (nativeCommitSnapshot is not null)
                             await nativeCommitSnapshot.ObserveAsync(evt, attemptCt).ConfigureAwait(false);
                         if (evt is TurnUsageReported usage)
                         {
-                            reportedTokens = (reportedTokens ?? 0) + Math.Max(0, usage.InputTokens) + Math.Max(0, usage.OutputTokens);
+                            if (betweenAttempts is { } pending && string.Equals(usage.Provider, pending.Provider, StringComparison.OrdinalIgnoreCase)
+                                && usage.Model == ModelReasoningSelection.Split(pending.Model).Model)
+                            {
+                                if (await request.RouteSwitch!.ChangeAsync(pending.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Applied).ConfigureAwait(false))
+                                    yield return new TurnRouteSwitchChanged(orchestratorTurnId, pending with { Status = RouteSwitchStatus.Applied });
+                                betweenAttempts = null;
+                                unconfirmedSwitch = null;
+                            }
+                            var tokens = Math.Max(0, usage.InputTokens) + Math.Max(0, usage.OutputTokens);
+                            tokensForLimit = (tokensForLimit ?? 0) + tokens;
+                            if (!usage.Estimated) reportedTokens = (reportedTokens ?? 0) + tokens;
                             if (usage.Provider.Equals(lane.Provider, StringComparison.OrdinalIgnoreCase)
                                 && ModelResponseLearning.IsExactModel(usage.Model)) resolvedModel = usage.Model;
                         }
                         switch (evt)
                         {
+                            case TurnRouteSwitchChanged { Receipt.Status: RouteSwitchStatus.Applying } change:
+                                unconfirmedSwitch = change.Receipt;
+                                lane = switchLanes[change.Receipt.RequestId] with { Model = change.Receipt.Model };
+                                attempt++;
+                                request.ContextObservation?.Switch(attempt, lane.Name);
+                                if (!CodingRoutingPolicy.WasAttempted(lane, tried)) tried.Add(lane);
+                                break;
+                            case TurnRouteSwitchChanged { Receipt.Status: RouteSwitchStatus.Applied }:
+                                unconfirmedSwitch = null;
+                                break;
                             case TurnCompleted done:
                                 answerCompleted = true;
                                 finalText = done.FinalText;
@@ -486,18 +716,37 @@ public sealed partial class CodingTurnOrchestrator(
                             case TurnErrored err:
                                 error = err.Message;
                                 category = err.FailureCategory;
+                                hostRecoveryRequired |= err.ErrorKind is TurnErrorKind.CompletionValidation or TurnErrorKind.RecoveryUnavailable;
                                 break;
                             case TurnAbandoned:
                                 cancelled = true;
                                 break;
                             case ToolCallStarted started when string.Equals(started.ToolName, HarnessDeclineTool.ToolId, StringComparison.OrdinalIgnoreCase):
-                                decline = HarnessDeclineTool.FromInput(started.Input) ?? decline;
+                                pendingDeclines[(started.TurnId, started.ToolCallId)] = started;
+                                break;
+                            case ToolCallCompleted finished when string.Equals(finished.ToolName, HarnessDeclineTool.ToolId, StringComparison.OrdinalIgnoreCase):
+                                if (pendingDeclines.Remove((finished.TurnId, finished.ToolCallId), out var pending)
+                                    && !finished.IsError && finished.WasDispatched)
+                                    decline = HarnessDeclineTool.FromInput(pending.Input) ?? decline;
                                 break;
                             case ToolCallStarted codexMcp when Native.NativeToolSideEffects.IsCodexBridgeFileChange(codexMcp.ToolName, codexMcp.Input):
                                 codexBridgeFileChanges.Add(codexMcp.ToolCallId);
                                 break;
-                            case ToolCallCompleted { IsError: false } tool when MutatingToolIds.Contains(tool.ToolName) || codexBridgeFileChanges.Contains(tool.ToolCallId):
+                            case ToolCallCompleted { IsError: false, WasDispatched: true } tool when tool.WorkspaceChangeObserved
+                                || MutatingToolIds.Contains(tool.ToolName) || codexBridgeFileChanges.Contains(tool.ToolCallId):
                                 mutated = true;
+                                // Direct CLI commands have no host-owned before/after snapshot. Let
+                                // this attempt reach verification without executing the command again.
+                                nativeCommandCompleted |= lane.IsNative && tool.SideEffect == SwarmCore.Agent.Catalog.ToolSideEffect.Exec;
+                                // A completed shell command can be read-only. Carry a direct edit or an
+                                // observed workspace change across attempts as evidence for the file-edit requirement.
+                                savedFileEdit |= tool.WorkspaceChangeObserved || FileEditingToolIds.Contains(tool.ToolName)
+                                    || codexBridgeFileChanges.Contains(tool.ToolCallId);
+                                break;
+                            case ToolCallCompleted { IsError: false } okTool when okTool.ToolName.StartsWith("browser", StringComparison.OrdinalIgnoreCase)
+                                || okTool.ToolName.StartsWith("desktop", StringComparison.OrdinalIgnoreCase)
+                                || okTool.ToolName.StartsWith("computer", StringComparison.OrdinalIgnoreCase):
+                                toolPolicyRefused = false;
                                 break;
                             case ToolCallCompleted { IsError: true } blocked when RepeatedToolCallGuard.IsRecoveryBlock(blocked.Result):
                                 blockedCalls++;
@@ -509,6 +758,9 @@ public sealed partial class CodingTurnOrchestrator(
                                     attemptCts.Cancel();
                                     continue;
                                 }
+                                break;
+                            case ToolCallCompleted { IsError: true } policyBlocked when !userDeniedTool && RefusalDetector.IsToolPolicyRefusal(policyBlocked.Result):
+                                toolPolicyRefused = true;
                                 break;
                         }
                         if (!stuck && inspectionProgress.Observe(evt))
@@ -522,14 +774,14 @@ public sealed partial class CodingTurnOrchestrator(
                             break;
                         }
                         // A native answer cannot claim completion before any requested host-side commit and audit.
-                        if (confinedClaude && evt is TurnCompleted nativeDone) deferredNativeAnswer = nativeDone;
+                        if ((confinedClaude || unconfirmedSwitch is not null && lane.IsNative) && evt is TurnCompleted nativeDone) deferredNativeAnswer = nativeDone;
                         else yield return evt;
                         if (evt is ToolCallCompleted or TurnUsageReported)
                             yield return new CodingTurnProgress(orchestratorTurnId, lane.Name, requestStarted.Elapsed,
                                 completedTools, reportedTokens, "working");
                         if (limits.MaxToolCalls > 0 && completedTools >= limits.MaxToolCalls)
                             limitReason = "The configured completed-tool budget was reached.";
-                        if (limits.MaxCumulativeTokens > 0 && reportedTokens >= limits.MaxCumulativeTokens)
+                        if (limits.MaxCumulativeTokens > 0 && tokensForLimit >= limits.MaxCumulativeTokens)
                             limitReason = "The configured reported-token budget was reached.";
                         if (limitReason is not null) { attemptCts.Cancel(); break; }
                     }
@@ -550,17 +802,42 @@ public sealed partial class CodingTurnOrchestrator(
                     if (ownership is not null) await ownership.DisposeAsync().ConfigureAwait(false);
                 }
 
-                if (cancelled || ct.IsCancellationRequested) yield break;
+                // The host owns claim and completion recovery. Another model must not replay
+                // physical work to recover a missing acknowledgement or a failed verification.
+                if (cancelled || ct.IsCancellationRequested || hostRecoveryRequired) yield break;
+                if (request.RouteSwitch?.ReceiptWriteFailed == true)
+                {
+                    yield return new TurnErrored(orchestratorTurnId, "The switch receipt could not be saved. Reconcile the turn before continuing.")
+                        { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                    yield break;
+                }
                 if (limitReason is not null || requestBudget.IsCancellationRequested)
                 {
                     yield return new CodingTurnLimitReached(orchestratorTurnId, limitReason ?? "The configured job deadline was reached.");
+                    yield break;
+                }
+                if (unconfirmedSwitch is { } unconfirmed)
+                {
+                    const string held = "The requested route did not confirm a response. The saved work is held for review.";
+                    await request.RouteSwitch!.ChangeAsync(unconfirmed.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Held, held).ConfigureAwait(false);
+                    yield return new TurnErrored(orchestratorTurnId, held) { ErrorKind = TurnErrorKind.RecoveryUnavailable };
                     yield break;
                 }
 
                 if (!answerCompleted && error is null && !stuck && decline is null)
                     error = "The lane stopped without completing an answer; task completion is unverified.";
                 var outcome = RefusalDetector.Classify(finalText, error, mutated, category, decline, stuck);
-                if (outcome == LaneOutcomeKind.Delivered && request.RequireWorkspaceChange && !request.PlanMode && !mutated)
+                if (outcome == LaneOutcomeKind.Delivered && toolPolicyRefused && !userDeniedTool && !stuck)
+                    outcome = mutated ? LaneOutcomeKind.PartialRefusal : LaneOutcomeKind.Refused;
+                var needsFileEdit = request.RequireWorkspaceChange && !request.PlanMode && !savedFileEdit && !nativeCommandCompleted;
+                if (userDeniedTool && category is null && decline is null
+                    && (outcome != LaneOutcomeKind.Delivered || needsFileEdit))
+                {
+                    yield return new CodingLanesExhausted(orchestratorTurnId,
+                        "Tool permission was declined. The task and completed work are saved.") { ReassessModel = false };
+                    yield break;
+                }
+                if (outcome == LaneOutcomeKind.Delivered && needsFileEdit)
                 {
                     if (!requestBudget.IsCancellationRequested && workspaceRepairAttempts < 1)
                     {
@@ -600,12 +877,21 @@ public sealed partial class CodingTurnOrchestrator(
                         observedModel, responseOutcome, evidenceKind).ConfigureAwait(false) is { } warning)
                         yield return new CodingLaneNotice(orchestratorTurnId, lane.Name, warning);
                 }
+                if (userDeniedTool && outcome != LaneOutcomeKind.Delivered)
+                {
+                    // Keep the separate provider outcome in the audit, but do not move a denied
+                    // action to another adapter whose permission broker did not see the decision.
+                    yield return new CodingLanesExhausted(orchestratorTurnId,
+                        $"{lane.Name} {DescribeOutcome(outcome, error, decline)}. Tool permission was declined. The task and completed work are saved.")
+                        { ReassessModel = false };
+                    yield break;
+                }
                 if (CodingRoutingPolicy.StopsOnRefusal(request, outcome))
                 {
                     if (deferredNativeAnswer is not null) yield return deferredNativeAnswer;
                     yield return new CodingLanesExhausted(orchestratorTurnId,
                         $"{lane.Name} declined the request. Automatic routing stopped; the selected model and any completed work are retained.")
-                        { ReassessModel = false };
+                        { ReassessModel = false, Refused = true };
                     yield break;
                 }
                 if (outcome is LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal && !string.IsNullOrWhiteSpace(finalText))
@@ -638,6 +924,9 @@ public sealed partial class CodingTurnOrchestrator(
                     yield return new CodingLaneHandOff(orchestratorTurnId, lane, engine,
                         "saved edits; finishing the original request with governed local git tools") { Outcome = LaneOutcomeKind.PartialRefusal };
                     message = NativeCommitFinishing.Prompt(request.UserMessage, outcome == LaneOutcomeKind.PartialRefusal ? NeutralStopNote : finalText ?? "", finishingCommit);
+                    ApplyReducedRefusalFloor(engine.ReducedRefusal);
+                    if (engine.ReducedRefusal)
+                        yield return new CodingLaneNotice(orchestratorTurnId, engine.Name, ReducedRefusalApprovalNotice);
                     tried.Add(engine); lane = engine; attempt++; continuation = true;
                     continue;
                 }
@@ -676,6 +965,13 @@ public sealed partial class CodingTurnOrchestrator(
                         observedModel, responseOutcome, "host-acceptance:" + acceptance.Status).ConfigureAwait(false) is { } warning)
                         yield return new CodingLaneNotice(orchestratorTurnId, lane.Name, warning);
                     if (acceptance.Status != CodingAcceptanceStatus.Failed) yield break;
+                    if (userDeniedTool)
+                    {
+                        yield return new CodingLanesExhausted(orchestratorTurnId,
+                            "Verification failed after tool permission was declined. The task and completed work are saved.") { ReassessModel = false };
+                        yield break;
+                    }
+                    if (request.HostCompletionBarrier is not null) yield break; // Preserve failed checks; never start a post-proof repair/model loop.
                     if (!requestBudget.IsCancellationRequested && repairAttempts < Math.Max(0, coding.Acceptance.MaxRepairAttempts))
                     {
                         repairAttempts++;
@@ -701,7 +997,7 @@ public sealed partial class CodingTurnOrchestrator(
 
                 var reason = DescribeOutcome(outcome, error, decline);
 
-                if (!fallbackCatalogLoaded && handOff && finishingCommit is null
+                if (!request.LocalInferenceOnly && !fallbackCatalogLoaded && handOff && finishingCommit is null
                     && (outcome is LaneOutcomeKind.RouteUnavailable or LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal
                         or LaneOutcomeKind.Stuck or LaneOutcomeKind.Exhausted or LaneOutcomeKind.Failed)
                     && attempt < Math.Max(1, options.MaxLanesPerRequest))
@@ -738,24 +1034,26 @@ public sealed partial class CodingTurnOrchestrator(
                 }
 
                 CodingLane? next = null;
-                if (handOff && attempt < Math.Max(1, options.MaxLanesPerRequest))
+                var maxAttempts = Math.Max(1, options.MaxLanesPerRequest);
+                var allowFinalAbliteratedBackstop = outcome is LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal
+                    && CodingRoutingPolicy.HasUntriedFinalDeclineFallback(options.Lanes, tried);
+                // On refusal, always allow reaching an untried abliterated/reduced-refusal final option even if the ordinary lane budget was reached.
+                var withinBudget = attempt < maxAttempts || allowFinalAbliteratedBackstop;
+                if (handOff && withinBudget)
                 {
-                    foreach (var candidate in CodingRoutingPolicy.HandOffCandidates(options.Lanes, tried, outcome))
+                    foreach (var candidate in CodingRoutingPolicy.HandOffCandidates(options.Lanes, tried, outcome, request.PreferLocalFallbacks))
                     {
                         if (finishingCommit is not null && candidate.IsNative) continue;
+                        if (outcome is LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal
+                            && attempt >= maxAttempts && !candidate.PreferOnDecline) continue;
                         if (candidate.ReducedRefusal && candidate.IsNative)
                         {
                             yield return new CodingLaneSkipped(orchestratorTurnId, candidate, ReducedRefusalNativeLaneBlock);
                             continue;
                         }
-                        if (NativeBlock(candidate) is { } blockedNext)
+                        if (Unavailable(candidate) is { } blockedNext)
                         {
                             yield return new CodingLaneSkipped(orchestratorTurnId, candidate, blockedNext);
-                            continue;
-                        }
-                        if (_health.IsUnavailable(candidate.HealthKeyOrName, out var why, options.HealthScope))
-                        {
-                            yield return new CodingLaneSkipped(orchestratorTurnId, candidate, why);
                             continue;
                         }
                         next = candidate;
@@ -765,6 +1063,13 @@ public sealed partial class CodingTurnOrchestrator(
 
                 if (next is null)
                 {
+                    if (request.LocalInferenceOnly && handOff && attempt < Math.Max(1, options.MaxLanesPerRequest)
+                        && options.Lanes.Any(candidate => !tried.Contains(candidate) && VerifiedRoute(candidate) is null))
+                    {
+                        yield return new CodingLanesExhausted(orchestratorTurnId, $"{lane.Name} {reason}. No other verified local inference route is available.")
+                            { HeldForInferenceDestination = true, ReassessModel = false };
+                        yield break;
+                    }
                     if (completionFailed)
                         yield return new TurnErrored(orchestratorTurnId, error!) { ErrorKind = TurnErrorKind.CompletionValidation };
                     yield return new CodingLanesExhausted(orchestratorTurnId, $"{lane.Name} {reason}; "
@@ -785,15 +1090,28 @@ public sealed partial class CodingTurnOrchestrator(
                 // describe the native work already saved. Keep the finishing evidence (or acceptance repair)
                 // with the restricted commit scope rather than rebuilding an original-request-only hand-off.
                 if (finishingCommit is null)
-                    message = BuildHandOffMessage(request.UserMessage, lane, next, outcome, mutated, decline?.Remaining)
+                {
+                    var previousLane = lane;
+                    formatContinuation = target => BuildHandOffMessage(request.UserMessage, previousLane, target, outcome, mutated || savedFileEdit, decline?.Remaining)
                         + (error is null || outcome is LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal
                             ? "" : "\nPrevious attempt's host evidence:\n" + error);
+                    message = formatContinuation(next);
+                }
                 tried.Add(next);
                 lane = next;
                 attempt++;
                 continuation = true;
             }
         }
+    }
+
+    // Invoke providers inside the observed stream. Some adapters throw while creating
+    // the stream or enumerator; these are lane failures just like a fault during MoveNext.
+    private static async IAsyncEnumerable<TurnEvent> InvokeLaneAsync(Func<IAsyncEnumerable<TurnEvent>> start,
+        [EnumeratorCancellation] CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await foreach (var evt in start().WithCancellation(ct).ConfigureAwait(false)) yield return evt;
     }
 
     private async Task<string?> RememberResponseAsync(IServiceProvider services, CodingFallbackContext context,

@@ -1,5 +1,6 @@
 @using SwarmCore.Coding.Ide
 @inject IdeIntegration Ide
+@implements IDisposable
 
 @* "Open in VS Code" for one file location, or a small menu when a tool touched several. Clicks never toggle the
    card it sits in. The open itself runs off the UI thread inside IdeIntegration. *@
@@ -25,13 +26,38 @@
             </div>
         </details>
     }
+    @if (_error is not null) { <span class="sess-error" role="alert">@_error</span> }
 }
 
 @code {
     [Parameter] public IReadOnlyList<EditorTarget>? Targets { get; set; }
 
-    /// <summary>The session's repository; relative paths resolve against it and may not leave it.</summary>
+    /// <summary>The session's working folder. Relative editor paths resolve inside this folder.</summary>
     [Parameter] public string? RepositoryRoot { get; set; }
+    [Parameter] public Func<CancellationToken, Task>? ValidateWorkspace { get; set; }
 
-    private Task OpenAsync(EditorTarget target) => Ide.OpenAsync(target, RepositoryRoot);
+    private string? _error;
+    private readonly CancellationTokenSource _lifetime = new();
+
+    private async Task OpenAsync(EditorTarget target)
+    {
+        _error = null;
+        var root = RepositoryRoot;
+        var token = _lifetime.Token;
+        var validate = ValidateWorkspace;
+        try
+        {
+            await Task.Run(async () =>
+            {
+                if (!Directory.Exists(root)) throw new DirectoryNotFoundException("The session's working folder is unavailable.");
+                if (validate is not null) await validate(token).ConfigureAwait(false);
+            }, token);
+            token.ThrowIfCancellationRequested();
+            await Ide.OpenAsync(target, root, token);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    public void Dispose() { _lifetime.Cancel(); _lifetime.Dispose(); }
 }

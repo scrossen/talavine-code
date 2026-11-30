@@ -1,0 +1,170 @@
+<details class="review-findings">
+    <summary>
+        <strong>@SideLabel model findings</strong>
+        <span class="review-findings__meta" role="status">@Summary</span>
+    </summary>
+    <div class="review-findings__body">
+        @if (View is { } view)
+        {
+            <div class="review-findings__row">
+                <span>@(!view.HasCurrentRevision ? "Viewed status unavailable" : view.Viewed ? "Viewed at this revision" : "Unviewed at this revision")</span>
+                @if (view.CanChangeViewed)
+                {
+                    var toggleViewed = OnViewed;
+                    <button type="button" class="@ButtonClass" @onclick="() => toggleViewed.InvokeAsync(!view.Viewed)">
+                        @(view.Viewed ? "Mark unviewed" : "Mark viewed")
+                    </button>
+                }
+            </div>
+            @if (view.LatestRun is { } run)
+            {
+                <details>
+                    <summary>Analyzed revision and coverage</summary>
+                    <pre class="review-findings__evidence">@run.SourceRevision</pre>
+                    <p>@Coverage(run)</p>
+                </details>
+                @for (var i = 0; i < run.Opinions.Count; i++)
+                {
+                    var opinion = run.Opinions[i];
+                    <section class="review-findings__opinion" aria-label="@(i == 0 ? "Primary review" : "Second opinion")">
+                        <p><strong>@(i == 0 ? "Primary review" : "Second opinion")</strong> @Outcome(opinion)</p>
+                        <p><strong>Requested reviewer</strong> @opinion.Requested.Lane / @opinion.Requested.Model</p>
+                        <details>
+                            <summary>Route details</summary>
+                            <dl class="review-findings__facts">
+                                <dt>Requested provider</dt><dd>@opinion.Requested.Provider</dd>
+                                <dt>Operational route</dt><dd>@(opinion.OperationalRoute ?? "Unavailable")</dd>
+                                <dt>Provider-reported model</dt><dd>@(opinion.ReportedModel ?? "Unavailable")</dd>
+                            </dl>
+                        </details>
+                        @if (opinion.Notice is { } notice) { <p>@notice</p> }
+                        @if (opinion.Findings.Count > 0)
+                        {
+                            <ol class="review-findings__list">
+                                @foreach (var finding in opinion.Findings)
+                                {
+                                    <li>
+                                        <p><strong>@finding.Severity</strong> <bdi>@finding.File</bdi> @Location(finding)</p>
+                                        <p>@finding.Explanation</p>
+                                        <pre class="review-findings__evidence">@finding.Evidence</pre>
+                                        <p><strong>Model confidence</strong> @finding.Confidence</p>
+                                        <p><strong>Suggested test</strong> @finding.SuggestedTest</p>
+                                    </li>
+                                }
+                            </ol>
+                        }
+                    </section>
+                }
+            }
+        }
+        @if (Notice is { } status) { <p role="status">@status</p> }
+        @if (HoldReason is { } reason)
+        {
+            <p>Review held. @reason</p>
+        }
+        @if (Lanes.Count > 0 && OnRun.HasDelegate)
+        {
+            var choices = Choices;
+            var run = OnRun;
+            var changeChoices = ChoicesChanged;
+            <div class="review-findings__settings">
+                <dl class="review-findings__facts">
+                    <dt>Task model</dt><dd>@WorkingModel</dd>
+                    <dt>Abliterated fallback</dt><dd>@WorkingFallback</dd>
+                </dl>
+                <ReviewReviewerPicker Title="Reviewer" Lanes="Lanes" Pick="choices.Primary" InputClass="@InputClass" ButtonClass="@ButtonClass"
+                                      Catalog="PrimaryCatalog" PickChanged="pick => UpdateAsync(changeChoices, choices with { Primary = pick })" LoadCatalog="LoadPrimaryCatalog" />
+                <label class="review-findings__toggle">
+                    <input type="checkbox" checked="@choices.UseSecond" @onchange="e => UpdateAsync(changeChoices, choices with { UseSecond = e.Value is true })" />
+                    Add a second opinion
+                </label>
+                @if (choices.UseSecond)
+                {
+                    <ReviewReviewerPicker Title="Second reviewer" Lanes="Lanes" Pick="choices.Second" InputClass="@InputClass" ButtonClass="@ButtonClass"
+                                          Catalog="SecondCatalog" PickChanged="pick => UpdateAsync(changeChoices, choices with { Second = pick })" LoadCatalog="LoadSecondCatalog" />
+                }
+                <p>Send this file’s @SideLabel.ToLowerInvariant() diff in @(choices.UseSecond ? "two requests" : "one request"). Each request uses the task’s model budget.</p>
+                @if (_selectionError is { } error) { <p role="alert">@error</p> }
+                <button type="button" class="@ButtonClass" disabled="@(Busy || AnotherReviewBusy || HoldReason is not null)"
+                        @onclick="() => RunAsync(run, choices)">Review @SideLabel.ToLowerInvariant() change</button>
+                @if (AnotherReviewBusy && !Busy) { <p role="status">A review is already running for this file.</p> }
+            </div>
+        }
+        else if (OnRun.HasDelegate && HoldReason is null)
+        {
+            <p>Connect an API provider to choose a reviewer.</p>
+        }
+    </div>
+</details>
+
+@code {
+    [Parameter, EditorRequired] public string SideLabel { get; set; } = "";
+    [Parameter] public string ButtonClass { get; set; } = "chat-changes__btn";
+    [Parameter] public string? InputClass { get; set; }
+    [Parameter] public string WorkingModel { get; set; } = "Automatic";
+    [Parameter] public string WorkingFallback { get; set; } = "Unknown";
+    [Parameter] public ReviewFindingsView? View { get; set; }
+    [Parameter] public string? Notice { get; set; }
+    [Parameter] public string? HoldReason { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public bool AnotherReviewBusy { get; set; }
+    [Parameter] public IReadOnlyList<ReviewReviewerLane> Lanes { get; set; } = [];
+    [Parameter] public ReviewReviewerChoices Choices { get; set; } = new();
+    [Parameter] public ReviewReviewerCatalog? PrimaryCatalog { get; set; }
+    [Parameter] public ReviewReviewerCatalog? SecondCatalog { get; set; }
+    [Parameter] public EventCallback<string> LoadPrimaryCatalog { get; set; }
+    [Parameter] public EventCallback<string> LoadSecondCatalog { get; set; }
+    [Parameter] public EventCallback<ReviewReviewerChoices> ChoicesChanged { get; set; }
+    [Parameter] public EventCallback<ReviewReviewerChoices> OnRun { get; set; }
+    [Parameter] public EventCallback<bool> OnViewed { get; set; }
+
+    private string? _selectionError;
+
+    private string Summary => Busy ? "Review in progress…" : View switch
+    {
+        { LatestRun: not null, Freshness: ReviewFindingsFreshness.Stale } => "Stale · File revision changed",
+        { LatestRun: not null, Freshness: ReviewFindingsFreshness.Unknown } => "Revision freshness unknown",
+        { LatestRun.Opinions: [var opinion] } => Outcome(opinion),
+        { LatestRun.Opinions: [var primary, var second] } => $"{Outcome(primary)} · Second opinion: {Outcome(second)}",
+        _ => "",
+    };
+
+    private Task UpdateAsync(EventCallback<ReviewReviewerChoices> change, ReviewReviewerChoices choices)
+    {
+        _selectionError = null;
+        return change.InvokeAsync(choices);
+    }
+
+    private Task RunAsync(EventCallback<ReviewReviewerChoices> run, ReviewReviewerChoices choices)
+    {
+        if (choices != Choices || Busy || AnotherReviewBusy || HoldReason is not null) return Task.CompletedTask;
+        if (!HasModel(choices.Primary) || choices.UseSecond && !HasModel(choices.Second))
+        {
+            _selectionError = "Choose a provider and enter a model ID for each reviewer.";
+            return Task.CompletedTask;
+        }
+        _selectionError = null;
+        return run.InvokeAsync(choices);
+    }
+
+    private bool HasModel(ReviewReviewerPick? pick) => pick is not null && !string.IsNullOrWhiteSpace(pick.Model)
+        && Lanes.Any(lane => lane.Name == pick.Lane && lane.Provider == pick.Provider);
+
+    private static string Outcome(ReviewOpinionView opinion) => opinion.State switch
+    {
+        ReviewOpinionState.Findings => opinion.Findings.Count == 1 ? "1 finding" : $"{opinion.Findings.Count} findings",
+        ReviewOpinionState.Empty => "No findings reported",
+        ReviewOpinionState.Refused => "Reviewer refused",
+        ReviewOpinionState.Malformed => "Invalid review output",
+        ReviewOpinionState.Timeout => "Review timed out",
+        ReviewOpinionState.Held => "Review held",
+        _ => "Review unavailable",
+    };
+
+    private static string Location(ReviewFindingView finding) => finding.StartLine == finding.EndLine
+        ? $"{finding.SourceSide}, line {finding.StartLine}"
+        : $"{finding.SourceSide}, lines {finding.StartLine}–{finding.EndLine}";
+
+    private static string Coverage(ReviewFindingsRunView run) => run.HunkCount == 0 ? "Diff coverage unavailable."
+        : $"Complete diff · {run.HunkCount} {(run.HunkCount == 1 ? "hunk" : "hunks")} · {run.LineCount} {(run.LineCount == 1 ? "line" : "lines")}";
+}

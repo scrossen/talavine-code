@@ -35,13 +35,14 @@ namespace SwarmCore.LlmRouting.ToolUse;
 ///     <c>LlmRouterOptions.ExecutionSettings["thinking_budget"]</c>.</item>
 /// </list>
 /// </summary>
-public sealed class GeminiToolUseProvider : IToolUseProvider
+public sealed class GeminiToolUseProvider : IToolUseProvider, IInertTextTransport
 {
     private readonly ILlmApiKeyProvider _apiKeyProvider;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<GeminiToolUseProvider> _logger;
     private readonly GeminiProviderOptions _options;
 
+    public bool SupportsInertText(string model) => !string.IsNullOrWhiteSpace(model);
     public string ProviderName => "Gemini";
 
     public GeminiToolUseProvider(
@@ -68,6 +69,7 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
         var model = request.Options?.OverrideModel ?? throw new InvalidOperationException(
             "GeminiToolUseProvider requires LlmRouterOptions.OverrideModel to be set.");
 
+        if (request.RequireInertTextTransport) InertTextProtocol.ValidateCloudRequest(request, ProviderName);
         var apiKey = await _apiKeyProvider.GetApiKeyAsync("Gemini");
         if (string.IsNullOrEmpty(apiKey))
         {
@@ -78,14 +80,15 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
         var url = EndpointOverride
                   ?? $"{BaseUrl}/models/{Uri.EscapeDataString(model)}:generateContent";
 
-        using var http = _httpClientFactory.CreateClient();
+        using var http = _httpClientFactory.CreateClient(request.RequireInertTextTransport ? LlmRouter.TaskBudgetHttpClient : string.Empty);
         http.Timeout = Timeout.InfiniteTimeSpan;
         http.DefaultRequestHeaders.Add("x-goog-api-key", apiKey);
 
         using var response = await ToolUseHttpRetry.SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
-            HttpCompletionOption.ResponseContentRead, _logger, "Gemini", ct);
-        var body = await response.Content.ReadAsStringAsync(ct);
+            request.RequireInertTextTransport ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
+            _logger, "Gemini", ct, request.RequireInertTextTransport ? 1 : ToolUseHttpRetry.DefaultMaxAttempts);
+        var body = request.RequireInertTextTransport ? await InertTextProtocol.ReadBodyAsync(response, ct) : await response.Content.ReadAsStringAsync(ct);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -96,13 +99,14 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
                 response.StatusCode);
         }
 
-        return ParseResponse(body, model);
+        return ParseResponse(body, model, request.RequireInertTextTransport);
     }
 
     public async IAsyncEnumerable<ToolUseStreamEvent> StreamAsync(
         ChatToolUseRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        if (request.RequireInertTextTransport) throw new NotSupportedException("Tool-free edits require a single buffered response.");
         var model = request.Options?.OverrideModel ?? throw new InvalidOperationException(
             "GeminiToolUseProvider requires LlmRouterOptions.OverrideModel to be set.");
 
@@ -143,16 +147,15 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
         var finalToolCalls = new List<ToolUsePart>();
         string? finishReason = null;
         string? promptBlockReason = null;
-        ChatUsage? usage = null;
+        var evidence = new ToolUseResponseEvidence();
+        int? input = null, candidatesCount = null, thoughts = 0, toolInput = 0, cached = 0, total = null;
         var toolCallCounter = 0;
         var toolCallNonce = NewToolCallNonce();
 
         await foreach (var sse in SseParser.ParseAsync(body, ct))
         {
-            JsonNode? node;
-            try { node = JsonNode.Parse(sse.Data); }
-            catch (JsonException) { continue; }
-            if (node is not JsonObject evt) continue;
+            if (evidence.ReadFrame(sse.Data) is not { } evt) continue;
+            evidence.ObserveModel(evt, "modelVersion");
 
             if (evt["promptFeedback"] is JsonObject feedback && feedback["blockReason"] is JsonValue blocked)
             {
@@ -203,19 +206,25 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
                 }
             }
 
-            if (evt["usageMetadata"] is JsonObject um)
+            if (evidence.ReadUsageObject(evt, "usageMetadata") is { } um)
             {
-                var input = (int?)um["promptTokenCount"] ?? usage?.InputTokens ?? 0;
-                var visible = (int?)um["candidatesTokenCount"]
-                              ?? (usage is null ? 0 : usage.OutputTokens - usage.ReasoningTokens);
-                var thoughts = (int?)um["thoughtsTokenCount"] ?? usage?.ReasoningTokens ?? 0;
-                usage = Usage(input, visible, thoughts);
+                var hasPrompt = evidence.ObserveCumulativeCount(um, "promptTokenCount", ref input);
+                var hasCandidates = evidence.ObserveCumulativeCount(um, "candidatesTokenCount", ref candidatesCount);
+                evidence.ObserveCumulativeCount(um, "thoughtsTokenCount", ref thoughts);
+                evidence.ObserveCumulativeCount(um, "toolUsePromptTokenCount", ref toolInput);
+                var hasCache = evidence.ObserveCumulativeCount(um, "cachedContentTokenCount", ref cached);
+                var hasTotal = evidence.ObserveCumulativeCount(um, "totalTokenCount", ref total);
+                if (hasPrompt && hasCache && cached > input) evidence.MarkUsageAmbiguous();
+                if (hasPrompt && hasCandidates && hasTotal
+                    && total != (long?)input + toolInput + candidatesCount + thoughts) evidence.MarkUsageAmbiguous();
             }
         }
 
+        var terminal = promptBlockReason is not null || finishReason is not (null or "CONTINUATION" or "FINISH_REASON_UNSPECIFIED");
+        var usage = BuildUsage(input, candidatesCount, thoughts, toolInput, cached, total, terminal && !evidence.UsageIsAmbiguous);
         if (promptBlockReason is not null)
         {
-            yield return new MessageStoppedEvent(PromptBlocked(promptBlockReason, model, usage));
+            yield return new MessageStoppedEvent(PromptBlocked(promptBlockReason, model, evidence.ModelIdentity, usage));
             yield break;
         }
 
@@ -229,6 +238,7 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
             ErrorMessage = RefusalMessage(finishReason, textBuilder.ToString()),
             Provider = ProviderName,
             Model = model,
+            ModelIdentity = evidence.ModelIdentity,
             Usage = usage,
         });
     }
@@ -331,6 +341,11 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
             };
         }
 
+        if (request.RequireInertTextTransport)
+        {
+            payload["generationConfig"] = new JsonObject { ["maxOutputTokens"] = request.Options!.MaxTokens };
+            return payload;
+        }
         // Tools → Gemini's functionDeclarations. InputSchema is already JSON Schema;
         // Gemini accepts the Schema subset (type, properties, required, items, enum).
         if (request.Tools.Count > 0)
@@ -668,10 +683,39 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
     // Response parsing
     // ────────────────────────────────────────────────────────────────────
 
-    private ChatToolUseResponse ParseResponse(string body, string model)
+    private static void ValidateInertReply(JsonElement root)
     {
-        using var doc = JsonDocument.Parse(body);
+        if (InertTextProtocol.HasData(root, "error")) throw InertTextProtocol.InvalidReply();
+        var candidates = InertTextProtocol.Field(root, "candidates");
+        if (InertTextProtocol.HasData(InertTextProtocol.Field(root, "promptFeedback"), "blockReason"))
+        {
+            if (RefusalCategory(InertTextProtocol.String(InertTextProtocol.Field(root, "promptFeedback"), "blockReason")) is null
+                || candidates.ValueKind != JsonValueKind.Undefined && (candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() != 0))
+                throw InertTextProtocol.InvalidReply();
+            return;
+        }
+        if (candidates.ValueKind != JsonValueKind.Array || candidates.GetArrayLength() != 1) throw InertTextProtocol.InvalidReply();
+        var candidate = candidates[0];
+        var reason = InertTextProtocol.String(candidate, "finishReason");
+        var content = InertTextProtocol.Field(candidate, "content");
+        if (reason != "STOP" && RefusalCategory(reason) is null || InertTextProtocol.HasData(candidate, "groundingMetadata")
+            || InertTextProtocol.HasData(candidate, "urlContextMetadata") || InertTextProtocol.HasData(candidate, "citationMetadata"))
+            throw InertTextProtocol.InvalidReply();
+        if (reason != "STOP" && content.ValueKind == JsonValueKind.Undefined) return;
+        if (InertTextProtocol.String(content, "role") != "model" ||
+            InertTextProtocol.Field(content, "parts") is not { ValueKind: JsonValueKind.Array } parts ||
+            parts.EnumerateArray().Any(p => InertTextProtocol.String(p, "text") is null ||
+                p.EnumerateObject().Any(field => field.Name is not ("text" or "thought" or "thoughtSignature")) ||
+                InertTextProtocol.Field(p, "thought").ValueKind is not (JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False)))
+            throw InertTextProtocol.InvalidReply();
+    }
+
+    private ChatToolUseResponse ParseResponse(string body, string model, bool inert = false)
+    {
+        using var doc = inert ? InertTextProtocol.Parse(body) : JsonDocument.Parse(body);
         var root = doc.RootElement;
+        if (inert) ValidateInertReply(root);
+        var modelIdentity = ToolUseResponseEvidence.ReadModel(root, "modelVersion");
 
         string? text = null;
         var toolCalls = new List<ToolUsePart>();
@@ -697,6 +741,7 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
                 var sb = new StringBuilder();
                 foreach (var part in parts.EnumerateArray())
                 {
+                    if (inert && InertTextProtocol.Field(part, "thought").ValueKind == JsonValueKind.True) continue;
                     if (part.TryGetProperty("text", out var tEl))
                     {
                         sb.Append(tEl.GetString());
@@ -717,12 +762,14 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
             }
         }
 
-        if (root.TryGetProperty("usageMetadata", out var um))
+        if (ToolUseResponseEvidence.ReadUniqueField(root, "usageMetadata") is { ValueKind: JsonValueKind.Object } um)
         {
-            var input = um.TryGetProperty("promptTokenCount", out var pt) ? pt.GetInt32() : 0;
-            var output = um.TryGetProperty("candidatesTokenCount", out var ot) ? ot.GetInt32() : 0;
-            var thoughts = um.TryGetProperty("thoughtsTokenCount", out var th) ? th.GetInt32() : 0;
-            usage = Usage(input, output, thoughts);
+            usage = BuildUsage(ToolUseResponseEvidence.ReadCount(um, "promptTokenCount"),
+                ToolUseResponseEvidence.ReadCount(um, "candidatesTokenCount"),
+                ToolUseResponseEvidence.ReadCount(um, "thoughtsTokenCount", missingValue: 0),
+                ToolUseResponseEvidence.ReadCount(um, "toolUsePromptTokenCount", missingValue: 0),
+                ToolUseResponseEvidence.ReadCount(um, "cachedContentTokenCount", missingValue: 0),
+                ToolUseResponseEvidence.ReadCount(um, "totalTokenCount"), terminal: true);
         }
 
         if (root.TryGetProperty("promptFeedback", out var feedback)
@@ -730,7 +777,7 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
             && feedback.TryGetProperty("blockReason", out var blockReason)
             && blockReason.ValueKind == JsonValueKind.String)
         {
-            return PromptBlocked(blockReason.GetString()!, model, usage);
+            return PromptBlocked(blockReason.GetString()!, model, modelIdentity, usage);
         }
 
         return new ChatToolUseResponse
@@ -739,9 +786,10 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
             ToolCalls = toolCalls,
             StopReason = MapFinishReason(finishReason, toolCalls.Count > 0),
             FailureCategory = RefusalCategory(finishReason),
-            ErrorMessage = RefusalMessage(finishReason, text),
+            ErrorMessage = RefusalMessage(finishReason, inert ? null : text),
             Provider = ProviderName,
             Model = model,
+            ModelIdentity = modelIdentity,
             Usage = usage,
         };
     }
@@ -750,15 +798,30 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
     /// Thinking is billed as output but reported apart from the visible
     /// candidates, so it is added to the output count and kept as reasoning.
     /// </summary>
-    private static ChatUsage Usage(int input, int candidates, int thoughts)
-        => new(input, candidates + thoughts) { ReasoningTokens = thoughts };
+    private static ChatUsage? BuildUsage(int? prompt, int? candidates, int? thoughts, int? toolInput,
+        int? cached, int? total, bool terminal)
+    {
+        if (prompt is null && candidates is null && thoughts is not > 0 && toolInput is not > 0) return null;
+        var input = (long)(prompt ?? 0) + (toolInput ?? 0);
+        var output = (long)(candidates ?? 0) + (thoughts ?? 0);
+        var knownTotal = input + output;
+        if (knownTotal > int.MaxValue) return null;
+        var cacheIsValid = cached is { } count && count <= (prompt ?? 0);
+        return new((int)input, (int)output)
+        {
+            CachedInputTokens = cacheIsValid ? cached.GetValueOrDefault() : 0,
+            ReasoningTokens = thoughts ?? 0,
+            Estimated = !terminal || prompt is null || candidates is null || thoughts is null || toolInput is null
+                        || !cacheIsValid || total != knownTotal,
+        };
+    }
 
     /// <summary>
     /// Gemini answers a blocked prompt with HTTP 200, no candidates and a
     /// <c>promptFeedback.blockReason</c>. That is a content-policy failure,
     /// not an empty reply.
     /// </summary>
-    private ChatToolUseResponse PromptBlocked(string blockReason, string model, ChatUsage? usage) => new()
+    private ChatToolUseResponse PromptBlocked(string blockReason, string model, ProviderModelIdentity modelIdentity, ChatUsage? usage) => new()
     {
         ToolCalls = [],
         StopReason = ChatStopReason.Error,
@@ -766,6 +829,7 @@ public sealed class GeminiToolUseProvider : IToolUseProvider
         ErrorMessage = $"Gemini blocked this prompt (block reason: {Truncate(blockReason, 64)}).",
         Provider = ProviderName,
         Model = model,
+        ModelIdentity = modelIdentity,
         Usage = usage,
     };
 

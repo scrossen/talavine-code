@@ -19,7 +19,7 @@ public sealed record CodingLaneSet
 
     public bool HandOffOnRefusal { get; init; } = true;
 
-    public int MaxLanesPerRequest { get; init; } = 3;
+    public int MaxLanesPerRequest { get; init; } = 8;
 
     public TimeSpan UnavailableLaneCooldown { get; init; } = TimeSpan.FromMinutes(10);
 

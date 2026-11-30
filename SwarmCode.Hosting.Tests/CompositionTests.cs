@@ -260,7 +260,7 @@ public class WorkspaceHostTests : TempDirTest
 /// </summary>
 internal static class FixedLanes
 {
-    public static readonly string[] Names = ["claude", "codex", "gemini-cli", "claude-tools", "codex-tools"];
+    public static readonly string[] Names = ["claude", "codex", "gemini-cli", "claude-tools", "codex-tools", "gemini-tools"];
 
     public static void Register(IServiceCollection services)
         => services.AddSingleton<IPostConfigureOptions<CodingLaneOptions>>(

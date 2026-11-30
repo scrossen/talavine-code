@@ -8,9 +8,8 @@ public sealed record WorkingTreeFileDiff(string Diff, bool Truncated);
 
 /// <summary>
 /// Read-only working-tree view for a host's Changes panel: branch, changed files and a per-file diff.
-/// It runs the published <c>git.status</c>/<c>git.diff</c> tools (the same sandboxed git helper and
-/// mission fence the agent uses), never a separate git invocation, so a UI cannot read more than the
-/// tools can. With a <c>workspaceRoot</c> the call runs inside an ambient turn context carrying only
+/// It shares the sandboxed Git tools and mission fence the agent uses, and applies the user's ignore rules
+/// to the local panel. With a <c>workspaceRoot</c> the call runs inside an ambient turn context carrying only
 /// that root, exactly as tools do during a coding turn (and as host acceptance does after one); without
 /// it the host's configured sandbox root applies. The context lives only in this call's async flow.
 /// <para>
@@ -28,8 +27,7 @@ public sealed class WorkingTreeChangesReader(GitStatusTool status, GitDiffTool d
     public async Task<GitStatusTool.Output> GetStatusAsync(string? workspaceRoot, CancellationToken ct = default)
     {
         EnterWorkspace(workspaceRoot);
-        var result = await status.Descriptor.Invoke(new GitStatusTool.Input(), ct).ConfigureAwait(false) as GitStatusTool.Output
-                     ?? new GitStatusTool.Output { Error = "git.status returned no result." };
+        var result = await status.ReadAsync(new GitStatusTool.Input(), includeUserIgnoreRules: true, ct).ConfigureAwait(false);
         if (result.Error is not null) return result;
 
         var prefix = await WorkspacePrefixAsync(ct).ConfigureAwait(false);
@@ -37,7 +35,13 @@ public sealed class WorkingTreeChangesReader(GitStatusTool status, GitDiffTool d
         if (prefix.Length == 0) return result;
         var inside = result.Entries
             .Where(e => e.Path.StartsWith(prefix, StringComparison.Ordinal) && e.Path.Length > prefix.Length)
-            .Select(e => new GitStatusTool.Entry { Status = e.Status, Path = e.Path[prefix.Length..] })
+            .Select(e => new GitStatusTool.Entry
+            {
+                Status = e.Status,
+                Path = e.Path[prefix.Length..],
+                OriginalPath = e.OriginalPath is { } original && original.StartsWith(prefix, StringComparison.Ordinal)
+                    ? original[prefix.Length..] : e.OriginalPath,
+            })
             .ToList();
         return new GitStatusTool.Output
         {

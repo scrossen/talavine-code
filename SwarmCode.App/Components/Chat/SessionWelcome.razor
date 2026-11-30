@@ -1,24 +1,30 @@
 <section class="sess-welcome" aria-label="Getting started with Talavine Code">
-    <div class="sess-card sess-guide">
-        <h2>Get more from Talavine Code</h2>
-        <p>@(HasProject ? "Describe what you want changed in this project. Talavine Code can inspect files, edit code, and run checks." : "Chat here, or open a project folder to let Talavine Code inspect files, edit code, and run checks.")</p>
-        <div class="sess-guide__features">
-            <div><h3>Choose and compare AI</h3><p>Use the model button below to choose a provider, model, and thinking level where supported. Enable automatic model selection in Settings to choose a starting model from your configured options.</p></div>
-            <div><h3>Plan, check, and recover</h3><p>Use <code>/plan</code> to investigate before edits. Inspect file changes with <code>/diff</code>, or use <code>/undo</code> to preview restoring the last turn’s file changes.</p></div>
-            <div><h3>Bring your tools and memory</h3><p>Attach files with +, connect tool servers with <code>/mcp</code>, and manage personal memory with <code>/memory</code>. Temporary chats keep personal memory off.</p></div>
-            <div><h3>Keep work moving</h3><p>Use <code>/goal</code> to keep working toward a verified outcome across turns. Pause, resume, or cancel it whenever you need. Ask for parallel agents on separate parts of a task; follow them with <code>/agents</code>. Use <code>/fork</code> to explore another approach with this chat’s saved history.</p></div>
-        </div>
-        <h3>Try a slash command</h3>
-        <p>Type <code>/</code> in the prompt or click its <strong>/</strong> button to browse built-in and custom commands. Keep typing to filter; use ↑ ↓ to browse, Tab or Enter to insert, and Enter again to run. Clicking a command below only fills your draft.</p>
-        <div class="sess-guide__commands">
+    <div class="sess-hello">
+        <h2 class="sess-hello__title">@(HasProject ? "What should we work on?" : "What can I help with?")</h2>
+        <p class="sess-hello__copy">@(HasProject ? "Describe a change or ask about this project." : "Ask anything, or open a project folder to work on code.") Type <code>/</code> for commands. You can also change any setting by asking.</p>
+        <div class="sess-hello__examples">
             @foreach (var command in QuickCommands)
             {
-                <button type="button" class="sess-example" @onclick="() => OnChoose.InvokeAsync(command.Draft)">
-                    <code>@command.Label</code><span>@command.Description</span>
+                <button type="button" class="sess-example" title="@command.Description" @onclick="() => OnChoose.InvokeAsync(command.Draft)">
+                    <code>@CommandName(command.Label)<span class="sess-arg">@CommandArgument(command.Label)</span></code>
                 </button>
             }
         </div>
-        <p class="sess-guide__footnote"><code>/auto</code> requests a fresh model choice when automatic selection is enabled. <code>/bug description</code> records a local defect. Add reusable prompts as Markdown files in <code>.swarmcode/commands/</code>; they appear in the same command menu.</p>
+        <details class="sess-hello__more">
+            <summary>What else can it do?</summary>
+            <dl>
+                <dt>Choose and compare AI</dt>
+                <dd>Use the model button below to choose a provider, model, and thinking level where supported. <code>/compare</code> has models answer and review each other; <code>/auto</code> requests a fresh choice when automatic selection is on.</dd>
+                <dt>Plan, check, and recover</dt>
+                <dd><code>/plan</code> investigates before edits. <code>/diff</code> shows file changes and <code>/undo</code> previews restoring the last turn’s changes.</dd>
+                <dt>Bring your tools and memory</dt>
+                <dd>Attach files with +, connect tool servers with <code>/mcp</code>, and manage personal memory with <code>/memory</code>. Temporary chats keep personal memory off.</dd>
+                <dt>Keep work moving</dt>
+                <dd><code>/goal</code> keeps working toward a verified outcome across turns. Pause, resume, or cancel it whenever you need. Ask for parallel agents and follow them with <code>/agents</code>; <code>/fork</code> explores another approach with this chat’s history.</dd>
+                <dt>Make it yours</dt>
+                <dd>Ask for a setting in words, such as “use dark mode”. <code>/bug description</code> records a local defect. Reusable prompts in <code>.swarmcode/commands/</code> appear in the command menu.</dd>
+            </dl>
+        </details>
     </div>
 </section>
 
@@ -26,14 +32,16 @@
     [Parameter] public bool HasProject { get; set; }
     [Parameter] public EventCallback<string> OnChoose { get; set; }
 
+    private static string CommandName(string label) => label.Split(' ', 2)[0];
+    private static string CommandArgument(string label) => label.Split(' ', 2) is [_, var argument] ? " " + argument : "";
+
+    // Clicking a command only fills the draft; Enter runs it.
     private static readonly (string Label, string Draft, string Description)[] QuickCommands =
     [
-        ("/help", "/help ", "Explain every command"),
-        ("/compare", "/compare ", "Pick models to answer and review each other"),
         ("/plan", "/plan ", "Investigate first, then propose a plan"),
         ("/goal objective", "/goal ", "Keep working toward a verified outcome"),
+        ("/compare", "/compare ", "Have models answer and review each other"),
         ("/history words", "/history ", "Search chats across your projects"),
-        ("/compact", "/compact ", "Condense context before the next message"),
-        ("/cost", "/cost ", "See reported token usage and cost"),
+        ("/help", "/help ", "Explain every command"),
     ];
 }

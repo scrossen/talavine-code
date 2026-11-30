@@ -77,6 +77,8 @@ public static class MissionExecutionServiceCollectionExtensions
         services.TryAddSingleton<WriteFileTool>();
         services.TryAddSingleton<ListFilesTool>();
         services.TryAddSingleton<HttpRequestTool>();
+        services.TryAddSingleton<ClaimOwnedTool>();
+        services.TryAddSingleton<RemoveOwnedTool>();
         // Connect-time address guard: the pre-flight host check cannot see DNS rebinding.
         services.AddHttpClient(HttpRequestTool.NoRedirectClientName)
             .ConfigurePrimaryHttpMessageHandler(() => SwarmCore.Abstractions.Networking.PublicNetworkAddress.CreateGuardedHandler(allowLoopback: true, allowAutoRedirect: false));

@@ -285,7 +285,7 @@ public sealed class WebTools(
 }
 
 /// <summary>Publishes <c>web.search</c> and <c>web.fetch</c> to the capability catalog.</summary>
-public sealed class WebToolRegistration(IServiceProvider services) : IHostedService
+public sealed class WebToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public static void RegisterAll(IServiceProvider services)
     {

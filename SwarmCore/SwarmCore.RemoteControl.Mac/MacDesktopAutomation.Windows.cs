@@ -79,7 +79,7 @@ public sealed partial class MacDesktopAutomation
             ThrowIfDisposed();
             EnsureUnlocked();
             var entries = ReadWindowList(CG.kCGWindowListOptionAll | CG.kCGWindowListExcludeDesktopElements, CG.kCGNullWindowID)
-                .Where(e => CgWindowFilter.IsCandidate(e.Layer, e.Alpha, e.Bounds, e.OwnerName))
+                .Where(e => CgWindowFilter.IsCandidate(e.Layer, e.Alpha, e.Bounds, e.OwnerName, includeFloating: true))
                 .ToList();
             var displays = ReadDisplays();
             var focused = ReadFocusedWindow();
@@ -94,6 +94,9 @@ public sealed partial class MacDesktopAutomation
                     axByPid[entry.Pid] = axWindows;
                 }
                 axWindows.TryGetValue(entry.Id, out var axWindow);
+                // Dialogs and utility panels may live above the normal window layer. Admit them only
+                // when the owning app exposes a matching AX window; menu bars/overlays are not windows.
+                if (entry.Layer != 0 && (!entry.IsOnScreen || axWindow == 0)) continue;
                 var info = BuildWindowInfo(entry, axWindow, focused, displays, requireIdentity: true);
                 if (info is not null) result.Add(info);
             }
@@ -311,11 +314,41 @@ public sealed partial class MacDesktopAutomation
 
     public bool FocusWindow(long handle)
     {
+        var observed = RequireWindowEntry(handle); // CG only, no borrowed AX state or gate across dispatch
+        if (observed.Pid == Environment.ProcessId)
+            DesktopUiMutation.Run(_uiDispatcher, _gate, () => { ActivateWindow(handle, observed.Pid); return true; });
+        else
+            ActivateWindow(handle, observed.Pid);
+
+        var watch = Stopwatch.StartNew();
+        while (true)
+        {
+            bool CheckFocus()
+            {
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    if (RequireWindowEntry(handle).Pid != observed.Pid)
+                        throw new DesktopAutomationException("Window ownership changed after activation; check the current state.", FailureCategories.WindowGone);
+                    return ReadFocusedWindow() is { } f && f.Pid == observed.Pid && f.WindowId == observed.Id;
+                }
+            }
+            if ((_uiDispatcher?.CheckAccess == true
+                ? DesktopUiMutation.Run(_uiDispatcher, _gate, CheckFocus) : CheckFocus())) return true;
+            if (_uiDispatcher?.CheckAccess == true || watch.ElapsedMilliseconds >= 500) return false;
+            Thread.Sleep(25);
+        }
+    }
+
+    private void ActivateWindow(long handle, int expectedPid)
+    {
         lock (_gate)
         {
             ThrowIfDisposed();
             EnsureAccessibility();
             var entry = RequireWindowEntry(handle);
+            if (entry.Pid != expectedPid)
+                throw new DesktopAutomationException("The observed window owner changed before activation.", FailureCategories.WindowGone);
             var app = GetAppElement(entry.Pid);
             if (app == 0)
                 throw new DesktopAutomationException($"The app that owns window {handle} has exited.", FailureCategories.WindowGone);
@@ -327,17 +360,10 @@ public sealed partial class MacDesktopAutomation
                 throw new DesktopAutomationException($"The app that owns window {handle} has exited.", FailureCategories.WindowGone);
             if (axWindow != 0)
             {
-                SetBool(axWindow, "AXMinimized", false);
+                // Avoid asking AppKit to deminiaturize an already visible window.
+                if (ReadBool(axWindow, "AXMinimized") == true) SetBool(axWindow, "AXMinimized", false);
                 Perform(axWindow, AxActionMap.Raise);
                 SetBool(axWindow, "AXMain", true);
-            }
-
-            var watch = Stopwatch.StartNew();
-            while (true)
-            {
-                if (ReadFocusedWindow() is { } f && f.Pid == entry.Pid && (axWindow == 0 || f.WindowId == entry.Id)) return true;
-                if (watch.ElapsedMilliseconds >= 500) return false;
-                Thread.Sleep(25);
             }
         }
     }

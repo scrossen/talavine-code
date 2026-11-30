@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -43,20 +44,34 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
     private readonly string? _markerPath;
     private readonly SafeFileHandle? _windowsJob;
     private readonly ILogger? _logger;
+    private readonly bool _drainJob;
     private int _disposed;
+
+    /// <summary>Verifies a live listener is the exact launcher or a member of this launcher's Windows job.</summary>
+    public bool OwnsProcess(Process candidate)
+    {
+        if (_process.HasExited || candidate.HasExited) return false;
+        if (candidate.Id == _process.Id) return candidate.StartTime == _process.StartTime;
+        return OperatingSystem.IsWindows() && _windowsJob is { IsClosed: false, IsInvalid: false }
+            && IsProcessInJob(candidate.SafeHandle, _windowsJob, out var member) && member;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(Microsoft.Win32.SafeHandles.SafeProcessHandle process, SafeFileHandle job, out bool member);
 
     private ChildProcessLifetimeContainment(
         Process process,
         ChildOwnershipMarker? marker,
         string? markerPath,
         SafeFileHandle? windowsJob,
-        ILogger? logger)
+        ILogger? logger, bool drainJob = false)
     {
         _process = process;
         _marker = marker;
         _markerPath = markerPath;
         _windowsJob = windowsJob;
         _logger = logger;
+        _drainJob = drainJob;
     }
 
     /// <summary>
@@ -96,8 +111,18 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             }
         }
 
+        return Register(process, normalizedWorkload, windowsJob, logger);
+    }
+
+    // A suspended process has not initialized its module list. Its PID and start
+    // time come from the kernel and its image was selected by CreateProcessW.
+    internal static ChildProcessLifetimeContainment Register(Process process, string normalizedWorkload,
+        SafeFileHandle? windowsJob, ILogger? logger, string? suspendedImage = null)
+    {
         var owner = ExactProcessIdentityInspector.CaptureCurrent();
-        var child = ExactProcessIdentityInspector.CaptureWithStartupRetry(process);
+        var child = suspendedImage is null ? ExactProcessIdentityInspector.CaptureWithStartupRetry(process)
+            : ExactProcessIdentityInspector.CaptureInstance(process) is { } instance
+                ? new ExactProcessIdentity(instance.ProcessId, instance.StartedAtUtc, suspendedImage) : null;
         if (child is null && HasExited(process))
         {
             // Very short connectivity/version probes can finish between Start
@@ -141,7 +166,7 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
                 marker,
                 markerPath,
                 windowsJob,
-                logger);
+                logger, drainJob: suspendedImage is not null);
         }
         catch
         {
@@ -287,6 +312,30 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
 
     public void Dispose()
     {
+        if (_drainJob && _windowsJob is { } assignedJob)
+        {
+            // Keep the last exact job handle and its marker on a failed observation. The terminal
+            // owner retries this bounded operation until the kernel confirms there are no members.
+            lock (assignedJob)
+            {
+                if (_disposed != 0) return;
+                if (!TerminateJobObject(assignedJob, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var deadline = Stopwatch.StartNew();
+                while (true)
+                {
+                    if (!QueryInformationJobObject(assignedJob, 1, out var accounting,
+                            (uint)Marshal.SizeOf<JobAccounting>(), 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if (accounting.ActiveProcesses == 0 && DelayEmptyJobForTests.Value?.Invoke(_process.Id) != true) break;
+                    if (deadline.Elapsed >= TimeSpan.FromSeconds(1))
+                        throw new TimeoutException("Still waiting for this terminal's process tree to exit.");
+                    Thread.Sleep(10);
+                }
+                assignedJob.Dispose();
+                TryDelete(_markerPath!);
+                _disposed = 1;
+            }
+            return;
+        }
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
@@ -315,6 +364,10 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
                 _marker.ChildProcessId);
         }
     }
+
+    // Per-execution-context test seam can delay or fault an actually empty observation.
+    // It cannot declare that a populated job is empty.
+    internal static AsyncLocal<Func<int, bool>?> DelayEmptyJobForTests { get; } = new();
 
     /// <summary>
     /// Cheap, lock-free check for any ownership markers under one workload key.
@@ -512,25 +565,8 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
         SafeFileHandle? job = null;
         try
         {
-            job = CreateJobObject(IntPtr.Zero, null);
-            if (job.IsInvalid)
-            {
-                job.Dispose();
-                return null;
-            }
-            var information = new JobObjectExtendedLimitInformationNative
-            {
-                BasicLimitInformation = new JobObjectBasicLimitInformationNative
-                {
-                    LimitFlags = JobObjectLimitKillOnJobClose,
-                },
-            };
-            if (!SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    ref information,
-                    (uint)Marshal.SizeOf<JobObjectExtendedLimitInformationNative>())
-                || !AssignProcessToJobObject(job, process.Handle))
+            job = CreateKillOnCloseJob();
+            if (!AssignProcessToJobObject(job, process.Handle))
             {
                 job.Dispose();
                 return null;
@@ -546,6 +582,20 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
                 SafeProcessId(process));
             return null;
         }
+    }
+
+    internal static SafeFileHandle CreateKillOnCloseJob()
+    {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        var information = new JobObjectExtendedLimitInformationNative
+        {
+            BasicLimitInformation = new JobObjectBasicLimitInformationNative { LimitFlags = JobObjectLimitKillOnJobClose }
+        };
+        if (!job.IsInvalid && SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref information,
+                (uint)Marshal.SizeOf<JobObjectExtendedLimitInformationNative>())) return job;
+        var error = new Win32Exception(Marshal.GetLastWin32Error());
+        job.Dispose();
+        throw error;
     }
 
     private static ExactProcessInstanceIdentity ToInstanceIdentity(ChildOwnershipMarker marker)
@@ -611,6 +661,20 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
 
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const int JobObjectExtendedLimitInformation = 9;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobAccounting
+    {
+        public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+        public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryInformationJobObject(SafeFileHandle job, int informationClass,
+        out JobAccounting buffer, uint size, nint returnLength);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateJobObject(

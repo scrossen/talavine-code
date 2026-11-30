@@ -1952,7 +1952,7 @@ public static class ModelScoutChatTools
 /// <summary>Registers the host-neutral Scout tools after the capability catalog exists.</summary>
 internal sealed class ModelScoutChatToolRegistrationService(
     ICapabilityCatalog catalog,
-    IServiceProvider services) : IHostedService
+    IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

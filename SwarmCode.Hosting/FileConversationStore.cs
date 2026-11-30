@@ -20,13 +20,23 @@ namespace SwarmCode.Hosting;
 /// A legacy single-document file that still carries a <c>Turns</c> array is migrated to the journal
 /// the first time it is fully loaded.
 /// </summary>
-public sealed class FileConversationStore : IConversationStore
+public sealed partial class FileConversationStore : IConversationStore
 {
     private const string HeaderExtension = ".json";
     private const string JournalExtension = ".turns.jsonl";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     private readonly string _directory;
     private readonly object _gate = new();
+    private readonly FileTaskOwnership _ownership;
+    internal FileTaskOwnership Ownership => _ownership;
+    internal void Invalidate(string id) { lock (_gate) _cache.Remove(id); }
+    private IDisposable BeginWrite(string id)
+    {
+        var detached = !_ownership.IsBound(id);
+        var owner = _ownership.Write(id);
+        if (detached) Invalidate(id);
+        return owner;
+    }
     private readonly Dictionary<string, Conversation> _cache = new();
     private readonly ILogger _logger;
     private readonly HashSet<string> _reportedStrayFiles = new(StringComparer.OrdinalIgnoreCase);
@@ -34,8 +44,8 @@ public sealed class FileConversationStore : IConversationStore
     public FileConversationStore(SwarmCodeDataPaths paths, ILogger<FileConversationStore>? logger = null)
     {
         _directory = paths.SessionsDirectory;
+        _ownership = new(paths);
         _logger = (ILogger?)logger ?? NullLogger.Instance;
-        Directory.CreateDirectory(_directory);
     }
 
     public Task<ChatConversationInfo> CreateAsync(Guid? profileId = null, CancellationToken ct = default)
@@ -43,6 +53,7 @@ public sealed class FileConversationStore : IConversationStore
 
     public Task<ChatConversationInfo> GetOrCreateAsync(string conversationId, string title, Guid? profileId = null, CancellationToken ct = default)
     {
+        using var owner = BeginWrite(conversationId);
         lock (_gate)
         {
             var conversation = Load(conversationId) ?? Create(conversationId, title, profileId);
@@ -66,7 +77,7 @@ public sealed class FileConversationStore : IConversationStore
             var list = new List<ChatConversationInfo>();
             foreach (var id in EnumerateHeaderIds())
             {
-                var info = _cache.TryGetValue(id, out var cached) ? cached.Header.Info : ReadHeader(id)?.Info;
+                var info = _cache.TryGetValue(id, out var cached) ? cached.Header.Info : ReadListingInfo(id);
                 if (info is not null) list.Add(info);
             }
             return Task.FromResult<IReadOnlyList<ChatConversationInfo>>(list.OrderByDescending(c => c.LastActivityUtc).Take(take).ToList());
@@ -112,6 +123,15 @@ public sealed class FileConversationStore : IConversationStore
             return Task.FromResult<IReadOnlyList<ChatTurnInfo>>(Load(conversationId)?.Turns.ToList() ?? []);
     }
 
+    internal IReadOnlyList<ChatTurnInfo> ObserveTurns(string conversationId)
+    {
+        var turns = ReadJournal(conversationId);
+        var ids = turns.Select(t => t.Id).ToHashSet();
+        if (ReadHeader(conversationId)?.Turns is { } legacy)
+            turns.AddRange(legacy.Where(t => t is not null && ids.Add(t.Id)));
+        return turns.OrderBy(t => t.Sequence).ToArray();
+    }
+
     public Task<ChatTurnInfo> AppendUserTurnAsync(string conversationId, string userText, IReadOnlyList<TurnImageAttachment>? images = null, IReadOnlyList<TurnFileAttachment>? files = null, CancellationToken ct = default)
         => Append(conversationId, userText, images, files, isContinuation: false);
 
@@ -120,6 +140,7 @@ public sealed class FileConversationStore : IConversationStore
 
     private Task<ChatTurnInfo> Append(string conversationId, string userText, IReadOnlyList<TurnImageAttachment>? images, IReadOnlyList<TurnFileAttachment>? files, bool isContinuation)
     {
+        using var owner = BeginWrite(conversationId);
         lock (_gate)
         {
             var conversation = Load(conversationId) ?? Create(conversationId, "Untitled", null);
@@ -139,7 +160,12 @@ public sealed class FileConversationStore : IConversationStore
         {
             var found = FindTurn(turnId);
             if (found is null) return Task.CompletedTask;
-            var (conversationId, conversation, index) = found.Value;
+            var (conversationId, _, _) = found.Value;
+            using var owner = BeginWrite(conversationId);
+            var conversation = Load(conversationId);
+            if (conversation is null) return Task.CompletedTask;
+            var index = conversation.Turns.FindIndex(t => t.Id == turnId);
+            if (index < 0) return Task.CompletedTask;
             var completion = new TurnCompletion(turnId, assistantText, profileId, DateTime.UtcNow, reasoningContent, metadataJson, duration);
             AppendJournalLine(conversationId, new JournalEntry { Completion = completion });
             conversation.Turns[index] = ApplyCompletion(conversation.Turns[index], completion);
@@ -173,6 +199,7 @@ public sealed class FileConversationStore : IConversationStore
 
     public Task DeleteAsync(string conversationId, CancellationToken ct = default)
     {
+        using var owner = _ownership.Write(conversationId, cleanup: true);
         lock (_gate)
         {
             _cache.Remove(conversationId);
@@ -187,6 +214,7 @@ public sealed class FileConversationStore : IConversationStore
     /// <summary>Import history into a private, unpublished fork. No provider state or action authority is copied.</summary>
     internal Task ImportForkAsync(string id, string title, IReadOnlyList<ChatTurnInfo> turns, CancellationToken ct)
     {
+        using var owner = _ownership.Write(id);
         lock (_gate)
         {
             if (ReadHeader(id) is not null) throw new InvalidOperationException("Fork destination already exists.");
@@ -232,6 +260,7 @@ public sealed class FileConversationStore : IConversationStore
 
     private Task MutateHeader(string conversationId, Action<Header> change)
     {
+        using var owner = BeginWrite(conversationId);
         lock (_gate)
         {
             var conversation = Load(conversationId);
@@ -293,10 +322,69 @@ public sealed class FileConversationStore : IConversationStore
         if (!File.Exists(path)) return null;
         try
         {
-            var header = JsonSerializer.Deserialize<Header>(File.ReadAllText(path), Json);
+            // Initialize the generated read metadata on first read, not during store construction.
+            // Its own Web options leave the shared header/journal writing options unchanged.
+            var header = JsonSerializer.Deserialize(File.ReadAllText(path), HeaderJsonContext.Default.Header);
             return header?.Info is null ? null : header;
         }
         catch (JsonException) { return null; }
+    }
+
+    /// <summary>Lists modern headers without initializing metadata for legacy turns or saved state.</summary>
+    private ChatConversationInfo? ReadListingInfo(string conversationId)
+    {
+        var path = HeaderPathFor(conversationId);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var text = File.ReadAllText(path);
+            // Validate the complete document before selecting a projection. A populated/legacy or
+            // ambiguous header uses the existing parser against these same bytes, never a second read.
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+                return JsonSerializer.Deserialize(text, HeaderJsonContext.Default.Header)?.Info;
+
+            JsonElement info = default;
+            var seen = 0;
+            var modern = true;
+            foreach (var property in root.EnumerateObject())
+            {
+                var field = property.Name.Equals("info", StringComparison.OrdinalIgnoreCase) ? 1
+                    : property.Name.Equals("state", StringComparison.OrdinalIgnoreCase) ? 2
+                    : property.Name.Equals("turns", StringComparison.OrdinalIgnoreCase) ? 4 : 0;
+                if (field == 0) continue;
+                if ((seen & field) != 0) modern = false;
+                seen |= field;
+                switch (field)
+                {
+                    case 1:
+                        info = property.Value;
+                        break;
+                    case 2:
+                        modern &= property.Value.ValueKind == JsonValueKind.Object
+                            && !property.Value.EnumerateObject().Any();
+                        break;
+                    case 4:
+                        modern &= property.Value.ValueKind == JsonValueKind.Null;
+                        break;
+                }
+            }
+            if (!modern)
+                return JsonSerializer.Deserialize(text, HeaderJsonContext.Default.Header)?.Info;
+            return info.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null
+                ? null : info.Deserialize(ListingJsonContext.Default.ChatConversationInfo);
+        }
+        catch (JsonException) { return null; }
+    }
+
+    [JsonSourceGenerationOptions(JsonSerializerDefaults.Web,
+        GenerationMode = JsonSourceGenerationMode.Metadata,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonSerializable(typeof(ChatConversationInfo))]
+    private partial class ListingJsonContext : JsonSerializerContext
+    {
+        static ListingJsonContext() { }
     }
 
     /// <summary>Loads header plus folded journal into the cache, migrating a legacy single-document file on first load.</summary>
@@ -309,6 +397,7 @@ public sealed class FileConversationStore : IConversationStore
         var turns = ReadJournal(conversationId);
         if (header.Turns is { Count: > 0 } legacyTurns)
         {
+            using var owner = _ownership.Write(conversationId);
             var known = turns.Select(t => t.Id).ToHashSet();
             foreach (var turn in legacyTurns)
             {
@@ -388,6 +477,16 @@ public sealed class FileConversationStore : IConversationStore
         public ChatConversationInfo Info { get; set; } = null!;
         public Dictionary<string, JsonElement> State { get; set; } = new();
         public List<ChatTurnInfo?>? Turns { get; set; }
+    }
+
+    [JsonSourceGenerationOptions(JsonSerializerDefaults.Web,
+        GenerationMode = JsonSourceGenerationMode.Metadata,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonSerializable(typeof(Header))]
+    private partial class HeaderJsonContext : JsonSerializerContext
+    {
+        // Prevent beforefieldinit from moving context initialization ahead of its first read.
+        static HeaderJsonContext() { }
     }
 
     /// <summary>One journal line: exactly one of <see cref="Turn"/> or <see cref="Completion"/> is set.</summary>

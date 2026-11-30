@@ -33,6 +33,10 @@ public sealed class UiPermissionBroker : IPermissionBroker
 
     public IReadOnlyCollection<string> PendingRequestIds => _pending.Keys.ToList();
 
+    internal bool IsPendingFor(string requestId, string sessionId)
+        => !string.IsNullOrEmpty(sessionId) && _pendingRequests.TryGetValue(requestId, out var request)
+            && request.SessionId == sessionId && _pending.ContainsKey(requestId);
+
     public IDisposable Subscribe(Action<PendingPermissionRequest> onRequest)
     {
         lock (_gate) _subscribers.Add(onRequest);
@@ -40,8 +44,11 @@ public sealed class UiPermissionBroker : IPermissionBroker
     }
 
     public void Respond(string requestId, bool approved, PermissionGrantScope scope)
+        => TryRespond(requestId, approved, scope);
+
+    public bool TryRespond(string requestId, bool approved, PermissionGrantScope scope)
     {
-        if (!_pending.TryRemove(requestId, out var tcs)) return;
+        if (!_pending.TryRemove(requestId, out var tcs)) return false;
         if (_pendingRequests.TryRemove(requestId, out var request)
             && approved && scope == PermissionGrantScope.Conversation
             && !string.IsNullOrWhiteSpace(request.SessionId))
@@ -55,7 +62,7 @@ public sealed class UiPermissionBroker : IPermissionBroker
                 _grantsByRequest[requestId] = (request.SessionId, keys);
             }
         }
-        tcs.TrySetResult((approved, scope));
+        return tcs.TrySetResult((approved, scope));
     }
 
     /// <summary>True when the conversation already holds a grant covering every permission the request names.</summary>

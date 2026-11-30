@@ -40,23 +40,18 @@ public sealed partial class MacDesktopAutomation
 
     public Screenshot CaptureWindow(long handle)
     {
+        var observed = RequireWindowEntry(handle);
+        var restored = observed.Pid == Environment.ProcessId
+            ? DesktopUiMutation.Run(_uiDispatcher, _gate, () => PrepareWindowCapture(handle, observed.Pid))
+            : PrepareWindowCapture(handle, observed.Pid);
+        if (restored && _uiDispatcher?.CheckAccess != true) Thread.Sleep(400);
         lock (_gate)
         {
             ThrowIfDisposed();
             EnsureScreenCapture();
             var entry = RequireWindowEntry(handle);
-
-            // A minimized window has no current pixels: un-minimize it through AX (this does not activate its app).
-            if (AX.AXIsProcessTrusted())
-            {
-                var axWindow = FindAxWindow(entry);
-                if (axWindow != 0 && ReadBool(axWindow, "AXMinimized") == true)
-                {
-                    SetBool(axWindow, "AXMinimized", false);
-                    Thread.Sleep(400);
-                    entry = RequireWindowEntry(handle);
-                }
-            }
+            if (entry.Pid != observed.Pid)
+                throw new DesktopAutomationException("Window ownership changed before capture.", FailureCategories.WindowGone);
 
             var image = CG.CGWindowListCreateImage(CGRect.Null, CG.kCGWindowListOptionIncludingWindow, entry.Id,
                 CG.kCGWindowImageBoundsIgnoreFraming | CG.kCGWindowImageBestResolution);
@@ -67,6 +62,24 @@ public sealed partial class MacDesktopAutomation
             }
             var title = string.IsNullOrEmpty(entry.Name) ? entry.OwnerName : $"{entry.OwnerName} - {entry.Name}";
             return Encode(image, (entry.Bounds ?? default).ToScreenRect(), $"window {handle} ({title})");
+        }
+    }
+
+    private bool PrepareWindowCapture(long handle, int expectedPid)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            EnsureScreenCapture();
+            var entry = RequireWindowEntry(handle);
+            if (entry.Pid != expectedPid)
+                throw new DesktopAutomationException("The observed window owner changed before capture preparation.", FailureCategories.WindowGone);
+            if (!AX.AXIsProcessTrusted()) return false;
+            var axWindow = FindAxWindow(entry);
+            if (axWindow == 0 || ReadBool(axWindow, "AXMinimized") != true) return false;
+            var error = SetBool(axWindow, "AXMinimized", false);
+            if (error != AX.kAXErrorSuccess) throw AxFailure(error, "Restoring the window for capture");
+            return true;
         }
     }
 

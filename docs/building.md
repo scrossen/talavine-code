@@ -21,6 +21,16 @@ For a local framework-dependent CLI distribution:
 dotnet publish SwarmCode/SwarmCode.csproj -c Release -o artifacts/cli
 ```
 
+### Find your settings and sessions
+
+`SWARMCODE_HOME` selects an explicit data directory for either host. Otherwise,
+Windows uses `%LOCALAPPDATA%/SwarmCode`; macOS uses
+`~/Library/Application Support/SwarmCode`, reusing an established
+`~/Documents/SwarmCode` profile when the native location has no user data.
+Look for `settings.json`, `secrets.db`, and `sessions/` in that resolved directory.
+The console and desktop app share data when they resolve the same directory;
+different overrides select separate profiles. Keep these files out of Git.
+
 ## Windows desktop
 
 Install Visual Studio with its MSBuild, Windows SDK, and .NET MAUI Windows

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using SwarmCore.Abstractions.Networking;
 
 namespace SwarmCore.Services.Http;
@@ -15,6 +16,25 @@ namespace SwarmCore.Services.Http;
 /// </summary>
 public static class PublicAddressGuard
 {
+    internal static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct).ConfigureAwait(false);
+        if (addresses.Length == 0 || addresses.Any(address => IsNonPublic(address)))
+            throw new HttpRequestException("Non-public address.");
+        foreach (var address in addresses)
+        {
+            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), ct).ConfigureAwait(false);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (SocketException) { socket.Dispose(); }
+            catch { socket.Dispose(); throw; }
+        }
+        throw new HttpRequestException("Public site unavailable.");
+    }
+
     /// <summary>
     /// True when <paramref name="uri"/> resolves to an address we must refuse. Resolves DNS so a
     /// public name that points at a private IP is still caught, and refuses if ANY resolved

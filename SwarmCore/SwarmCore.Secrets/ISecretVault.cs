@@ -95,4 +95,7 @@ public interface IConditionalSecretVault
 {
     Task<bool> TrySetAsync(SecretWriteRequest request, SecretEntry? expected, CancellationToken ct = default);
     Task<bool> TryDeleteAsync(SecretEntry expected, CancellationToken ct = default);
+    /// <summary>Replace only the value at a checked baseline. Preserve all encrypted metadata unchanged.</summary>
+    Task<bool> TryRotateValueAsync(string value, SecretEntry expected, CancellationToken ct = default)
+        => Task.FromResult(false);
 }

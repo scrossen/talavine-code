@@ -71,7 +71,7 @@ public static class SwarmCodeExtensions
                $"  {h.Event}{(h.Matcher is null ? "" : $" [{h.Matcher}]")}: {h.Command}"))
            + "\nThey run on this computer with your permissions whenever their event fires. Allow?";
 
-    private sealed class SkillsToolRegistration(IServiceProvider services) : IHostedService
+    private sealed class SkillsToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
     {
         public Task StartAsync(CancellationToken cancellationToken)
         {

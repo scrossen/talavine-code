@@ -140,6 +140,34 @@ public sealed class AgentWorktreeTests : IDisposable
         Assert.False(Directory.Exists(wt.Path));
     }
 
+    [GitFact]
+    public async Task Delegated_cleanup_keeps_ignored_files_and_a_clean_merge_in_progress()
+    {
+        InitRepo();
+        var agent = await AgentWorktrees.CreateAsync(Repo, Worktrees, "agent");
+        var incoming = await AgentWorktrees.CreateAsync(Repo, Worktrees, "incoming");
+        Git(incoming.Path, "commit", "--allow-empty", "-m", "incoming");
+
+        const string ignoredName = "private-notes.txt";
+        await File.AppendAllTextAsync(Path.Combine(Repo, ".git", "info", "exclude"), "\n" + ignoredName + "\n");
+        var notes = Path.Combine(agent.Path, ignoredName);
+        await File.WriteAllTextAsync(notes, "agent's notes");
+        Assert.Empty(GitOut(agent.Path, "status", "--porcelain"));
+        var kept = await AgentWorktrees.TryRemoveAsync(agent);
+        Assert.False(kept.Removed);
+        Assert.Contains("ignored files", kept.Message);
+        Assert.Equal("agent's notes", await File.ReadAllTextAsync(notes));
+
+        File.Delete(notes);
+        Git(agent.Path, "merge", "--no-commit", "--no-ff", incoming.Branch);
+        Assert.Empty(GitOut(agent.Path, "status", "--porcelain"));
+        var head = Path.GetFullPath(GitOut(agent.Path, "rev-parse", "--git-path", "MERGE_HEAD"), agent.Path);
+        kept = await AgentWorktrees.TryRemoveAsync(agent);
+        Assert.False(kept.Removed);
+        Assert.Contains("Git operation in progress", kept.Message);
+        Assert.Equal(GitOut(incoming.Path, "rev-parse", "HEAD"), (await File.ReadAllTextAsync(head)).Trim());
+    }
+
     /// <summary>A host that creates real worktrees for isolated agents, like SwarmCode's.</summary>
     private sealed class WorktreeHost(string repo, string worktrees) : IAgentTeamHost
     {

@@ -59,26 +59,74 @@ public sealed class ConversationGoalTests : TempDirTest
 
     private Harness Build(Func<CodingTurnRequest, int, CancellationToken, IAsyncEnumerable<TurnEvent>> script,
         Func<ContinualAcceptanceRequest, int, ContinualAcceptanceVerdict>? acceptance = null, ICodingGoalRequestPolicy? policy = null,
-        ICapabilityCatalog? tools = null)
+        ICapabilityCatalog? tools = null, ICodingGoalHostLifetime? hostLifetime = null, ContinualObjectiveOptions? options = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         var inner = new ScriptedOrchestrator(script);
         var store = new FileCodingGoalStore(Paths);
         var goals = new CodingGoalOrchestrator(inner, store,
-            new Acceptance(acceptance ?? ((_, _) => ContinualAcceptanceVerdict.Delivered)), options: new()
+            new Acceptance(acceptance ?? ((_, _) => ContinualAcceptanceVerdict.Delivered)), options: options ?? new()
             {
                 BaseRetryDelay = TimeSpan.FromMilliseconds(1), MaximumRetryDelay = TimeSpan.FromMilliseconds(5),
                 VerificationRetryDelay = TimeSpan.FromMilliseconds(1),
                 NoProgressAttentionThreshold = 2, AttentionRetryDelay = TimeSpan.FromMilliseconds(1),
                 MaximumAttentionRetryDelay = TimeSpan.FromMilliseconds(5),
-            }, policy: policy, tools: tools);
+            }, policy: policy, tools: tools, hostLifetime: hostLifetime);
         services.AddSingleton<IConversationStore>(new FileConversationStore(Paths));
         services.AddSingleton(new FileConversationJobStore(Paths));
         services.AddSingleton<ICodingTurnOrchestrator>(inner);
         services.AddSingleton(goals);
+        services.AddSingleton<ICodingGoalStore>(store);
         var provider = services.BuildServiceProvider();
         return new(provider, new ConversationRunner(provider, "conversation"), inner, goals);
+    }
+
+    [Fact]
+    public async Task Retry_now_wakes_the_existing_goal_during_long_attention_backoff()
+    {
+        await using var h = Build((_, call, _) => Answer("Candidate " + call), (_, call) => call == 1
+            ? new(ContinualAcceptanceOutcome.Retry, "Completion check unavailable") { EvaluationUnavailable = true } : ContinualAcceptanceVerdict.Delivered,
+            options: new() { NoProgressAttentionThreshold = 1, AttentionRetryDelay = TimeSpan.FromHours(1),
+                MaximumAttentionRetryDelay = TimeSpan.FromHours(1), PollInterval = TimeSpan.FromMilliseconds(10) });
+        var waiting = Signal();
+        h.Runner.Changed += () => { if (h.Runner.Goal?.Status == ContinualObjectiveStatus.AttentionRequired) waiting.TrySetResult(); };
+        var finish = NextFinish(h.Runner);
+        Assert.True(await h.Runner.StartGoalAsync("Finish the original work", null));
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var before = h.Runner.Goal!;
+        Assert.True(h.Runner.IsRunning);
+        Assert.Null(before.LeaseToken);
+        Assert.True(before.NextAttemptAtUtc > DateTimeOffset.UtcNow.AddMinutes(50));
+        Assert.False(h.Runner.ResumeGoal(null)); // The former button path rejects a waiting runner as busy.
+
+        var retry = await h.Runner.ResumeGoalAsync(before.Id, null);
+        Assert.True(retry.Accepted, retry.Message);
+
+        Assert.True((await finish).Completed);
+        var after = (await h.Goals.GetAsync("conversation"))!;
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal(2, h.Inner.Requests.Count);
+        Assert.Equal("Finish the original work", h.Inner.Requests.Last().AuthenticatedOriginalUserMessage);
+        Assert.Equal(CodingGoalControl.Resume, CodingGoalPayload.Read(after).LastUserControl!.Control);
+    }
+
+    [Fact]
+    public async Task Retry_does_not_overlap_an_active_attempt_or_resume_a_different_goal()
+    {
+        var started = Signal();
+        await using var h = Build((_, _, ct) => WaitForCancellation(started, ct));
+        var finish = NextFinish(h.Runner);
+        Assert.True(await h.Runner.StartGoalAsync("Keep the saved intent", null));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var goal = (await h.Goals.GetAsync("conversation"))!;
+        Assert.False((await h.Runner.ResumeGoalAsync(Guid.NewGuid(), null)).Accepted);
+        Assert.False((await h.Runner.ResumeGoalAsync(goal.Id, null)).Accepted);
+        Assert.Single(h.Inner.Requests);
+        Assert.Null(CodingGoalPayload.Read((await h.Goals.GetAsync("conversation"))!).LastUserControl);
+        await h.Runner.PauseGoalAsync();
+        await finish;
+        Assert.Equal(ContinualObjectiveStatus.Paused, (await h.Goals.GetAsync("conversation"))!.Status);
     }
 
     [Fact]
@@ -134,6 +182,23 @@ public sealed class ConversationGoalTests : TempDirTest
         Assert.True(requests[1].IsContinuation);
         Assert.Equal("Complete all requirements", requests[1].AuthenticatedOriginalUserMessage);
         Assert.True(requests[1].CommunicationScope!.UserInitiated);
+    }
+
+    [Fact]
+    public async Task Verification_continuation_does_not_require_another_file_change()
+    {
+        await using var h = Build((_, call, _) => Answer("Candidate " + call), (_, call) => call == 1
+            ? new(ContinualAcceptanceOutcome.Retry, "Inspect the existing artifact; do not recreate it.") : ContinualAcceptanceVerdict.Delivered);
+        var request = SwarmCodeTurnPolicy.Apply(new CodingTurnRequest
+        { ConversationId="conversation", UserMessage="Create a report.md file and verify it.", RequireWorkspaceChange=true },
+            SwarmCore.Coding.Permissions.CodingPermissionPolicy.AutoNoRules,"test");
+        var goal = await h.Goals.StartAsync(request);
+        await foreach(var _ in h.Goals.RunAsync(request,goal.Id)) { }
+        var attempts=h.Inner.Requests.ToArray();
+        Assert.Equal(2,attempts.Length); Assert.True(attempts[0].RequireWorkspaceChange);
+        Assert.True(attempts[1].IsContinuation); Assert.False(attempts[1].RequireWorkspaceChange);
+        Assert.Equal(request.UserMessage,attempts[1].AuthenticatedOriginalUserMessage);
+        Assert.Equal(ContinualObjectiveStatus.Completed,(await h.Goals.GetAsync("conversation"))!.Status);
     }
 
     [Fact]
@@ -384,6 +449,115 @@ public sealed class ConversationGoalTests : TempDirTest
     }
 
     [Fact]
+    public async Task Host_shutdown_records_suspension_instead_of_fabricating_a_user_pause()
+    {
+        var started = Signal();
+        var host = new SwarmCode.Hosting.Goals.CodingGoalHostLifetime(Paths);
+        await using var h = Build((_, _, ct) => WaitForCancellation(started, ct), hostLifetime: host);
+        Assert.True(await h.Runner.StartGoalAsync("Keep the same work after app startup", null));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        host.BeginShutdown();
+        await h.Runner.DisposeAsync();
+        var goal = (await h.Goals.GetAsync("conversation"))!;
+        Assert.Equal(ContinualObjectiveStatus.Paused, goal.Status);
+        var payload = CodingGoalPayload.Read(goal);
+        Assert.NotNull(payload.HostSuspension);
+        Assert.Equal(host.Stopping, payload.HostSuspension.Host);
+        Assert.Equal(goal.Version, payload.HostSuspension.SuspendedVersion);
+        Assert.Null(payload.LastUserControl);
+        Assert.Single(h.Inner.Requests);
+    }
+
+    [Fact]
+    public async Task Explicit_pause_during_host_shutdown_still_requires_the_person_to_resume()
+    {
+        var started = Signal();
+        var host = new SwarmCode.Hosting.Goals.CodingGoalHostLifetime(Paths);
+        await using var h = Build((_, _, ct) => WaitForCancellation(started, ct), hostLifetime: host);
+        Assert.True(await h.Runner.StartGoalAsync("Keep existing work", null));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        host.BeginShutdown();
+        await h.Runner.PauseGoalAsync();
+        await h.Runner.DisposeAsync();
+        var payload = CodingGoalPayload.Read((await h.Goals.GetAsync("conversation"))!);
+        Assert.Null(payload.HostSuspension);
+        Assert.Equal(CodingGoalControl.Pause, payload.LastUserControl!.Control);
+        Assert.Single(h.Inner.Requests);
+    }
+
+    [Fact]
+    public async Task Host_admitted_saved_goal_continues_without_minting_a_user_Resume_control()
+    {
+        await using var h = Build((_, _, _) => Answer("Verified saved cycle"));
+        var store = h.Services.GetRequiredService<ICodingGoalStore>();
+        var goal = await store.CreateOrJoinAsync(new() { Surface = "coding", PartitionKey = CodingGoalOrchestrator.Partition,
+            ExecutorKey = CodingGoalOrchestrator.ExecutorKey, IdempotencyKey = "saved-cycle", ConversationId = "conversation",
+            ObjectiveText = "Continue this saved finite cycle", ObjectiveSummary = "Saved cycle",
+            Authority = ContinualObjectiveAuthority.UserRequested("fixture") }, DateTimeOffset.UtcNow);
+        await h.Runner.LoadHistoryAsync();
+        var admitted = 0; var finish = NextFinish(h.Runner);
+        Assert.True(await h.Runner.TryContinueHostOwnedGoalAsync(goal.Id, goal.Version,
+            _ => { admitted++; return Task.FromResult(true); }, permissionMode: SwarmCore.Coding.Permissions.CodingPermissionMode.Ask,
+            allowHandOff: false));
+        Assert.True((await finish).Completed);
+        var after = (await store.GetAsync(goal.Id))!;
+        Assert.Equal(ContinualObjectiveStatus.Completed, after.Status);
+        Assert.Null(CodingGoalPayload.Read(after).LastUserControl);
+        Assert.Equal(2, admitted); Assert.Single(h.Inner.Requests);
+        Assert.Equal(SwarmCore.Coding.Permissions.CodingPermissionMode.Ask, h.Inner.Requests.Single().Permissions!.Mode);
+        Assert.False(h.Inner.Requests.Single().AllowHandOff);
+    }
+
+    [Theory]
+    [InlineData(ContinualObjectiveStatus.AttentionRequired, -1, true)]
+    [InlineData(ContinualObjectiveStatus.AttentionRequired, 60, false)]
+    [InlineData(ContinualObjectiveStatus.RetryScheduled, -1, true)]
+    [InlineData(ContinualObjectiveStatus.RetryScheduled, 60, false)]
+    [InlineData(ContinualObjectiveStatus.VerificationPending, 60, false)]
+    public async Task Host_recovery_honors_the_saved_retry_time(ContinualObjectiveStatus status, int minutes, bool expected)
+    {
+        await using var h = Build((_, _, _) => Answer("Verified saved work"));
+        var store = h.Services.GetRequiredService<ICodingGoalStore>(); var now = DateTimeOffset.UtcNow;
+        var goal = await store.CreateOrJoinAsync(new() { Surface = "coding", PartitionKey = CodingGoalOrchestrator.Partition,
+            ExecutorKey = CodingGoalOrchestrator.ExecutorKey, IdempotencyKey = "attention", ConversationId = "conversation",
+            ObjectiveText = "Continue saved work", ObjectiveSummary = "Saved work", Authority = ContinualObjectiveAuthority.UserRequested("fixture") }, now);
+        var lease = (await store.TryClaimAsync(goal.Id, goal.Version, "fixture", now, now.AddMinutes(5)))!;
+        Assert.True(await store.ApplyTransitionAsync(goal.Id, lease.Token,
+            new ContinualObjectiveStateMachine(TimeProvider.System, new()).FromTurnError(goal, "Service unavailable", true)
+                with { Status = status, NextAttemptAtUtc = now.AddMinutes(minutes) }));
+        goal = (await store.GetAsync(goal.Id))!;
+        await h.Runner.LoadHistoryAsync();
+        var finish = expected ? NextFinish(h.Runner) : null;
+        Assert.Equal(expected, await h.Runner.TryContinueHostOwnedGoalAsync(goal.Id, goal.Version, _ => Task.FromResult(true)));
+        if (finish is not null) Assert.True((await finish).Completed);
+        Assert.Equal(expected ? 1 : 0, h.Inner.Requests.Count);
+        Assert.Null(CodingGoalPayload.Read((await store.GetAsync(goal.Id))!).LastUserControl);
+    }
+
+    [Fact]
+    public async Task Host_cycle_admission_is_rechecked_at_dispatch_and_cannot_undo_an_explicit_pause()
+    {
+        await using var h = Build((_, _, _) => Answer("Must not dispatch"));
+        var store = h.Services.GetRequiredService<ICodingGoalStore>();
+        var goal = await store.CreateOrJoinAsync(new() { Surface = "coding", PartitionKey = CodingGoalOrchestrator.Partition,
+            ExecutorKey = CodingGoalOrchestrator.ExecutorKey, IdempotencyKey = "saved-cycle", ConversationId = "conversation",
+            ObjectiveText = "Continue this saved finite cycle", ObjectiveSummary = "Saved cycle",
+            Authority = ContinualObjectiveAuthority.UserRequested("fixture") }, DateTimeOffset.UtcNow);
+        await h.Runner.LoadHistoryAsync();
+        var calls = 0; var finish = NextFinish(h.Runner);
+        Assert.True(await h.Runner.TryContinueHostOwnedGoalAsync(goal.Id, goal.Version,
+            _ => Task.FromResult(++calls == 1)));
+        Assert.False((await finish).Completed);
+        Assert.Empty(h.Inner.Requests);
+        Assert.Null(CodingGoalPayload.Read((await store.GetAsync(goal.Id))!).LastUserControl);
+        var current = (await store.GetAsync(goal.Id))!;
+        Assert.True(await store.ControlAsync(current.Id, current.Version, CodingGoalControl.Pause, DateTimeOffset.UtcNow));
+        current = (await store.GetAsync(goal.Id))!;
+        Assert.False(await h.Runner.TryContinueHostOwnedGoalAsync(current.Id, current.Version, _ => Task.FromResult(true)));
+        Assert.Equal(CodingGoalControl.Pause, CodingGoalPayload.Read((await store.GetAsync(goal.Id))!).LastUserControl!.Control);
+    }
+
+    [Fact]
     public async Task Reopening_a_saved_goal_loads_status_without_dispatch_and_resume_uses_its_saved_intent()
     {
         var started = Signal();
@@ -448,6 +622,108 @@ public sealed class ConversationGoalTests : TempDirTest
         Assert.Contains("Implement the feature", saved.ObjectiveText);
         Assert.Contains("Also handle empty input", saved.ObjectiveText);
         Assert.Equal(saved.ObjectiveText, h.Inner.Requests.Last().AuthenticatedOriginalUserMessage);
+    }
+
+    [Fact]
+    public async Task Durable_email_notification_reopens_existing_runner_and_finishes_same_goal_without_repeating_submission()
+    {
+        var store = new FileCodingGoalStore(Paths);
+        CodingGoalEmailWait? wait = null;
+        var submissions = 0;
+        async IAsyncEnumerable<TurnEvent> Script(CodingTurnRequest request, int call, [EnumeratorCancellation] CancellationToken ct)
+        {
+            if (call == 1)
+            {
+                submissions++;
+                wait = await store.RegisterEmailWaitAsync(request.GoalId!.Value, request.GoalMessageLeaseToken!, "application",
+                    "talavine", new string('a', 64), new(Guid.NewGuid(), "support@example.test", DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1)),
+                    "Inspect the existing application response", true, ct);
+            }
+            else
+            {
+                Assert.Contains("Host-owned email dependency notices", request.UserMessage);
+                Assert.Contains("Matched", request.UserMessage);
+                Assert.True(await store.AcknowledgeEmailAsync(request.GoalId!.Value, request.GoalMessageLeaseToken!, "application", ct));
+            }
+            await foreach (var item in Answer(call == 1 ? "Waiting for the response" : "Response inspected; existing work continued")) yield return item;
+        }
+        await using var harness = Build(Script);
+        var first = NextFinish(harness.Runner);
+        Assert.True(await harness.Runner.StartGoalAsync("Continue the authorized application", null));
+        await first;
+        var parked = (await harness.Goals.GetAsync("conversation"))!;
+        Assert.Equal(ContinualObjectiveStatus.WaitingForInput, parked.Status);
+        await harness.Runner.DisposeAsync();
+        await using var reopened = new ConversationRunner(harness.Services, "conversation");
+        await reopened.LoadHistoryAsync();
+        Assert.Single(harness.Inner.Requests);
+        var final = NextFinish(reopened);
+        var monitor = new GoalEmailCoordinator(store, (_, _, _) => Task.FromResult(System.Text.Json.JsonSerializer.Serialize(new
+        {
+            profileIdentity = new string('a', 64), status = "matched", complete = true,
+            messages = new[] { new SwarmCore.Agent.Communication.ExternalMessageEvidence(wait!.Criteria.AccountId, Guid.NewGuid(),
+                wait.Criteria.Sender, DateTimeOffset.UtcNow, null, null) },
+        })), async (_, ct) => await reopened.TryContinueAfterEmailAsync(ct));
+        await monitor.PollAsync();
+        Assert.True((await final).Completed);
+        var completed = (await store.GetAsync(parked.Id))!;
+        Assert.Equal(ContinualObjectiveStatus.Completed, completed.Status);
+        Assert.Equal(2, harness.Inner.Requests.Count);
+        Assert.Equal(1, submissions);
+        Assert.Equal(CodingGoalPayload.Read(parked).LastUserControl, CodingGoalPayload.Read(completed).LastUserControl);
+    }
+
+    private sealed class EmailWorkspacePool(Func<string, string, CancellationToken, Task<SwarmCode.Hosting.Scheduling.ScheduledRunnerLease>> acquire)
+        : SwarmCode.Hosting.Scheduling.IScheduledRunWorkspaces
+    {
+        public Task<SwarmCode.Hosting.Scheduling.ScheduledRunnerLease> AcquireAsync(string root, string sessionId, CancellationToken ct)
+            => acquire(root, sessionId, ct);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Email_dispatch_uses_saved_session_repository_from_Home_and_refuses_a_changed_binding(bool changedRoot)
+    {
+        var root = Path.Combine(Tmp, "goal-repository"); Directory.CreateDirectory(root);
+        var other = Path.Combine(Tmp, "different-repository"); Directory.CreateDirectory(other);
+        var sessions = new WorkspaceSessionCatalog(Paths);
+        var session = await sessions.CreateAsync(root);
+        var store = new FileCodingGoalStore(Paths);
+        var now = DateTimeOffset.UtcNow;
+        var goal = await store.CreateOrJoinAsync(new() { Surface = "coding", PartitionKey = CodingGoalOrchestrator.Partition,
+            IdempotencyKey = session.Id, ConversationId = session.Id, ExecutorKey = CodingGoalOrchestrator.ExecutorKey,
+            ObjectiveText = "Continue from the saved email response", ObjectiveSummary = "Email dispatcher fixture",
+            Authority = ContinualObjectiveAuthority.UserRequested("fixture"), ExecutorPayloadJson = System.Text.Json.JsonSerializer.Serialize(
+                new CodingGoalPayload([], changedRoot ? other : root)) }, now);
+        var lease = (await store.TryClaimAsync(goal.Id, goal.Version, "initial", now, now.AddMinutes(2)))!;
+        var wait = await store.RegisterEmailWaitAsync(goal.Id, lease.Token, "mail", "talavine", new string('a', 64),
+            new(Guid.NewGuid(), "support@example.test", now.AddMinutes(-1), now.AddHours(1)), "Inspect the response", true);
+        await store.ApplyTransitionAsync(goal.Id, lease.Token, new(ContinualObjectiveStatus.RetryScheduled, now, now, now, "Waiting", null, null, null, 0));
+        Assert.True(await store.ObserveEmailAsync(goal.Id, wait, "Matched", [new(wait.Criteria.AccountId, Guid.NewGuid(), wait.Criteria.Sender, now, null, null)]));
+        async IAsyncEnumerable<TurnEvent> Script(CodingTurnRequest request, int _, [EnumeratorCancellation] CancellationToken ct)
+        {
+            Assert.Equal(goal.Id, request.GoalId);
+            Assert.True(await store.AcknowledgeEmailAsync(goal.Id, request.GoalMessageLeaseToken!, "mail", ct));
+            await foreach (var item in Answer("Response incorporated")) yield return item;
+        }
+        await using var harness = Build(Script, policy: new RefreshPolicy((request, _) => request with { Workspace = new SwarmCore.Coding.CodingWorkspace { RepositoryRoot = root } }));
+        await using var runner = new ConversationRunner(harness.Services, session.Id);
+        await runner.LoadHistoryAsync();
+        var released = Signal(); var acquired = 0;
+        var pool = new EmailWorkspacePool((requestedRoot, id, _) =>
+        {
+            ++acquired; Assert.Equal(root, requestedRoot); Assert.Equal(session.Id, id);
+            return Task.FromResult(new SwarmCode.Hosting.Scheduling.ScheduledRunnerLease(runner, () => { released.TrySetResult(); return ValueTask.CompletedTask; }));
+        });
+        var dispatcher = new GoalEmailDispatcher(sessions, pool, store.EmailOwnerProfileIdentity);
+        Task<TurnResult>? finish = changedRoot ? null : NextFinish(runner);
+        Assert.Equal(!changedRoot, await dispatcher.DispatchAsync((await store.GetAsync(goal.Id))!, default));
+        if (changedRoot) { Assert.Equal(0, acquired); Assert.Empty(harness.Inner.Requests); return; }
+        var outcome = await finish!;
+        Assert.True(outcome.Completed, outcome.Error ?? outcome.FinalText);
+        await released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, acquired); Assert.Equal(ContinualObjectiveStatus.Completed, (await store.GetAsync(goal.Id))!.Status);
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

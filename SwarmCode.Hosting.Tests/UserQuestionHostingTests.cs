@@ -205,7 +205,8 @@ public class UserQuestionHostingTests : TempDirTest
         Assert.Equal("but keep the Makefile", entry.Answer);
 
         await runner.FlushJournalAsync();
-        using var reopened = h.Open("conv");
+        await runner.DisposeAsync();
+        await using var reopened = h.Open("conv");
         await reopened.LoadHistoryAsync();
         var replayed = Assert.Single(reopened.Entries.OfType<QuestionEntry>());
         Assert.Equal(entry.Id, replayed.Id);

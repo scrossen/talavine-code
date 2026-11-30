@@ -9,6 +9,28 @@ namespace SwarmCore.Coding.Tests;
 
 public sealed class ChromeMetadataTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableDirectConnectionOffersDesktopControlWithoutRequiringDeveloperSetup(bool open)
+    {
+        using var port = new TcpListener(IPAddress.Loopback, 0);
+        port.Start();
+        var number = ((IPEndPoint)port.LocalEndpoint).Port;
+        port.Stop();
+        await using var browser = new ChromeComputerSession(Options.Create(new CodingComputerOptions
+            { ChromeCdpEndpoint = $"ws://127.0.0.1:{number}/browser" }));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var error = await Assert.ThrowsAsync<SwarmCore.Agent.Catalog.ToolCallNotDispatchedException>(async () =>
+        {
+            if (open) await browser.OpenAsync("https://business.example/", deadline.Token);
+            else await browser.ListAsync(deadline.Token);
+        });
+        Assert.Contains("desktop.list_windows", error.Message);
+        Assert.Contains("Remote debugging is optional", error.Message);
+        Assert.DoesNotContain("enable remote debugging", error.Message);
+    }
+
     [Fact]
     public void DefaultProfileCanUseConsentWithoutReadingOtherAppsDataButMalformedMetadataFailsClosed()
     {

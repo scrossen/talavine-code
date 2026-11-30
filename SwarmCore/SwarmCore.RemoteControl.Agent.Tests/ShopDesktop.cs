@@ -16,6 +16,9 @@ public sealed class ShopDesktop : IDesktopAutomation
     public List<(string Key, ControlAction Action, string? Value)> Actions { get; } = [];
     public List<ScreenPoint> Clicks { get; } = [];
     public string? FocusedKey { get; set; }
+    public bool IgnoreSetValue { get; set; }
+    public bool ClickTakesFocus { get; set; } = true;
+    public DesktopAutomationException? FocusReadException { get; set; }
     public Action<long, ControlInfo>? OnActivate { get; set; }
     private int _next = 1;
 
@@ -35,7 +38,7 @@ public sealed class ShopDesktop : IDesktopAutomation
         var n = _next++;
         var c = new ControlInfo($"k{n}", type, name, null, null, value, true, false, false,
             new ScreenRect(10, 10 + n * 30, 200, 24), 1, type == "edit" ? EditActions : ButtonActions)
-        { IsPassword = password };
+        { IsPassword = password, InstanceId = Guid.NewGuid().ToString("N") };
         Trees[window].Add(c);
         return c;
     }
@@ -85,7 +88,20 @@ public sealed class ShopDesktop : IDesktopAutomation
         Trees.TryGetValue(windowHandle, out var list) ? list.FirstOrDefault(c => c.RuntimeKey == runtimeKey) : null;
 
     public ControlInfo? GetControlAt(ScreenPoint point) => Trees.Values.SelectMany(x => x).LastOrDefault(c => c.Bounds.Contains(point));
-    public ControlInfo? GetFocusedControl() => FocusedKey is null ? null : Trees.Values.SelectMany(x => x).FirstOrDefault(c => c.RuntimeKey == FocusedKey);
+    public ControlInfo? GetFocusedControl()
+    {
+        if (FocusReadException is { } ex) throw ex;
+        var c = FocusedKey is null ? null : Trees.Values.SelectMany(x => x).FirstOrDefault(c => c.RuntimeKey == FocusedKey);
+        return c is null ? null : c with { HasKeyboardFocus = true };
+    }
+
+    public ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+    {
+        var current = RefreshControl(windowHandle, runtimeKey);
+        if (current is null || current.InstanceId != instanceId)
+            throw new DesktopAutomationException("Native instance changed at action admission.", FailureCategories.ControlGone);
+        return PerformAction(windowHandle, runtimeKey, action, value);
+    }
 
     public ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null)
     {
@@ -95,7 +111,7 @@ public sealed class ShopDesktop : IDesktopAutomation
         var list = Trees[windowHandle];
         switch (action)
         {
-            case ControlAction.SetValue:
+            case ControlAction.SetValue when !IgnoreSetValue:
                 list[list.FindIndex(x => x.RuntimeKey == runtimeKey)] = c with { Value = value };
                 break;
             case ControlAction.Focus:
@@ -118,7 +134,7 @@ public sealed class ShopDesktop : IDesktopAutomation
         foreach (var (window, list) in Trees)
             if (list.LastOrDefault(c => c.Bounds.Contains(point)) is { } target)
             {
-                FocusedKey = target.RuntimeKey;
+                if (ClickTakesFocus) FocusedKey = target.RuntimeKey;
                 OnActivate?.Invoke(window, target);
                 return;
             }

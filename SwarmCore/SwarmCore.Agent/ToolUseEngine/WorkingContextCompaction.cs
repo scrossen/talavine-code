@@ -30,7 +30,8 @@ public sealed record WorkingContextCompactionRequest(
     int? PreserveFromIndex = null,
     int MaxSummaryCharacters = 6_000,
     int MaxRetainedUserCharacters = 16_000,
-    ChatToolUseRequest? LastRequest = null);
+    ChatToolUseRequest? LastRequest = null,
+    bool AllowModelSummary = true);
 
 /// <summary>
 /// The exact request the provider last saw, plus the leading messages of it that are being
@@ -55,8 +56,9 @@ public sealed record WorkingContextSnapshot(
 
 /// <summary>
 /// A reasoning-free source entry offered to an optional semantic summarizer.
-/// Image bytes, tool payloads, and <see cref="ReasoningPart"/> content are
-/// deliberately absent.
+/// Image bytes and <see cref="ReasoningPart"/> content are deliberately absent.
+/// Tool results retain their untrusted-data boundary so a standalone summary can
+/// preserve completed work and exact continuation coordinates.
 /// </summary>
 public sealed record WorkingContextSourceEntry(
     int MessageIndex,
@@ -67,7 +69,11 @@ public sealed record WorkingContextSourceEntry(
 public sealed record WorkingContextSummarizationRequest(
     IReadOnlyList<WorkingContextSourceEntry> Entries,
     int MaxSummaryCharacters,
-    WorkingContextReplayPrefix? Replay = null);
+    WorkingContextReplayPrefix? Replay = null)
+{
+    /// <summary>Optional caller ceiling, retained even when the original prompt cannot be replayed.</summary>
+    public int? MaxOutputTokens { get; init; }
+}
 
 /// <summary>
 /// Optional host-supplied semantic summarizer. SwarmCore does not require a
@@ -144,13 +150,18 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         // A model summary of a tiny prefix can be larger than the history it
         // replaces. Use the deterministic checkpoint without another provider
         // call when startup pressure is primarily the fixed prompt/tool catalog.
-        if (_summarizer is not null && CountCharacters(olderHistory) > request.MaxSummaryCharacters)
+        if (request.AllowModelSummary && _summarizer is not null && CountCharacters(olderHistory) > request.MaxSummaryCharacters)
         {
             try
             {
                 var semantic = await _summarizer.SummarizeAsync(
                     new WorkingContextSummarizationRequest(sourceEntries, request.MaxSummaryCharacters,
-                        request.LastRequest is { } lastRequest && IsReplayablePrefix(lastRequest, olderHistory) ? new WorkingContextReplayPrefix(lastRequest, olderHistory) : null),
+                        request.LastRequest is { } lastRequest && IsReplayablePrefix(lastRequest, olderHistory) ? new WorkingContextReplayPrefix(lastRequest, olderHistory) : null)
+                    {
+                        // A transformed/non-prefix transcript cannot replay the original prompt, but
+                        // that does not revoke its caller's generation ceiling.
+                        MaxOutputTokens = request.LastRequest?.Options?.GenerationParameters?.MaxOutputTokens,
+                    },
                     cancellationToken).ConfigureAwait(false);
                 if (semantic is not null)
                 {
@@ -246,10 +257,12 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             .Where(static text => text.Length > 0)
             .ToList();
 
-        var decisions = new List<string>();
-        var completed = new List<string>();
-        var unresolved = new List<string>();
-        var commitments = new List<string>();
+        var previous = history.LastOrDefault(IsCheckpointMessage);
+        var prior = previous is null ? null : PrefixReplayWorkingContextSummarizer.Parse(UserText(previous));
+        var decisions = prior?.Decisions.ToList() ?? [];
+        var completed = prior?.CompletedWork.ToList() ?? [];
+        var unresolved = prior?.UnresolvedWork.ToList() ?? [];
+        var commitments = prior?.Commitments.ToList() ?? [];
 
         foreach (var entry in entries.Where(entry => entry.Role == ChatRole.Assistant))
         {
@@ -289,10 +302,12 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
                         references.AddRange(ExtractReferenceIdentifiers(textPart.Text));
                         break;
                     case ToolUsePart toolUse:
+                        text.Add(UntrustedContent.Fence(toolUse.Input.ToJsonString(), $"TOOL INPUT {toolUse.Id} ({toolUse.Name})"));
                         references.Add($"tool-use:{toolUse.Id} ({toolUse.Name})");
                         ExtractJsonReferences(toolUse.Input, references);
                         break;
                     case ToolResultPart toolResult:
+                        text.Add(UntrustedContent.Fence(toolResult.Content, $"TOOL RESULT {toolResult.ToolUseId}"));
                         references.Add($"tool-result:{toolResult.ToolUseId}");
                         references.AddRange(ExtractReferenceIdentifiers(toolResult.Content));
                         break;

@@ -7,13 +7,31 @@ namespace SwarmCore.Coding.Routing;
 /// model "anthropic/claude-sonnet-4.5"), a local runner, or a native coding
 /// agent CLI (provider "ClaudeCodeNative") that runs its own tools in the repository.
 /// </summary>
+public enum CodingModelLocation { Unknown, ThisDevice, RemoteServer, Cloud }
+
 public sealed record CodingLane(string Name, string Provider, string Model)
 {
+    /// <summary>Host metadata only. Running a CLI locally does not establish inference locality.</summary>
+    private CodingModelLocation _modelLocation;
+    private string? _locationModel, _locationProvider;
+    /// <summary>Model/provider overrides automatically invalidate locality evidence, including record with-copies.</summary>
+    public CodingModelLocation ModelLocation
+    {
+        get => string.Equals(_locationModel, Model, StringComparison.Ordinal) && string.Equals(_locationProvider, Provider, StringComparison.Ordinal)
+            ? _modelLocation : CodingModelLocation.Unknown;
+        init { _modelLocation = value; _locationModel = Model; _locationProvider = Provider; }
+    }
     /// <summary>Optional human description shown by hosts in lane listings.</summary>
     public string? Description { get; init; }
 
     /// <summary>Routes sharing a provider connection can share one picker entry; their models remain separate execution routes.</summary>
     public string? SelectionGroup { get; init; }
+    /// <summary>Runtime inventory evidence; configuration and presentation labels cannot assert locality.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.Abstractions.LlmRouting.LocalInferenceRoute? LocalInferenceRoute { get; internal init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.LlmRouting.LocalRuntime.OllamaArtifactBinding? ArtifactBinding { get; internal init; }
 
     public string SelectionLabel => SelectionGroup ?? Name;
 
@@ -85,7 +103,7 @@ public sealed class CodingLaneOptions
     public bool HandOffOnRefusal { get; set; } = true;
 
     /// <summary>Upper bound on lanes tried for one user request, including the first.</summary>
-    public int MaxLanesPerRequest { get; set; } = 3;
+    public int MaxLanesPerRequest { get; set; } = 8;
 
     /// <summary>
     /// How long a lane whose route failed (CLI missing or signed out, quota, auth, network)

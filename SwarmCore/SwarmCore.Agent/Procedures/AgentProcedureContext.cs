@@ -12,6 +12,8 @@ namespace SwarmCore.Agent.Procedures;
 public sealed class AgentProcedureContext
 {
     public required AgentProcedureKey Key { get; init; }
+    /// <summary>Reject a stale displayed baseline before selecting a revision or dispatching a step.</summary>
+    public long? ExpectedHistoryVersion { get; init; }
     public required string BindingFingerprint { get; init; }
     public required JsonObject Inputs { get; init; }
     public required IAgentProcedureStore Store { get; init; }

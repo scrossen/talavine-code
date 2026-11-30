@@ -2,6 +2,16 @@ namespace SwarmCore.RemoteControl.Tests;
 
 public sealed class RemoteControlSessionTests : IDisposable
 {
+    [Fact] public void Refused_window_activation_records_that_the_control_click_never_dispatched()
+    {
+        fake.RefuseFocus = true;
+        var result = session.Execute("double click Email in chrome");
+        Assert.False(result.Succeeded);
+        Assert.Equal(FailureCategories.OsRefused, result.FailureCategory);
+        var failure = Assert.IsType<CommandFailure>(result.Data);
+        Assert.False(failure.Dispatched); Assert.Empty(failure.AttemptedStages); Assert.Empty(failure.CompletedStages);
+        Assert.DoesNotContain(fake.Calls, call => call.StartsWith("Click ", StringComparison.Ordinal));
+    }
     private const long Notepad = 100;
     private const long Chrome = 200;
 
@@ -1126,6 +1136,31 @@ public sealed class RemoteControlSessionTests : IDisposable
     {
         Assert.Equal("issued, not verified", Assert.IsType<ActionReceipt>(Ok("click the Save button in chrome").Data).Outcome);
         Assert.Equal("issued, not verified", Assert.IsType<ActionReceipt>(Ok("click at 5,5").Data).Outcome);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FilteredEditorClickRequiresLiveAncestryForUnlistedCoveringGroup(bool related)
+    {
+        var group = FakeDesktopAutomation.Control("editor-group", "group", "", new ScreenRect(90, 190, 240, 60));
+        fake.ControlTrees[Chrome].Add(group);
+        fake.ControlTrees[Chrome].Add(FakeDesktopAutomation.Control("editor-parent", "group", "", group.Bounds)
+            with { ParentRuntimeKey = related ? group.RuntimeKey : null });
+        fake.UpdateControl(Chrome, "k2", c => c with { ParentRuntimeKey = "editor-parent" });
+        fake.HitOverride = group;
+
+        if (related)
+        {
+            Ok("click the Email text box in chrome");
+            Assert.Single(fake.Clicks);
+        }
+        else
+        {
+            var result = Fails("click the Email text box in chrome", FailureCategories.OsRefused);
+            Assert.False(Assert.IsType<CommandFailure>(result.Data).Dispatched);
+            Assert.Empty(fake.Clicks);
+        }
     }
 
     // 20. wait-for walks are bounded and filtered

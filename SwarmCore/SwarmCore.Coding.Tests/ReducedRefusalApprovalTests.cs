@@ -55,7 +55,7 @@ public sealed class ReducedRefusalApprovalTests
             new("other", "OpenRouter", "plain") { Priority = 2 },
         ],
         [
-            _ => [new TurnCompleted("t1", "I can't help with that.", TimeSpan.Zero)],
+            _ => [new TurnErrored("t1", "HTTP 503 Service Unavailable")],
             _ => [new TurnCompleted("t2", "I can't help with that either.", TimeSpan.Zero)],
             _ => [new TurnCompleted("t3", "Done.", TimeSpan.Zero)],
         ],

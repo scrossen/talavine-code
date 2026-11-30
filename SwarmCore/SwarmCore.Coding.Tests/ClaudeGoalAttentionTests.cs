@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Abstractions.Processes;
@@ -250,6 +251,7 @@ public sealed class ClaudeGoalAttentionTests
     [InlineData("init-only", GoalDeliveryState.Uncertain)]
     [InlineData("error-result", GoalDeliveryState.Uncertain)]
     [InlineData("synthetic-api-error", GoalDeliveryState.Uncertain)]
+    [InlineData("subscription-denied", GoalDeliveryState.Uncertain)]
     public async Task Next_turn_fallback_requires_worker_evidence_and_persists_accepted_context(string scenario, GoalDeliveryState expected)
     {
         var mailbox = new Mailbox { Pending = true };
@@ -262,7 +264,11 @@ public sealed class ClaudeGoalAttentionTests
             {"type":"system","session_id":"same-session"}
             {"type":"assistant","is_api_error_message":true,"error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"Subscription unavailable"}]}}
             {"type":"result","is_error":true,"subtype":"success","result":"Subscription unavailable"}
-            """ : scenario == "error-result" ? """{"type":"result","is_error":true,"subtype":"error","result":"Rejected"}""" : """{"type":"system","session_id":"same-session"}""");
+            """ : scenario == "subscription-denied" ? new JsonObject
+            {
+                ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
+                ["result"] = RefusalDetectorTests.SubscriptionDenied,
+            }.ToJsonString() : scenario == "error-result" ? """{"type":"result","is_error":true,"subtype":"error","result":"Rejected"}""" : """{"type":"system","session_id":"same-session"}""");
         var runner = new ClaudeCodeNativeLaneRunner(new Conversations(), sessions, Options.Create(new CodingOptions()), NullLogger<ClaudeCodeNativeLaneRunner>.Instance)
         {
             ExecutableResolver = () => "test-owned-claude",
@@ -278,6 +284,115 @@ public sealed class ClaudeGoalAttentionTests
             Assert.Single(events.OfType<TurnCompleted>());
         }
         else Assert.Single(events.OfType<TurnErrored>());
+        if (scenario == "subscription-denied")
+        {
+            Assert.Equal(LlmFailureCategory.AuthInvalid, Assert.Single(events.OfType<TurnErrored>()).FailureCategory);
+            Assert.Empty(events.OfType<TurnCompleted>());
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Subscription_denial_is_a_typed_failure_and_never_retries_a_saved_session(bool resume, bool assistantFrame)
+    {
+        var conversations = new Conversations();
+        if (resume) await conversations.UpdateStateAsync("conversation", new Dictionary<string, object> { [ClaudeCodeNativeLaneRunner.SessionStateKey] = "saved-session" });
+        var sessions = new InMemoryAgentSessionStore();
+        var launches = 0;
+        var result = new JsonObject { ["type"] = "result", ["subtype"] = "success", ["is_error"] = false };
+        Assert.False(ClaudeCodeNativeLaneRunner.IsPromptAdmission(result, RefusalDetectorTests.SubscriptionDenied));
+        string output;
+        if (assistantFrame)
+        {
+            // An unflagged assistant-shaped diagnostic followed by a result without text.
+            var assistant = new JsonObject
+            {
+                ["type"] = "assistant", ["message"] = new JsonObject { ["content"] = new JsonArray
+                {
+                    new JsonObject { ["type"] = "text", ["text"] = RefusalDetectorTests.SubscriptionDenied },
+                } },
+            };
+            Assert.False(ClaudeCodeNativeLaneRunner.IsPromptAdmission(assistant));
+            output = assistant.ToJsonString() + "\n" + result.ToJsonString();
+        }
+        else
+        {
+            result["result"] = RefusalDetectorTests.SubscriptionDenied;
+            output = result.ToJsonString();
+        }
+        var runner = new ClaudeCodeNativeLaneRunner(conversations, sessions, Options.Create(new CodingOptions()), NullLogger<ClaudeCodeNativeLaneRunner>.Instance)
+        {
+            ExecutableResolver = () => "test-owned-claude",
+            ProcessStarter = _ => { launches++; return new StaticProcess(output); },
+        };
+        var mailbox = new Mailbox { Pending = true };
+        var events = new List<TurnEvent>();
+        await foreach (var item in runner.RunAsync(Turn(mailbox))) events.Add(item);
+        Assert.Equal([GoalDeliveryState.Uncertain], mailbox.States);
+        Assert.Equal(1, launches);
+        Assert.Empty(events.OfType<TurnCompleted>());
+        Assert.Equal(LlmFailureCategory.AuthInvalid, Assert.Single(events.OfType<TurnErrored>()).FailureCategory);
+        if (resume) Assert.Equal("saved-session", (await conversations.GetStateAsync("conversation"))[ClaudeCodeNativeLaneRunner.SessionStateKey]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Native_subscription_denial_hands_off_through_the_real_orchestrator(bool errorResult)
+    {
+        var sessions = new InMemoryAgentSessionStore();
+        var launches = 0;
+        var result = new JsonObject
+        {
+            ["type"] = "result", ["subtype"] = "success", ["is_error"] = errorResult,
+            ["result"] = RefusalDetectorTests.SubscriptionDenied,
+        };
+        var claude = new ClaudeCodeNativeLaneRunner(new Conversations(), sessions, Options.Create(new CodingOptions()), NullLogger<ClaudeCodeNativeLaneRunner>.Instance)
+        {
+            ExecutableResolver = () => "test-owned-claude",
+            ProcessStarter = _ => { launches++; return new StaticProcess(result.ToJsonString()); },
+        };
+        var codex = new RecoveryNative();
+        var services = new ServiceCollection().AddSingleton<INativeLaneRunner>(claude).AddSingleton<INativeLaneRunner>(codex);
+        var orchestrator = TestOrchestrator.Create(services, new CodingLaneOptions
+        {
+            Lanes = [new("claude", ClaudeCodeNativeLaneRunner.ProviderId, "claude-code:default"),
+                new("codex", CodexNativeLaneRunner.ProviderId, "codex-cli:default")],
+        }, new CodingOptions(), out var provider);
+        using (provider)
+        {
+            var events = new List<TurnEvent>();
+            await foreach (var item in orchestrator.RunAsync(new CodingTurnRequest
+            {
+                ConversationId = "native-handoff", UserMessage = "Inspect the authorization test",
+                LaneName = "claude", StopOnRefusal = false, DisableRouteFallback = true,
+                CommunicationScope = AgentCommunicationScope.UserRequested("test-host"),
+            })) events.Add(item);
+            Assert.Equal(1, launches);
+            var handoff = Assert.Single(events.OfType<CodingLaneHandOff>());
+            Assert.Equal(LaneOutcomeKind.RouteUnavailable, handoff.Outcome);
+            Assert.Equal("codex", handoff.To.Name);
+            var recovery = Assert.Single(codex.Seen);
+            Assert.True(recovery.IsContinuation);
+            Assert.Contains("Inspect the authorization test", recovery.UserMessage);
+            Assert.Equal("Recovered", Assert.Single(events.OfType<TurnCompleted>()).FinalText);
+            Assert.Empty(events.OfType<CodingLanesExhausted>());
+        }
+    }
+
+    private sealed class RecoveryNative : INativeLaneRunner
+    {
+        public List<NativeLaneTurn> Seen { get; } = [];
+        public bool Supports(CodingLane lane) => lane.Provider == CodexNativeLaneRunner.ProviderId;
+        public async IAsyncEnumerable<TurnEvent> RunAsync(NativeLaneTurn turn, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            Seen.Add(turn);
+            await Task.Yield();
+            yield return new TurnCompleted("recovered", "Recovered", TimeSpan.Zero);
+        }
     }
 
     private sealed class StaticProcess(string output) : IChildProcess

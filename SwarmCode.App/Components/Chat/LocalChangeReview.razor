@@ -1,0 +1,252 @@
+@implements IDisposable
+@using SwarmCode.Hosting
+@using SwarmCore.Chat.Components
+@using SwarmCore.Coding.Review
+
+@if (_loading) { <p class="chat-changes__empty" role="status">Reading the reviewed revision…</p> }
+@if (_error is not null) { <p class="chat-changes__error" role="alert">@_error</p> }
+@if (_message is not null) { <p class="sess-muted" role="status">@_message</p> }
+@if (_review is { } review)
+{
+    <p class="sess-muted" title="@SourceDetails(review)">
+        @(review.Revision.Source.Branch?.Replace("refs/heads/", "", StringComparison.Ordinal) ?? "Detached HEAD") · HEAD @Short(review.Revision.Source.Commit)
+    </p>
+    <details>
+        <summary>Reviewed revision</summary>
+        <p class="sc-pre">@SourceDetails(review)</p>
+    </details>
+    @if (review.Limitation is not null)
+    {
+        <p class="sess-muted">@review.Limitation</p>
+    }
+    else
+    {
+        @foreach (var diff in VisibleDiffs(review))
+        {
+            <section @key="diff.Side" aria-label="@SideLabel(diff.Side)">
+                <h4>@SideLabel(diff.Side)</h4>
+                @if (diff.Limitation is not null) { <p class="sess-muted">@diff.Limitation</p> }
+                @FindingsPanel(diff.Side)
+                <div @key="(_generation, review.Revision)">
+                    @ReviewActions(review, diff, null)
+                    @if (diff.Hunks.Count == 0)
+                    {
+                        <DiffView Diff="@diff.Text" MaxLines="500" />
+                    }
+                    else
+                    {
+                        @for (var i = 0; i < diff.Hunks.Count; i++)
+                        {
+                            var hunk = diff.Hunks[i];
+                            var number = i + 1;
+                            var label = $"{SideLabel(diff.Side)} hunk {number}";
+                            <div role="group" aria-label="@label">
+                                <DiffView Diff="@hunk.Text" MaxLines="500" />
+                                @if (diff.CanApplyHunks)
+                                {
+                                    @ReviewActions(review, diff, hunk.Id)
+                                }
+                            </div>
+                        }
+                    }
+                </div>
+            </section>
+        }
+        @if (HasUnstagedChange(review) && !review.Unstaged.Actions.Contains(GitReviewAction.Undo))
+        {
+            <p class="sess-muted">@(OperatingSystem.IsWindows() ? "Undo in review applies to existing tracked text files with unchanged file permissions." : "Undo in review requires an exclusive Windows file handle.")</p>
+        }
+    }
+}
+@foreach (var side in SavedFindingSidesWithoutDiff())
+{
+    @FindingsPanel(side)
+}
+
+@code {
+    [Parameter, EditorRequired] public ConversationRunner Runner { get; set; } = default!;
+    [Parameter, EditorRequired] public ChangedFile File { get; set; } = default!;
+    [Parameter] public int RefreshToken { get; set; }
+    [Parameter] public EventCallback OnApplied { get; set; }
+
+    private readonly Dictionary<(GitReviewSide Side, string? Hunk), ElementReference> _undoTriggers = new();
+    private GitChangeReview? _review;
+    private GitReviewCommand? _confirmation;
+    private ElementReference _confirmationNotice;
+    private string? _error, _message;
+    private int _generation;
+    private (ConversationRunner Runner, WorkspaceHost? Workspace, string Path, string? OriginalPath, int Token)? _loaded;
+    private bool _loading, _applying, _focusConfirmation;
+
+    private RenderFragment FindingsPanel(GitReviewSide side) => @<text>
+        @if (ReviewerWorkspace is { } workspace)
+        {
+            var shown = _findings.GetValueOrDefault(side);
+            var generation = _generation;
+            var choices = ReviewerChoices;
+            <ReviewFindingsPanel SideLabel="@SideLabel(side)" ButtonClass="sess-btn" InputClass="sc-input"
+                                 WorkingModel="@RouteLabel(WorkingRoutes?.StartingLane, WorkingRoutes?.StartingModel, "Automatic")"
+                                 WorkingFallback="@FallbackLabel" View="ProjectFindings(shown)"
+                                 Busy="@(_runningReview == side)" AnotherReviewBusy="@(_runningReview is not null)"
+                                 HoldReason="@ReviewHold(side, shown)" Notice="@FindingsNotice(side)"
+                                 Lanes="@(workspace.Lanes.Where(l => !l.IsNative).Select(l => new ReviewReviewerLane(l.Name, l.Provider, l.Model)).ToArray())"
+                                 Choices="choices" ChoicesChanged="next => ChangeReviewersAsync(generation, choices, next)"
+                                 PrimaryCatalog="_primaryCatalog" SecondCatalog="_secondCatalog"
+                                 LoadPrimaryCatalog="lane => LoadReviewerCatalogAsync(generation, false, lane)"
+                                 LoadSecondCatalog="lane => LoadReviewerCatalogAsync(generation, true, lane)"
+                                 OnRun="picks => StartFindingsAsync(side, shown, generation, picks)"
+                                 OnViewed="viewed => SaveViewedAsync(side, shown, generation, viewed)" />
+        }
+    </text>;
+
+    private RenderFragment ReviewActions(GitChangeReview review, GitReviewDiff diff, string? hunk) => @<div>
+        @{ var trigger = (diff.Side, hunk); }
+        <div class="sc-row">
+            @foreach (var action in diff.Actions)
+            {
+                if (action == GitReviewAction.Undo)
+                {
+                    <button type="button" class="sess-btn" @ref="_undoTriggers[trigger]"
+                            aria-expanded="@(_confirmation is { } undo && (undo.Side, undo.HunkId) == trigger ? "true" : "false")"
+                            @onclick="() => RequestAsync(review, diff, action, hunk)">@ActionLabel(action, hunk is not null)</button>
+                }
+                else
+                {
+                    <button type="button" class="sess-btn" @onclick="() => RequestAsync(review, diff, action, hunk)">@ActionLabel(action, hunk is not null)</button>
+                }
+            }
+        </div>
+        @if (_confirmation is { } command && (command.Side, command.HunkId) == trigger)
+        {
+            var prompt = hunk is null ? "Undo the reviewed changes in this working file?" : "Undo these reviewed lines in the working file?";
+            <div class="sc-notice sc-notice--warn" role="group" aria-label="@prompt" tabindex="-1" @ref="_confirmationNotice"
+                 @onkeydown="e => OnConfirmationKeyAsync(e, command)">
+                <div>
+                    <strong>@prompt</strong>
+                    <div class="sc-row">
+                        <button type="button" class="sess-btn" @onclick="() => KeepChangesAsync(command)">Keep changes</button>
+                        <button type="button" class="sess-btn" @onclick="() => ConfirmUndoAsync(command)">Confirm undo</button>
+                    </div>
+                </div>
+            </div>
+        }
+    </div>;
+
+    protected override async Task OnParametersSetAsync()
+    {
+        var binding = (Runner, ReviewerWorkspace, File.Path, File.OriginalPath, RefreshToken);
+        if (_loaded == binding) return;
+        var sourceChanged = _loaded is not { } previous || previous.Runner != Runner || previous.Workspace != ReviewerWorkspace || previous.Path != File.Path
+            || previous.OriginalPath != File.OriginalPath;
+        _loaded = binding;
+        if (sourceChanged) ResetReviewSource();
+        _confirmation = null;
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        var generation = ++_generation;
+        var ct = _sourceLifetime.Token;
+        var runner = Runner;
+        var file = File;
+        _undoTriggers.Clear();
+        _error = null;
+        _loading = true;
+        try
+        {
+            var review = await runner.ReadChangeReviewAsync(file.Path, file.OriginalPath, ct);
+            if (generation == _generation) _review = review;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { if (generation == _generation) { _error = ex.Message; _review = null; } }
+        if (generation != _generation) return;
+        try { await ReadFindingsAsync(runner, file, generation, ct); }
+        finally { if (generation == _generation) _loading = false; }
+    }
+
+    private Task RequestAsync(GitChangeReview review, GitReviewDiff diff, GitReviewAction action, string? hunk)
+    {
+        if (_loading || _applying || !ReferenceEquals(review, _review)) return Task.CompletedTask;
+        var command = new GitReviewCommand(review.Revision, diff.Side, action, hunk);
+        if (action != GitReviewAction.Undo) return ApplyAsync(command);
+        _confirmation = command;
+        _focusConfirmation = true;
+        return Task.CompletedTask;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_focusConfirmation) return;
+        _focusConfirmation = false;
+        if (_confirmation is not null) await FocusAsync(_confirmationNotice);
+    }
+
+    private async Task KeepChangesAsync(GitReviewCommand command)
+    {
+        if (!ReferenceEquals(_confirmation, command)) return;
+        _confirmation = null;
+        if (_undoTriggers.TryGetValue((command.Side, command.HunkId), out var trigger))
+            await FocusAsync(trigger);
+    }
+
+    private Task ConfirmUndoAsync(GitReviewCommand command) =>
+        ReferenceEquals(_confirmation, command) ? ApplyAsync(command) : Task.CompletedTask;
+
+    private Task OnConfirmationKeyAsync(KeyboardEventArgs e, GitReviewCommand command) =>
+        e.Key == "Escape" ? KeepChangesAsync(command) : Task.CompletedTask;
+
+    private static async Task FocusAsync(ElementReference element)
+    {
+        try { await element.FocusAsync(); }
+        catch (JSDisconnectedException) { /* the host is navigating or closing */ }
+        catch (TaskCanceledException) { /* renderer shutdown */ }
+    }
+
+    private async Task ApplyAsync(GitReviewCommand command)
+    {
+        if (_loading || _applying || _review?.Revision != command.Revision) return;
+        _confirmation = null;
+        _applying = true;
+        _message = _error = null;
+        var ct = _sourceLifetime.Token;
+        try
+        {
+            var outcome = await Runner.ApplyChangeReviewAsync(command, ct);
+            if (ct.IsCancellationRequested) return;
+            _message = outcome.Message;
+            await OnApplied.InvokeAsync();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested) { _error = ex.Message; _review = null; }
+        }
+        finally { if (!ct.IsCancellationRequested) _applying = false; }
+    }
+
+    private static string SideLabel(GitReviewSide side) => side == GitReviewSide.Staged ? "Staged" : "Unstaged";
+    private bool HasUnstagedChange(GitChangeReview review) => File.Status == "??" || File.Status.Length > 1 && File.Status[1] != ' '
+        || review.Unstaged.Text.Length > 0;
+
+    private IEnumerable<GitReviewDiff> VisibleDiffs(GitChangeReview review)
+    {
+        if (review.Staged.Text.Length > 0 || review.Staged.Actions.Count > 0 || File.Status.Length > 0 && File.Status[0] is not (' ' or '?'))
+            yield return review.Staged;
+        if (HasUnstagedChange(review) || review.Unstaged.Actions.Count > 0) yield return review.Unstaged;
+    }
+
+    private static string ActionLabel(GitReviewAction action, bool hunk) => $"{action} {(hunk ? "hunk" : "file")}";
+    private static string Short(string? id) => id is null ? "unborn" : id[..Math.Min(10, id.Length)];
+    private static string SourceDetails(GitChangeReview review) => SourceDetails(review.Revision);
+    private static string SourceDetails(GitReviewRevision revision) =>
+        $"Checkout {revision.Source.WorkingRoot}\nHEAD {revision.Source.Commit ?? "unborn"}\n"
+        + $"Index entry {revision.IndexEntry?.TrimEnd('\0') ?? "absent"}\nWorking bytes {revision.WorktreeHash ?? "absent"}";
+
+    public void Dispose()
+    {
+        _generation++;
+        _sourceLifetime.Cancel();
+        _sourceLifetime.Dispose();
+    }
+}

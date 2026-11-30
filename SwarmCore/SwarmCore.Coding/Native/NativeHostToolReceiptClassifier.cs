@@ -11,7 +11,11 @@ public sealed class NativeHostToolReceiptClassifier(ICapabilityCatalog? catalog)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public ToolSideEffect? Resolve(string name, JsonObject? input)
+    public ToolSideEffect? Resolve(string name, JsonObject? input) => ResolveMatch(name, input)?.SideEffect;
+
+    /// <summary>Same identification as <see cref="Resolve"/>, but also names the exact catalog tool that matched
+    /// (never a model-authored name), for callers that must cite which own-host tool a receipt names.</summary>
+    public (string ToolId, ToolSideEffect SideEffect)? ResolveMatch(string name, JsonObject? input)
     {
         if (catalog is null || input is null) return null;
         string bridgeName;
@@ -40,7 +44,7 @@ public sealed class NativeHostToolReceiptClassifier(ICapabilityCatalog? catalog)
         try
         {
             var typed = arguments.Deserialize(matches[0].InputType, Json);
-            return typed is null ? null : matches[0].EffectiveSideEffect(typed);
+            return typed is null ? null : (matches[0].ToolId, matches[0].EffectiveSideEffect(typed));
         }
         catch (Exception)
         {

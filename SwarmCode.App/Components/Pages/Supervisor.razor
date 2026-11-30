@@ -1,0 +1,83 @@
+@page "/supervisor"
+@implements IDisposable
+@inject AppState State
+@using SwarmCore.Coding.Supervision
+@using SwarmCore.Coding.Observability
+
+<PageTitle>Supervisor - @DesktopHost.ApplicationTitle</PageTitle>
+<div class="sc-page">
+    <header class="sc-topbar"><div><h1 class="sc-topbar__title">Supervisor</h1><p class="sc-topbar__copy">Watch saved goals, recover the app, and follow repairs without a separate monitoring chat.</p></div></header>
+    @if (_error is not null) { <p role="alert" class="sc-notice sc-notice--error">@_error</p> }
+    <section class="sc-card">
+        <h2>@(State.SupervisorState.Mode == SupervisionMode.Shadow ? "Observation" : State.SupervisorState.Mode.ToString()) supervision</h2>
+        <p role="status">@State.SupervisorState.Status</p>
+        @if (State.SupervisorRuntime.Error is { } error) { <p role="status">Last recorded issue (@State.SupervisorRuntime.ErrorAt?.ToLocalTime()): @error</p> }
+        <p>The watchdog checks the app heartbeat and interface response separately from work progress. Waiting for a model, a tool, a retry time or your input is not a hang. Quit suspends restart. Recovery stops for inspection after three attempts without sustained healthy operation.</p>
+        @if (!OperatingSystem.IsMacOS()) { <p role="status">External app recovery is currently available on macOS. You can observe goals here.</p> }
+        @if (!State.SupervisorSourceRepairBuild) { <p role="status">This build can watch goals and recover the app. Automatic source repair requires a development build with self-improvement enabled.</p> }
+        <div class="sc-row">
+            <button type="button" class="sc-btn" disabled="@_busy" @onclick="RefreshAsync">Refresh</button>
+            <button type="button" class="sc-btn" disabled="@_busy" @onclick="() => ConfigureAsync(SupervisionMode.Shadow)">Observe selected goals</button>
+            <button type="button" class="sc-btn sc-btn--primary" disabled="@_busy" @onclick="() => ConfigureAsync(SupervisionMode.Active)">Take over supervision</button>
+            <button type="button" class="sc-btn" disabled="@_busy" @onclick="() => ConfigureAsync(SupervisionMode.Off)">Stop supervising</button>
+        </div>
+        <p class="sc-muted">Stopping supervision stops future automatic continuation and recovery; use each goal's Pause or Stop control to stop its current work.</p>
+        <p>Watchdog heartbeat: @(State.SupervisorState.WatchdogAt?.ToLocalTime().ToString() ?? "Not observed")</p>
+        <p>App recovery attempts: @State.SupervisorState.Restarts of 3</p>
+        @if (State.SupervisorState.Host is { } host) { <p class="sc-muted">App pulse: @host.PulseAt.ToLocalTime() · App interface response: @host.UiAt.ToLocalTime()</p> }
+        @if (State.SupervisorState.ExternalOwner is { } previous) { <p>Previous controller: @GoalProgressView.Text(previous, 100) · @(State.SupervisorState.ExternalOwnerReleased ? "release recorded" : "waiting for release")</p> }
+    </section>
+    <section class="sc-card"><h2>Existing goals</h2><p>Adoption retains the existing conversation, model choices, receipts and controls. Paused goals stay paused. Changed or uncertain work remains held for its owning verification contract.</p>
+        @foreach (var goal in _goals)
+        {
+            var observation = State.SupervisorState.GoalObservations.FirstOrDefault(o => o.GoalId == goal.Id);
+            <div class="sc-row"><label><input type="checkbox" disabled="@_busy" checked="@_selected.Contains(goal.Id)" @onchange="e => Select(goal.Id, e.Value is true)" /> @GoalProgressView.Text(goal.Title, 160)</label><span class="sc-chip">@(observation?.State ?? goal.Status)</span><a href="@($"/goals/{goal.Id:D}/progress")">Progress and repairs</a></div>
+            @if (observation is not null) { <p class="sc-muted">@observation.Plan · observed @observation.ObservedAt.ToLocalTime()</p> }
+        }
+    </section>
+    <section class="sc-card"><h2>Recorded supervision events</h2><ol>
+        @foreach (var entry in State.SupervisorState.Events.Reverse()) { <li>@entry</li> }
+    </ol><p class="sc-muted">Repairs use the existing self-improvement worker, review/build checks, installed verification and exact-goal continuation. The watchdog cannot edit source, approve actions or resolve unknown tool outcomes.</p></section>
+</div>
+@code {
+    private sealed record GoalRow(Guid Id, string Title, string Status);
+    private List<GoalRow> _goals = [];
+    private HashSet<Guid> _selected = [];
+    private bool _busy, _disposed;
+    private string? _error;
+    protected override async Task OnInitializedAsync() { State.Changed += Changed; await RefreshAsync(); }
+    private void Changed() { if (!_disposed) _ = InvokeAsync(StateHasChanged); }
+    private void Select(Guid id, bool selected) { if (selected) _selected.Add(id); else _selected.Remove(id); }
+    private async Task RefreshAsync()
+    {
+        if (_busy || _disposed) return;
+        _busy = true; _error = null;
+        try
+        {
+            var rows = await Task.Run(async () =>
+            {
+                await State.RefreshSupervisionAsync();
+                var loaded = new List<GoalRow>();
+                foreach (var contact in await State.GoalMailbox.ListAsync())
+                    if (await State.Goals.GetAsync(contact.GoalId) is { } goal) loaded.Add(new(goal.Id, contact.Name, goal.Status.ToString()));
+                return loaded;
+            });
+            if (_disposed) return;
+            _goals = rows;
+            _selected = State.SupervisorState.Goals.Select(g => g.Id).ToHashSet();
+        }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
+        finally { _busy = false; }
+    }
+    private async Task ConfigureAsync(SupervisionMode mode)
+    {
+        if (_busy || _disposed) return;
+        var generation = State.SupervisorState.Generation;
+        var selected = _selected.ToArray();
+        _busy = true; _error = null;
+        try { await Task.Run(() => State.ConfigureSupervisionAsync(generation, mode, selected)); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+    public void Dispose() { _disposed = true; State.Changed -= Changed; }
+}

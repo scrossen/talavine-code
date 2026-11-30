@@ -40,13 +40,13 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
         new("self-improvement", "Developer idle improvement cycles and checks", ["Coding", "SelfImprovement"], typeof(SwarmCore.Coding.SelfImprovement.SelfImprovementOptions), new SwarmCore.Coding.SelfImprovement.SelfImprovementOptions()),
 #endif
     ];
-    private static readonly string[] PreferenceKeys = ["theme", "permissionMode", "handOffOnRefusal", "defaultLane", "defaultModel", "showReasoning", "sidebarAllRepositories", "zoom", "personalMemoryEnabled", "editorCommand", "selfImprovementPaused"];
+    private static readonly string[] PreferenceKeys = ["theme", "permissionMode", "handOffOnRefusal", "defaultLane", "defaultModel", "favoriteModels", "showReasoning", "sidebarAllRepositories", "zoom", "personalMemoryEnabled", "editorCommand", "selfImprovementPaused", "compactGoalReceipts", "gitHubStarInvitationDismissed"];
 
     public Task<IReadOnlyList<AgentSettingsDocument>> ReadAsync(string? query, CancellationToken ct) => Task.Run<IReadOnlyList<AgentSettingsDocument>>(() =>
     {
         var result = new List<AgentSettingsDocument>();
         bool Matches(string id, string description) => string.IsNullOrWhiteSpace(query) || (id + " " + description).Contains(query.Trim(), StringComparison.OrdinalIgnoreCase);
-        const string prefsDescription = "Appearance, theme, text size (zoom), permissions, default provider route/model/reasoning variant, reasoning display, editor and personal memory";
+        const string prefsDescription = "Appearance, theme, text size (zoom), permissions, default provider route/model/reasoning variant, pinned favorite models, reasoning display, sidebar, editor, personal memory, goal history trimming and the GitHub star invitation";
         if (Matches("preferences", prefsDescription))
         {
             var prefsRevision = SettingsJsonFile.Revision(paths.PreferencesPath);
@@ -98,6 +98,7 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
             var value = new DecisionSettingsStore(paths).ReadAsync(ct).GetAwaiter().GetResult();
             result.Add(Document("automatic-selection", "Automatic model selection and decision service (saved credential name only)", rev, value, "Next eligible prompt; no restart needed."));
         }
+        if (Matches("apps", "Apps folder where new apps are created")) result.Add(ReadApps());
         if (Matches("connections", "Connected data MCP servers")) result.Add(ReadConnections());
         if (Matches("credentials", "API keys, web search key and saved passwords")) result.Add(ReadCredentials());
         return result;
@@ -133,9 +134,13 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
             ValidatePreferences(p, input.Changes);
             await Task.Run(() => SettingsJsonFile.Mutate(paths.PreferencesPath, root =>
             {
+                var previous = root.Deserialize<AppPreferences>(Json) ?? new();
                 SettingsJsonFile.Merge(root, input.Changes);
                 if (input.Changes.ContainsKey("permissionMode"))
                 { var current = root.Deserialize<AppPreferences>(Json)!; current.SetMode(p.Mode); SettingsJsonFile.Set(root, "requireApproval", JsonValue.Create(current.RequireApproval)); }
+                var updated = root.Deserialize<AppPreferences>(Json)!;
+                updated.AdvanceControlRevision(previous);
+                SettingsJsonFile.Set(root, "controlRevision", JsonValue.Create(updated.ControlRevision));
                 return true;
             }, input.Revision), ct);
             // Notify the shared app preference instance without another write.
@@ -160,6 +165,7 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
             await store.SaveAsync(value with { Revision = old.Revision }, ct);
             return new("Automatic selection saved. Applies to the next eligible prompt.");
         }
+        if (input.Document == "apps") return await SaveAppsAsync(input, merged, ct);
         if (input.Document == "connections") return await SaveConnectionsAsync(input, merged, ct);
         if (input.Document == "credentials") return await SaveCredentialsAsync(input, merged, ct);
         var spec = Specs.Single(s => s.Id == input.Document);
@@ -177,6 +183,29 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
             return true;
         }, input.Revision), ct);
         activation.RequestReload(); return new(activation.Message, true);
+    }
+
+    private AgentSettingsDocument ReadApps()
+    {
+        var file = Path.Combine(paths.RootDirectory, "apps.json");
+        var revision = SettingsJsonFile.Revision(file);
+        var folder = new Projects.CodingAppLibraryStore(paths).Read().AppsFolder;
+        return new("apps", "Apps folder where new apps are created (an existing absolute folder). Existing apps stay where they are.", revision,
+            new JsonObject { ["appsFolder"] = folder }, Json.GetJsonSchemaAsNode(typeof(AppsSettings)), "Immediately, for the next app you create.");
+    }
+
+    private async Task<SettingsChangeResult> SaveAppsAsync(SettingsUpdateInput input, JsonObject merged, CancellationToken ct)
+    {
+        var folder = merged["appsFolder"]?.GetValue<string>();
+        if (string.IsNullOrWhiteSpace(folder) || !Path.IsPathFullyQualified(folder)) throw new InvalidOperationException("Use an existing absolute folder for apps.");
+        var store = new Projects.CodingAppLibraryStore(paths);
+        await Task.Run(() =>
+        {
+            // The revision is the caller's baseline; the store also rejects a folder changed in another window.
+            if (SettingsJsonFile.Revision(Path.Combine(paths.RootDirectory, "apps.json")) != input.Revision) throw new InvalidOperationException("Apps settings changed. Read again.");
+            store.SetFolder(folder, store.Read().AppsFolder);
+        }, ct);
+        return new("Apps folder saved. New apps are created there; existing apps keep their locations.");
     }
 
     public async Task<SettingsChangeResult> UseCurrentDefaultsAsync(CancellationToken ct)
@@ -205,6 +234,8 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
     {
         if (p.Theme is not ("system" or "light" or "dark") || p.Zoom is < .8 or > 1.4 || !double.IsFinite(p.Zoom)) throw new InvalidOperationException("Choose system/light/dark and a text size from 0.8 to 1.4.");
         if (p.PermissionMode is not null && !CodingPermissionPolicy.TryParse(p.PermissionMode, out _)) throw new InvalidOperationException("Permission mode must be auto, ask-risky or ask.");
+        if (changes.ContainsKey("favoriteModels") && ((p.FavoriteModels ?? []).Any(f => f is null || string.IsNullOrWhiteSpace(f.Provider) || string.IsNullOrWhiteSpace(f.Model))
+            || (p.FavoriteModels ?? []).Distinct().Count() != (p.FavoriteModels ?? []).Count)) throw new InvalidOperationException("Each favorite model needs a provider and model, listed once.");
         if ((changes.ContainsKey("defaultLane") || changes.ContainsKey("defaultModel")) && p.DefaultLane is null && p.DefaultModel is not null) throw new InvalidOperationException("A default model requires a provider route; clear both to use configured defaults.");
         if ((changes.ContainsKey("defaultLane") || changes.ContainsKey("defaultModel")) && p.DefaultLane is not null && (!laneSource.GetLanes().Lanes.Any(l => l.Name.Equals(p.DefaultLane, StringComparison.OrdinalIgnoreCase)) || string.IsNullOrWhiteSpace(p.DefaultModel))) throw new InvalidOperationException("Choose an available default provider route and model.");
     }
@@ -221,7 +252,7 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
         {
             case CodingAttachmentOptions a: a.Validate(); break;
             case CodingExecutionLimits l when l.MaxToolCalls < 0 || l.MaxIterations < 0 || l.MaxCumulativeTokens < 0 || (l.Timeout < TimeSpan.Zero && l.Timeout != Timeout.InfiniteTimeSpan): throw new InvalidOperationException("Work limits must be zero or positive (timeout may be infinite).");
-            case CodingAcceptanceOptions a when a.MaxRepairAttempts is < 0 or > 10 || a.Commands.Any(c => string.IsNullOrWhiteSpace(c.Name) || string.IsNullOrWhiteSpace(c.FileName) || c.TimeoutSeconds <= 0): throw new InvalidOperationException("Checks need a name, executable, positive timeout, and 0–10 repair attempts.");
+            case CodingAcceptanceOptions a: a.Validate(); break;
             case CodingComputerOptions c when c.Width <= 0 || c.Height <= 0 || c.ChallengeMaxActions <= 0 || c.ChallengeTimeoutSeconds <= 0: throw new InvalidOperationException("Computer sizes and action limits must be positive.");
             case CodingComputerOptions c when !string.IsNullOrWhiteSpace(c.ChromeCdpEndpoint) && (!Uri.TryCreate(c.ChromeCdpEndpoint, UriKind.Absolute, out var u) || !u.IsLoopback || u.Scheme is not ("http" or "https" or "ws" or "wss")): throw new InvalidOperationException("Chrome requires a loopback HTTP or WebSocket endpoint.");
             case CodingFallbackDiscoveryOptions f when f.MaxCandidates is < 1 or > 10 || f.MaxInputPricePerMillionUsd < 0 || f.MaxOutputPricePerMillionUsd < 0: throw new InvalidOperationException("Use 1–10 candidates and nonnegative prices.");
@@ -237,6 +268,7 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
             if (pair.Value is JsonObject nested && prop["properties"] is not null) ValidateKeys(nested, prop);
         }
     }
+    public sealed class AppsSettings { public string? AppsFolder { get; set; } }
     public sealed class ConnectorSettings
     {
         public bool AllowCodexAppConnectors { get; set; }
@@ -244,7 +276,7 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
     }
 }
 
-public sealed class SwarmCodeSettingsToolRegistration(IAgentSettingsHost host, ICapabilityCatalog catalog) : IHostedService
+public sealed class SwarmCodeSettingsToolRegistration(IAgentSettingsHost host, ICapabilityCatalog catalog) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken ct) { foreach (var tool in AgentSettingsTools.Create(host)) catalog.Register(tool); return Task.CompletedTask; }
     public Task StopAsync(CancellationToken ct) => Task.CompletedTask;

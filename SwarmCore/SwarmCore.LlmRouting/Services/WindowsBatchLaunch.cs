@@ -34,21 +34,18 @@ public static class WindowsBatchLaunch
             ValidateBatchValue(argument, nameof(arguments));
         }
 
-        startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec")
-                             ?? Path.Combine(
-                                 Environment.GetFolderPath(Environment.SpecialFolder.System),
-                                 "cmd.exe");
-        startInfo.ArgumentList.Clear();
-        var prefix = $"SWARMCORE_CLI_BATCH_{Guid.NewGuid():N}";
-        var executableVariable = prefix + "_EXE";
-        startInfo.Environment[executableVariable] = batchFile;
-        var variables = new List<string> { executableVariable };
-        for (var index = 0; index < arguments.Count; index++)
+        // The old descriptive prefix made a 91-argument invocation exceed cmd's
+        // 8,191-character limit before expansion. These names are launch-private
+        // plumbing, not capabilities: 64 random bits plus an explicit collision
+        // check preserve inherited variables while leaving room for real CLI flags.
+        string prefix;
+        List<string> variables;
+        do
         {
-            var variable = $"{prefix}_ARG_{index}";
-            startInfo.Environment[variable] = arguments[index];
-            variables.Add(variable);
-        }
+            prefix = "SCB" + Guid.NewGuid().ToString("N")[..16];
+            variables = [prefix + "_E", .. Enumerable.Range(0, arguments.Count).Select(index => prefix + "_A" + index.ToString("x"))];
+        } while (variables.Any(startInfo.Environment.ContainsKey));
+        var executableVariable = variables[0];
 
         // cmd expands all %VAR% references in this compound line before it
         // executes the leading `set` commands. That lets us clear the bridge
@@ -65,8 +62,24 @@ public static class WindowsBatchLaunch
         command.Append($"\"%{executableVariable}%\"");
         for (var index = 0; index < arguments.Count; index++)
         {
-            command.Append($" \"%{prefix}_ARG_{index}%\"");
+            command.Append($" \"%{variables[index + 1]}%\"");
         }
+
+        // Both the fixed command and its expanded form must fit. Refuse before
+        // mutating the launch rather than truncating flags or running partial input.
+        const int commandLimit = 8191;
+        const int envelopeCharacters = 22;
+        var clearCharacters = variables.Sum(variable => $"set \"{variable}=\" & ".Length);
+        var expandedCharacters = (long)clearCharacters + batchFile.Length + 2
+            + arguments.Sum(argument => (long)argument.Length + 3);
+        if (command.Length + envelopeCharacters > commandLimit || expandedCharacters + envelopeCharacters > commandLimit)
+            throw new ArgumentException("This batch-backed CLI invocation exceeds the Windows command limit. Select the CLI's native executable or reduce its arguments without removing required controls.", nameof(arguments));
+
+        startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec")
+                             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+        startInfo.ArgumentList.Clear();
+        startInfo.Environment[executableVariable] = batchFile;
+        for (var index = 0; index < arguments.Count; index++) startInfo.Environment[variables[index + 1]] = arguments[index];
 
         // cmd.exe parses the text after /c from its raw command line rather
         // than with the normal CommandLineToArgvW rules. Supplying this final
@@ -85,5 +98,22 @@ public static class WindowsBatchLaunch
                 "Windows batch-backed CLI paths and arguments cannot contain quotes, percent signs, or line breaks.",
                 parameterName);
         }
+    }
+
+    /// <summary>Check the complete fixed bridge and its values at final launch; never parse arbitrary shell syntax.</summary>
+    internal static bool MatchesConfiguredLaunch(ProcessStartInfo info, string batchFile, IReadOnlyList<string> arguments)
+    {
+        var shell = Environment.GetEnvironmentVariable("ComSpec") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+        if (!string.Equals(info.FileName, shell, StringComparison.OrdinalIgnoreCase) || info.ArgumentList.Count != 0) return false;
+        var match = System.Text.RegularExpressions.Regex.Match(info.Arguments, "^/d /v:off /s /c \\\"set \\\"(SCB[0-9a-f]{16})_E=\\\" & ", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        if (!match.Success) return false;
+        var prefix = match.Groups[1].Value;
+        string[] variables = [prefix + "_E", .. Enumerable.Range(0, arguments.Count).Select(i => prefix + "_A" + i.ToString("x"))];
+        string[] values = [batchFile, .. arguments];
+        for (var i = 0; i < variables.Length; i++)
+            if (!info.Environment.TryGetValue(variables[i], out var value) || value != values[i]) return false;
+        var command = string.Concat(variables.Select(v => $"set \"{v}=\" & "))
+            + $"\"%{variables[0]}%\"" + string.Concat(variables.Skip(1).Select(v => $" \"%{v}%\""));
+        return info.Arguments == $"/d /v:off /s /c \"{command}\"";
     }
 }

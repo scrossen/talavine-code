@@ -37,8 +37,8 @@ public sealed class CodingProbeEngineExecutor(ILlmRouter router) : ICodingProbeE
                 // This fixed synthetic adapter knows the physical process has exited when its
                 // invocation returned a real exit code; no model text supplies that observation.
                 return new ShellExecTool.Output { ExitCode = result.ExitCode, Stdout = result.Stdout,
-                    Stderr = result.Stderr, TimedOut = result.TimedOut,
-                    LocalProcessCompleted = !result.TimedOut && result.ExitCode >= 0 };
+                    Stderr = result.Stderr, TimedOut = result.TimedOut, Error = result.Error,
+                    LocalProcessCompleted = !result.Refused && !result.TimedOut && result.ExitCode >= 0 };
             },
         };
         ToolDescriptor[] tools = [new ReadFileTool(sandbox).Descriptor, new WriteFileTool(sandbox).Descriptor,

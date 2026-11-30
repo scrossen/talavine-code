@@ -24,6 +24,7 @@
 
     protected override void OnInitialized()
     {
+        Ide.AttachSessionOwner(App);
         Ide.ActiveSessionId = AppNavigation.SessionIdFrom(Nav.ToBaseRelativePath(Nav.Uri));
         Nav.LocationChanged += OnLocationChanged;
         Ide.SelectionRouted += OnSelectionRouted;
@@ -64,9 +65,29 @@
     public async Task OpenFileReference(string text)
     {
         if (!FileReferenceParser.TryParse(text, out var target)) return;
-        var root = App.RepositoryRoot;
-        if (Ide.ActiveSessionId is { } id && await App.Sessions.GetAsync(id) is { } session) root = session.RepositoryRoot;
-        await Ide.OpenAsync(target, root);
+        if (Ide.ActiveSessionId is not { } id)
+        {
+            await Ide.OpenAsync(target, App.RepositoryRoot);
+            return;
+        }
+        var runner = App.TryGetRunner(id);
+        if (runner is null)
+        {
+            OnNotice("Open the session before opening its files.", false);
+            return;
+        }
+        try
+        {
+            var (workspace, _) = await Task.Run(() => runner.ResolveWorkspaceFilesAsync());
+            if (_disposed || id != Ide.ActiveSessionId || !ReferenceEquals(runner, App.TryGetRunner(id))) return;
+            if (workspace is null)
+            {
+                OnNotice("The session's working folder is unavailable.", false);
+                return;
+            }
+            await Ide.OpenAsync(target, workspace.FullRoot);
+        }
+        catch (ObjectDisposedException) { OnNotice("Open the session before opening its files.", false); }
     }
 
     public async ValueTask DisposeAsync()

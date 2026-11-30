@@ -18,9 +18,11 @@ public static class SecurityReportProjection
         while (measure(value) > MaximumCharacters)
         {
             if (value.Commands.Count > 0) value = value with { Commands = value.Commands.Take(value.Commands.Count - 1).ToArray() };
+            // Keep the audit findings visible before nested coding output. The
+            // complete repair evidence remains in the stored report.
+            else if (value.Repair is not null) value = value with { Repair = null };
             else if (value.Findings.Count > 0) value = value with { Findings = value.Findings.Take(value.Findings.Count - 1).ToArray() };
             else if (value.Coverage.Count > 0) value = value with { Coverage = value.Coverage.Take(value.Coverage.Count - 1).ToArray() };
-            else if (value.Repair is not null) value = value with { Repair = null };
             else if (value.Uncertainty.Count > 0) value = value with { Uncertainty = value.Uncertainty.Take(value.Uncertainty.Count - 1).ToArray() };
             else
             {

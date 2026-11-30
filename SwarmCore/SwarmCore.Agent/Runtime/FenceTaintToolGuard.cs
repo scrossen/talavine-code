@@ -165,6 +165,13 @@ public sealed class FenceTaintToolGuard(ILogger<FenceTaintToolGuard> logger) : I
         // stays destination-bearing — curl-to-attacker in a command is still
         // caught.
         var destinationText = ExtractDestinationFieldText(inputText);
+        // A reversible local record with no destination fields does not send
+        // data to URLs quoted in its body. Keep explicit destinations and
+        // execution payloads checked, including legacy local-labelled shells.
+        if (destinationText is null
+            && request.EffectiveSideEffect == Catalog.ToolSideEffect.WritesLocal
+            && !IsExecutionTool(request.ToolId))
+            return ToolGuardDecision.Allow();
         var destinationNorm = destinationText is null ? inputNorm : Normalize(destinationText);
 
         // Check 1: content-authored destinations.

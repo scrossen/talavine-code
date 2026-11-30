@@ -70,8 +70,14 @@ public static class SubscriptionCliLoginProbe
     /// its session is proven from on-disk auth state instead — see
     /// <see cref="Providers.GeminiCliAuthProbe"/>).
     /// </summary>
-    public static IReadOnlyList<string>? GetLoginStatusArguments(string providerName)
+    public static IReadOnlyList<string>? GetLoginStatusArguments(string providerName, string? executablePath = null)
     {
+        if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            && Providers.AntigravityCliProtocol.IsAntigravityExecutable(executablePath))
+        {
+            return ["models"];
+        }
+
         return ProviderPackCatalog.TryGet(providerName, out var providerPack)
                && providerPack!.SubscriptionCli is { LoginStatusArguments.Count: > 0 } cli
             ? cli.LoginStatusArguments
@@ -87,8 +93,15 @@ public static class SubscriptionCliLoginProbe
     public static bool IsAuthenticatedSubscriptionSession(
         string providerName,
         string? standardOutput,
-        string? standardError)
+        string? standardError,
+        string? executablePath = null)
     {
+        if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            && Providers.AntigravityCliProtocol.IsAntigravityExecutable(executablePath))
+        {
+            return Providers.AntigravityCliProtocol.ParseModelSlugs(standardOutput).Count > 0;
+        }
+
         if (providerName.Equals(SubscriptionCliProviders.ClaudeCode, StringComparison.OrdinalIgnoreCase))
         {
             if (!LooksLikeJsonObject(standardOutput))
@@ -146,8 +159,25 @@ public static class SubscriptionCliLoginProbe
     public static bool IsRecognizedStatusOutput(
         string providerName,
         string? standardOutput,
-        string? standardError)
+        string? standardError,
+        string? executablePath = null)
     {
+        if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            && Providers.AntigravityCliProtocol.IsAntigravityExecutable(executablePath))
+        {
+            if (Providers.AntigravityCliProtocol.ParseModelSlugs(standardOutput).Count > 0)
+            {
+                return true;
+            }
+
+            var output = $"{standardOutput}\n{standardError}";
+            return output.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
+                   || output.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
+                   || output.Contains("not logged in", StringComparison.OrdinalIgnoreCase)
+                   || output.Contains("signed out", StringComparison.OrdinalIgnoreCase)
+                   || output.Contains("unauthorized", StringComparison.OrdinalIgnoreCase);
+        }
+
         if (providerName.Equals(SubscriptionCliProviders.ClaudeCode, StringComparison.OrdinalIgnoreCase))
         {
             if (!LooksLikeJsonObject(standardOutput))
@@ -203,7 +233,8 @@ public static class SubscriptionCliLoginProbe
         int exitCode,
         string? standardOutput,
         string? standardError,
-        bool launchInfrastructureBlocked = false)
+        bool launchInfrastructureBlocked = false,
+        string? executablePath = null)
     {
         if (launchInfrastructureBlocked)
         {
@@ -211,7 +242,7 @@ public static class SubscriptionCliLoginProbe
         }
 
         return exitCode == 0
-               && IsAuthenticatedSubscriptionSession(providerName, standardOutput, standardError)
+               && IsAuthenticatedSubscriptionSession(providerName, standardOutput, standardError, executablePath)
             ? SubscriptionCliLoginProbeStatus.CompletedAuthenticated
             : SubscriptionCliLoginProbeStatus.CompletedNotAuthenticated;
     }
@@ -262,11 +293,12 @@ public static class SubscriptionCliLoginProbe
             }
 
             return new SubscriptionCliLoginProbeResult(
-                Classify(providerName, result.ExitCode, result.StandardOutput, result.StandardError),
+                Classify(providerName, result.ExitCode, result.StandardOutput, result.StandardError, executablePath: executable),
                 StatusOutputRecognized: IsRecognizedStatusOutput(
                     providerName,
                     result.StandardOutput,
-                    result.StandardError));
+                    result.StandardError,
+                    executable));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

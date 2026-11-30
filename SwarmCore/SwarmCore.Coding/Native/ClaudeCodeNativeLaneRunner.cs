@@ -48,7 +48,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
     private sealed class Attempt
     {
         public readonly List<ChatMessage> Transcript = [];
-        public readonly Dictionary<string, (string Name, DateTime Started)> ToolNames = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, (string Name, DateTime Started, JsonObject? Input)> ToolNames = new(StringComparer.Ordinal);
         public readonly StringBuilder Stderr = new();
         public string? FinalText;
         public string? ResultError;
@@ -117,6 +117,10 @@ public sealed class ClaudeCodeNativeLaneRunner(
         var hooksSupported = !confined && !turn.PlanMode && turn.GoalMailbox is not null && turn.GoalId is not null
             && ClaudeGoalAttentionHooks.CanLaunchHelper(mcp) && await ClaudeGoalAttentionHooks.IsSupportedAsync(executable, ct).ConfigureAwait(false)
             && await ClaudeGoalAttentionHooks.IsHelperSupportedAsync(mcp, ct).ConfigureAwait(false);
+        // Same-process bridge evidence for this launch's own MCP calls; without it, every bridge
+        // tool error defaults to "dispatched, not locally completed" and a goal can never resolve
+        // the receipt from already-available host proof.
+        using var hostReceiptScope = NativeHostReceiptJournal.Begin(turn.ConversationId, turn.HostToolBridgeCapability);
         Attempt attempt;
         while (true)
         {
@@ -148,7 +152,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
             if (attempt.InitialDelivery is { } initial) prompt += "\n\n" + initial.ContextText;
             var channel = Channel.CreateUnbounded<TurnEvent>(new UnboundedChannelOptions { SingleReader = true });
             using var attemptLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var pump = Task.Run(() => PumpAsync(psi, prompt, turn.ConversationId, attempt, turnId, turn.Lane.Model, channel.Writer, attention, turn.GoalMailbox, attemptLifetime.Token), CancellationToken.None);
+            var pump = Task.Run(() => PumpAsync(psi, prompt, turn.ConversationId, turn.HostToolBridgeCapability, attempt, turnId, turn.Lane.Model, channel.Writer, attention, turn.GoalMailbox, attemptLifetime.Token), CancellationToken.None);
 
             // yield return cannot sit inside a try/catch, so cancellation is handled around the read only.
             var readerCompleted = false;
@@ -197,7 +201,9 @@ public sealed class ClaudeCodeNativeLaneRunner(
             }
 
             // A resume id the CLI no longer knows (pruned session, reinstall) fails without a result event.
-            if (attempt.FinalText is null && resumeId is not null && attempt.NewSessionId is null && !retried && !attempt.Transcript.Any(m => m.Parts.OfType<ToolUsePart>().Any()))
+            if (attempt.FinalText is null && resumeId is not null && attempt.NewSessionId is null && !retried
+                && attempt.FailureCategory is null && ClassifyText(attempt.ResultError) is null
+                && !attempt.Transcript.Any(m => m.Parts.OfType<ToolUsePart>().Any()))
             {
                 logger.LogInformation("Claude Code did not resume session {Session} for {Conversation}; starting a fresh session.", resumeId, turn.ConversationId);
                 await NativeLaneSupport.WriteStateAsync(conversations, logger, turn.ConversationId, SessionStateKey, "", ct).ConfigureAwait(false);
@@ -233,7 +239,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
         }
     }
 
-    private async Task PumpAsync(ProcessStartInfo psi, string prompt, string conversationId, Attempt attempt, string turnId, string model, ChannelWriter<TurnEvent> writer,
+    private async Task PumpAsync(ProcessStartInfo psi, string prompt, string conversationId, string? hostToolBridgeCapability, Attempt attempt, string turnId, string model, ChannelWriter<TurnEvent> writer,
         ClaudeGoalAttentionHooks? attention, IGoalMailbox? mailbox, CancellationToken ct)
     {
         IChildProcess? process = null;
@@ -272,7 +278,8 @@ public sealed class ClaudeCodeNativeLaneRunner(
                 catch (JsonException) { evt = null; }
                 if (evt is null) { logger.LogDebug("Claude Code emitted a non-JSON line: {Line}", NativeLaneSupport.Truncate(line, 200)); continue; }
 
-                if (!attempt.InitialAdmitted && attempt.InitialDelivery is { } initial && IsPromptAdmission(evt))
+                if (!attempt.InitialAdmitted && attempt.InitialDelivery is { } initial
+                    && IsPromptAdmission(evt, NativeLaneSupport.LastAssistantText(attempt.Transcript)))
                 {
                     attempt.InitialAdmitted = true;
                     await GoalMailboxBoundary.TryRecordAsync(mailbox!, initial, GoalDeliveryState.Delivered,
@@ -298,7 +305,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
                         HandleAssistant(evt, turnId, pendingEvents.Writer, attempt.Transcript, attempt.ToolNames);
                         break;
                     case "user":
-                        HandleToolResults(evt, turnId, pendingEvents.Writer, attempt.Transcript, attempt.ToolNames);
+                        HandleToolResults(evt, turnId, pendingEvents.Writer, attempt.Transcript, attempt.ToolNames, conversationId, hostToolBridgeCapability);
                         break;
                     case "result":
                         if ((string?)evt["session_id"] is { Length: > 0 } rs && attempt.NewSessionId is null)
@@ -312,10 +319,10 @@ public sealed class ClaudeCodeNativeLaneRunner(
                                 (decimal?)evt["total_cost_usd"]));
                         var isError = (bool?)evt["is_error"] ?? false;
                         var subtype = (string?)evt["subtype"] ?? "";
-                        var text = (string?)evt["result"];
-                        if (!isError && subtype == "success")
+                        var text = (string?)evt["result"] ?? NativeLaneSupport.LastAssistantText(attempt.Transcript);
+                        if (!isError && subtype == "success" && !ProviderAccessFailure.IsSubscriptionDenied(text))
                         {
-                            attempt.FinalText = text ?? NativeLaneSupport.LastAssistantText(attempt.Transcript) ?? "";
+                            attempt.FinalText = text ?? "";
                         }
                         else
                         {
@@ -366,20 +373,24 @@ public sealed class ClaudeCodeNativeLaneRunner(
         }
     }
 
-    internal static bool IsPromptAdmission(JsonObject evt)
+    internal static bool IsPromptAdmission(JsonObject evt, string? lastAssistantText = null)
     {
         // Claude can emit an assistant-shaped synthetic error without admitting a model turn.
         if ((bool?)evt["is_api_error_message"] == true || evt["error"] is not null) return false;
+        if (ProviderAccessFailure.IsSubscriptionDenied((string?)evt["result"]) ||
+            evt["message"]?["content"] is JsonArray blocks && blocks.OfType<JsonObject>()
+                .Any(b => (string?)b["type"] == "text" && ProviderAccessFailure.IsSubscriptionDenied((string?)b["text"]))) return false;
         return (string?)evt["type"] switch
         {
             "assistant" => evt["message"]?["content"] is JsonArray { Count: > 0 },
             "user" => evt["message"]?["content"] is JsonArray content && content.OfType<JsonObject>().Any(b => (string?)b["type"] == "tool_result"),
-            "result" => (bool?)evt["is_error"] != true && (string?)evt["subtype"] == "success",
+            "result" => (bool?)evt["is_error"] != true && (string?)evt["subtype"] == "success"
+                && !ProviderAccessFailure.IsSubscriptionDenied((string?)evt["result"] ?? lastAssistantText),
             _ => false,
         };
     }
 
-    internal static void HandleAssistant(JsonObject evt, string turnId, ChannelWriter<TurnEvent> writer, List<ChatMessage> transcript, Dictionary<string, (string Name, DateTime Started)> toolNames)
+    internal static void HandleAssistant(JsonObject evt, string turnId, ChannelWriter<TurnEvent> writer, List<ChatMessage> transcript, Dictionary<string, (string Name, DateTime Started, JsonObject? Input)> toolNames)
     {
         if (evt["message"] is not JsonObject message || message["content"] is not JsonArray content) return;
         var parts = new List<ChatContentPart>();
@@ -402,7 +413,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
                     var id = (string?)block["id"] ?? Guid.NewGuid().ToString("N");
                     var name = (string?)block["name"] ?? "tool";
                     var input = block["input"]?.DeepClone() as JsonObject ?? new JsonObject();
-                    toolNames[id] = (name, DateTime.UtcNow);
+                    toolNames[id] = (name, DateTime.UtcNow, input.DeepClone() as JsonObject ?? new JsonObject());
                     parts.Add(new ToolUsePart(id, name, input));
                     writer.TryWrite(new ToolCallStarted(turnId, id, name, input.DeepClone() as JsonObject ?? new JsonObject()) { SideEffect = NativeToolSideEffects.Claude(name) });
                     break;
@@ -411,7 +422,8 @@ public sealed class ClaudeCodeNativeLaneRunner(
         if (parts.Count > 0) transcript.Add(new ChatMessage(ChatRole.Assistant, parts));
     }
 
-    internal static void HandleToolResults(JsonObject evt, string turnId, ChannelWriter<TurnEvent> writer, List<ChatMessage> transcript, Dictionary<string, (string Name, DateTime Started)> toolNames)
+    internal static void HandleToolResults(JsonObject evt, string turnId, ChannelWriter<TurnEvent> writer, List<ChatMessage> transcript,
+        Dictionary<string, (string Name, DateTime Started, JsonObject? Input)> toolNames, string? conversationId = null, string? hostToolBridgeCapability = null)
     {
         if (evt["message"] is not JsonObject message || message["content"] is not JsonArray content) return;
         var parts = new List<ChatContentPart>();
@@ -421,9 +433,25 @@ public sealed class ClaudeCodeNativeLaneRunner(
             var id = (string?)block["tool_use_id"] ?? "";
             var isError = (bool?)block["is_error"] ?? false;
             var result = NativeLaneSupport.FlattenContent(block["content"]);
-            var (name, startedAt) = toolNames.TryGetValue(id, out var known) ? known : ("tool", DateTime.UtcNow);
+            var (name, startedAt, input) = toolNames.TryGetValue(id, out var known) ? known : ("tool", DateTime.UtcNow, null);
             parts.Add(new ToolResultPart(id, result, isError));
-            writer.TryWrite(new ToolCallCompleted(turnId, id, name, result, isError, DateTime.UtcNow - startedAt) { SideEffect = NativeToolSideEffects.Claude(name) });
+            // The MCP bridge records dispatch/local-completion evidence for its own tool calls by exact
+            // arguments and result bytes. Only this own-process journal lookup may supply that evidence;
+            // a tool outside the bridge, or one the journal cannot match, keeps the classifier's guess.
+            NativeHostReceiptJournal.Evidence? hostEvidence = null;
+            if (input is not null && name.StartsWith(NativeToolSideEffects.ClaudeBridgePrefix, StringComparison.Ordinal))
+            {
+                var bridgeTool = name[NativeToolSideEffects.ClaudeBridgePrefix.Length..];
+                var rawResult = new JsonObject { ["content"] = block["content"]?.DeepClone(), ["isError"] = isError };
+                NativeHostReceiptJournal.TryTake(conversationId, hostToolBridgeCapability, bridgeTool, input, rawResult, out hostEvidence, isError);
+            }
+            writer.TryWrite(new ToolCallCompleted(turnId, id, name, result, isError, DateTime.UtcNow - startedAt)
+            {
+                SideEffect = hostEvidence?.SideEffect ?? NativeToolSideEffects.Claude(name),
+                WasDispatched = hostEvidence?.WasDispatched ?? true,
+                LocalProcessCompleted = hostEvidence?.LocalProcessCompleted ?? false,
+                WorkspaceChangeObserved = hostEvidence?.WorkspaceChangeObserved ?? false,
+            });
         }
         if (parts.Count > 0) transcript.Add(new ChatMessage(ChatRole.Tool, parts));
     }

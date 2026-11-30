@@ -147,7 +147,7 @@ public sealed class HarnessLearningHostedService(IServiceScopeFactory scopes, IL
 }
 
 /// <summary>Tool invocation resolves the current profile instead of capturing a startup profile or scoped router.</summary>
-public sealed class HarnessPreparationToolRegistration(IServiceScopeFactory scopes, ICapabilityCatalog catalog) : IHostedService
+public sealed class HarnessPreparationToolRegistration(IServiceScopeFactory scopes, ICapabilityCatalog catalog) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken ct)
     {

@@ -62,8 +62,8 @@ internal static class MissionProcessSandbox
             .Select(directory => Path.Combine(directory, "dotnet")).FirstOrDefault(File.Exists);
         var dotnetRoot = dotnetExecutable is null ? null : Path.GetDirectoryName(SandboxPathResolver.ResolvePhysicalPath(dotnetExecutable));
         var runtimeRoot = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()).Parent?.Parent?.Parent?.FullName;
-        if (runtimeRoot is not null && Directory.Exists(Path.Combine(runtimeRoot, "host", "fxr"))) dotnetRoot = runtimeRoot;
-        else if (dotnetRoot is not null && Directory.Exists(Path.Combine(dotnetRoot, "..", "libexec", "host", "fxr")))
+        if (dotnetRoot is null && runtimeRoot is not null && Directory.Exists(Path.Combine(runtimeRoot, "host", "fxr"))) dotnetRoot = runtimeRoot;
+        if (dotnetRoot is not null && Directory.Exists(Path.Combine(dotnetRoot, "..", "libexec", "host", "fxr")))
             dotnetRoot = SandboxPathResolver.ResolvePhysicalPath(Path.Combine(dotnetRoot, "..", "libexec"));
         void Rule(string operation, string path, bool directory, bool allow = true)
         {

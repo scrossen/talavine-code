@@ -35,6 +35,9 @@ public sealed class SystemLocalPortListenerSource : ILocalPortListenerSource
 
     public IReadOnlyList<IPEndPoint>? GetListeners(int port)
     {
+        if (OperatingSystem.IsWindows())
+            return GetListenerOwners(port)?.Select(owner => owner.Endpoint).Distinct().ToArray();
+
         try
         {
             return IPGlobalProperties.GetIPGlobalProperties()

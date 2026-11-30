@@ -19,7 +19,15 @@ public sealed record GoalRepairLink(Guid GoalId, long GoalVersion, string Intent
     {
         var payload = goal.ExecutorPayloadJson is null ? null : JsonNode.Parse(goal.ExecutorPayloadJson)?.AsObject();
         payload?.Remove(nameof(CodingGoalPayload.RepairContinuation));
-        if (ignoreUserControl) payload?.Remove(nameof(CodingGoalPayload.LastUserControl));
+        payload?.Remove(nameof(CodingGoalPayload.RepairBlocker));
+        payload?.Remove(nameof(CodingGoalPayload.RepairObservationAfterAttempt));
+        if (ignoreUserControl)
+        {
+            payload?.Remove(nameof(CodingGoalPayload.LastUserControl));
+            // Ordinary Resume removes even a null shutdown marker. This operational field must
+            // not split one root defect into new backlog identities; strict resume proof still includes it.
+            payload?.Remove(nameof(CodingGoalPayload.HostSuspension));
+        }
         return Digest(JsonSerializer.Serialize(new { goal.ObjectiveText, goal.Authority, goal.ExecutorKey,
             goal.ConversationId, ExecutorPayloadJson = payload?.ToJsonString(), goal.Provider, goal.Model }));
     }

@@ -14,7 +14,7 @@ namespace SwarmCore.Coding.Agents;
 /// one continuation turn, so a parent can start background work, finish its turn, and pick the results up later.
 /// Ownership is always the trusted current conversation; an agent can see and steer only the agents it started.
 /// </summary>
-public sealed class AgentTeam : IAsyncDisposable, IDisposable
+public sealed partial class AgentTeam : IAsyncDisposable, IDisposable
 {
     private static readonly ConcurrentDictionary<string, byte> LiveInstances = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AgentRecord> _records = new(StringComparer.Ordinal);
@@ -23,6 +23,8 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     private readonly Func<AgentTeamOptions> _options;
     private readonly ILogger _logger;
     private readonly TimeProvider _time;
+    private readonly RuntimeWorkAdmission? _work;
+    private int _reportedWorking;
     private readonly string _instance;
     private readonly SemaphoreSlim _init = new(1, 1);
     // Starting an agent's turn belongs to the team, not to the tool call or turn end that happened to trigger the pump.
@@ -33,20 +35,21 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     private IAgentTeamHost? _host;
 
     public AgentTeam(IAgentTeamStore store, IOptionsMonitor<AgentTeamOptions> options, ILogger<AgentTeam>? logger = null, TimeProvider? time = null,
-        IAgentDefinitionSource? definitions = null)
-        : this(store, () => options.CurrentValue, logger, time, definitions)
+        IAgentDefinitionSource? definitions = null, RuntimeWorkAdmission? work = null)
+        : this(store, () => options.CurrentValue, logger, time, definitions, work)
     {
     }
 
     /// <summary>For hosts that build one team outside a service provider (shared across workspaces).</summary>
     public AgentTeam(IAgentTeamStore store, Func<AgentTeamOptions> options, ILogger<AgentTeam>? logger = null, TimeProvider? time = null,
-        IAgentDefinitionSource? definitions = null)
+        IAgentDefinitionSource? definitions = null, RuntimeWorkAdmission? work = null)
     {
         _store = store;
         _options = options;
         Definitions = definitions;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
         _time = time ?? TimeProvider.System;
+        _work = work;
         using var self = Process.GetCurrentProcess();
         _instance = $"{Environment.ProcessId}:{self.StartTime.ToUniversalTime().Ticks}:{Guid.NewGuid():N}";
         LiveInstances[_instance] = 0;
@@ -80,7 +83,11 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     /// <summary>Binds the host that runs agent conversations. A host rebinds when its workspace changes.</summary>
     public void AttachHost(IAgentTeamHost? host)
     {
-        lock (_gate) _host = host;
+        lock (_gate)
+        {
+            _host = host;
+            if (host is not null && _maintenance is null) _maintenance = Task.Run(MaintainAsync);
+        }
     }
 
     /// <summary>Unbinds <paramref name="host"/> if it is still the bound host (a newer workspace may already have replaced it).</summary>
@@ -145,10 +152,13 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
                                 Error = "Talavine Code stopped while this agent was working. Send it a message to continue.",
                                 ResultDelivered = false,
                             };
-                            SaveUnlocked(current);
                         }
                     }
+                    if (current.Handoff is { State: AgentHandoffState.Dispatching } handoff && current.Owner == _instance)
+                        current = current with { ResultDelivered = false, Handoff = handoff with
+                        { State = AgentHandoffState.Uncertain, Reason = "Host stopped before delivery confirmation." } };
                     _records[current.Id] = current;
+                    if (current != record) SaveUnlocked(current);
                 }
                 _loaded = true;
             }
@@ -160,12 +170,12 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     /// <summary>Every agent, newest first (dashboards).</summary>
     public IReadOnlyList<AgentRecord> Snapshot()
     {
-        lock (_gate) return _records.Values.OrderByDescending(r => r.CreatedUtc).ToList();
+        lock (_gate) return _records.Values.OrderByDescending(r => r.CreatedUtc).Select(ProjectStatus).ToList();
     }
 
     public AgentRecord? Get(string id)
     {
-        lock (_gate) return _records.GetValueOrDefault(id);
+        lock (_gate) return _records.TryGetValue(id, out var record) ? ProjectStatus(record) : null;
     }
 
     /// <summary>True when the conversation is an agent's (not a person's session).</summary>
@@ -179,13 +189,19 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
         get { lock (_gate) return _records.Values.Count(r => r.State == AgentState.Running); }
     }
 
+    /// <summary>Queued agents also own unfinished work, even before a runner is admitted.</summary>
+    public int WorkingCount
+    {
+        get { lock (_gate) return _records.Values.Count(r => r.State is AgentState.Queued or AgentState.Running); }
+    }
+
     /// <summary>The agents a conversation started, newest first.</summary>
     public IReadOnlyList<AgentRecord> Children(string parentId, bool includeDelivered = true)
     {
         lock (_gate)
             return _records.Values
                 .Where(r => r.ParentId == parentId && (includeDelivered || !(r.IsTerminal && r.ResultDelivered)))
-                .OrderByDescending(r => r.CreatedUtc).ToList();
+                .OrderByDescending(r => r.CreatedUtc).Select(ProjectStatus).ToList();
     }
 
     /// <summary>True while the agent or any agent below it is queued or running.</summary>
@@ -197,6 +213,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     /// <summary>Starts an agent for <paramref name="parentId"/>; returns immediately with the record.</summary>
     public async Task<AgentRecord> SpawnAsync(string parentId, AgentSpawnRequest request, CancellationToken ct = default)
     {
+        using var admission = _work is null ? null : await _work.EnterAsync(ct).ConfigureAwait(false);
         await InitializeAsync(ct).ConfigureAwait(false);
         ArgumentNullException.ThrowIfNull(request);
         if (!AgentIds.IsValid(parentId)) throw new InvalidOperationException("Agents can be started only from a conversation turn.");
@@ -263,6 +280,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     /// <summary>Sends a follow-up to one of the owner's agents; a finished agent starts a new turn.</summary>
     public async Task<AgentRecord> SendAsync(string ownerId, string agentId, string message, CancellationToken ct = default)
     {
+        using var admission = _work is null ? null : await _work.EnterAsync(ct).ConfigureAwait(false);
         await InitializeAsync(ct).ConfigureAwait(false);
         var text = Bound(message, 32_000) ?? throw new ArgumentException("Write the message to send.");
         var host = RequireHost();
@@ -274,7 +292,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
             running = record.State == AgentState.Running;
             if (!running)
             {
-                record = record with { State = AgentState.Queued, Pending = [.. record.Pending, text], Error = null, UpdatedUtc = Now, ResultDelivered = false };
+                record = record with { State = AgentState.Queued, Pending = [.. record.Pending, text], Error = null, UpdatedUtc = Now, ResultDelivered = false, Handoff = null, RuntimeObservation = null };
                 _records[agentId] = record;
                 SaveUnlocked(record);
             }
@@ -448,7 +466,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
             record = record with
             {
                 State = AgentState.Running, Turns = record.Turns + 1, StartedUtc = Now, FinishedUtc = null, UpdatedUtc = Now,
-                Activity = "Working", Error = null, ResultDelivered = false,
+                Activity = "Working", Error = null, ResultDelivered = false, Handoff = null, RuntimeObservation = null,
             };
             _records[conversationId] = record;
             SaveUnlocked(record);
@@ -496,7 +514,8 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
                     State = state, Result = result, Error = state == AgentState.Idle ? null : outcome.Error ?? (outcome.Cancelled ? "Stopped." : null),
                     Activity = state == AgentState.Running ? "Working" : null, FinishedUtc = state == AgentState.Running ? null : Now,
                     Turns = state == AgentState.Running ? record.Turns + 1 : record.Turns, UpdatedUtc = Now, ToolCalls = Math.Max(record.ToolCalls, outcome.ToolCalls),
-                    ResultDelivered = false, Worktree = inspected ?? record.Worktree,
+                    ResultDelivered = false, Worktree = inspected ?? record.Worktree, RuntimeObservation = null,
+                    Handoff = state == AgentState.Running ? null : new AgentHandoff(Guid.NewGuid().ToString("N")),
                 };
                 _records[conversationId] = record;
                 SaveUnlocked(record);
@@ -534,7 +553,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
                 next = queued with
                 {
                     State = AgentState.Running, Pending = queued.Pending.Skip(1).ToList(), Turns = queued.Turns + 1,
-                    StartedUtc = Now, FinishedUtc = null, UpdatedUtc = Now, Activity = "Starting", ResultDelivered = false,
+                    StartedUtc = Now, FinishedUtc = null, UpdatedUtc = Now, Activity = "Starting", ResultDelivered = false, Handoff = null, RuntimeObservation = null,
                 };
                 _records[next.Id] = next;
                 SaveUnlocked(next);
@@ -591,53 +610,6 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>Hands settled, undelivered results to an idle conversation once nothing it started is still working.</summary>
-    private async Task TryHandBackAsync(string conversationId, CancellationToken ct)
-    {
-        IAgentTeamHost? host;
-        List<AgentRecord> ready;
-        // The host answers IsBusy from its own runner state (and its own locks): asked outside _gate, like every other
-        // host call, so a host that calls back into the team can never deadlock against it.
-        lock (_gate) host = _host;
-        if (host is null || host.IsBusy(conversationId)) return;
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_host, host)) return;
-            // The parent is an agent that was stopped or failed: nothing to continue.
-            if (_records.TryGetValue(conversationId, out var self) && self.State is AgentState.Cancelled or AgentState.Queued) return;
-            // Independent follow-up work is the person's to review: it neither holds back nor joins the hand-back.
-            var children = _records.Values.Where(r => r.ParentId == conversationId && r.Owner == _instance && !r.Independent).ToList();
-            if (children.Count == 0 || children.Any(c => IsActiveUnlocked(c.Id, 0))) return;
-            ready = children.Where(c => c.IsTerminal && !c.ResultDelivered && c.State != AgentState.Cancelled).OrderBy(c => c.CreatedUtc).ToList();
-            if (ready.Count == 0) return;
-            foreach (var child in ready)
-            {
-                var delivered = _records[child.Id] with { ResultDelivered = true };
-                _records[child.Id] = delivered;
-                SaveUnlocked(delivered);
-            }
-        }
-        Notify();
-        bool ok;
-        try { ok = await host.DeliverAsync(conversationId, AgentTeamPrompts.HandBack(ready), ct).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning("Could not hand agent results back to {Conversation} ({Error}).", conversationId, ex.GetType().Name);
-            ok = false;
-        }
-        if (ok) return;
-        // Not delivered: leave the results for agents.wait / agents.list or the next idle moment.
-        lock (_gate)
-            foreach (var child in ready)
-                if (_records.TryGetValue(child.Id, out var current))
-                {
-                    current = current with { ResultDelivered = false };
-                    _records[child.Id] = current;
-                    SaveUnlocked(current);
-                }
-        Notify();
-    }
-
     private IReadOnlyList<AgentRecord> MarkDelivered(IReadOnlyList<string> ids)
     {
         var result = new List<AgentRecord>();
@@ -647,11 +619,11 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
                 if (!_records.TryGetValue(id, out var record)) continue;
                 if (record.IsTerminal && !record.ResultDelivered && !IsActiveUnlocked(id, 0) && record.Owner == _instance)
                 {
-                    record = record with { ResultDelivered = true };
+                    record = record with { ResultDelivered = true, Handoff = record.Handoff is { } h ? h with { State = AgentHandoffState.Collected } : null };
                     _records[id] = record;
                     SaveUnlocked(record);
                 }
-                result.Add(record);
+                result.Add(ProjectStatus(record));
             }
         Notify();
         return result;
@@ -704,6 +676,8 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
 
     private void Notify()
     {
+        var working = WorkingCount;
+        if (Interlocked.Exchange(ref _reportedWorking, working) != working) _work?.NotifyActivity();
         TaskCompletionSource signal;
         List<AgentRecord>? settled = null;
         lock (_gate)
@@ -718,6 +692,7 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
         if (settled is not null && AgentSettled is { } handlers)
             _ = RaiseSettledAsync(handlers, settled);
     }
+
 
     // Settlement handlers run off the caller's path (they may run hook processes); each failure is logged, never thrown.
     private async Task RaiseSettledAsync(Func<AgentRecord, Task> handlers, List<AgentRecord> settled)
@@ -770,6 +745,8 @@ public sealed class AgentTeam : IAsyncDisposable, IDisposable
     {
         if (!LiveInstances.TryRemove(_instance, out _)) return;
         _lifetime.Cancel();
+        if (_maintenance is not null)
+            try { await _maintenance.ConfigureAwait(false); } catch (OperationCanceledException) { }
         try { await FlushAsync().ConfigureAwait(false); } catch { /* logged per save */ }
     }
 

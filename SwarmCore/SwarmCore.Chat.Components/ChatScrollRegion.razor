@@ -54,7 +54,7 @@
             StateHasChanged();
         }
 
-        await ChatJs.InvokeVoidAsync(JS, "scrollToBottom", _element, false);
+        await ChatJs.InvokeVoidAsync(JS, "scrollToBottom", _element, force);
     }
 
     protected override async Task OnAfterRenderAsync(bool firstRender)

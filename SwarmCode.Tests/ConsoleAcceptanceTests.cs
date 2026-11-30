@@ -116,4 +116,23 @@ public sealed class ConsoleAcceptanceTests
         Assert.Equal(TurnOutcome.Errored, await runner.RunAsync("conversation", "task", null, default));
         Assert.Empty(stdout.ToString());
     }
+
+    [Fact]
+    public void Plain_command_and_structured_report_output_keep_their_distinct_meanings()
+    {
+        using var stdout = new StringWriter();
+        using var diagnostics = new StringWriter();
+        var renderer = new ConsoleRenderer(new() { Quiet = true }, stdout, diagnostics);
+        var at = new DateTimeOffset(2026, 11, 22, 12, 0, 0, TimeSpan.Zero);
+        var report = new CodingTestEvidence(Guid.NewGuid(), CodingTestReportKind.JUnit, CodingTestRunStatus.NoTests,
+            "The report contained no test cases.", at, at.AddSeconds(1)) { Counts = new(0, 0, 0, 0, 0, 0) };
+        renderer.Render(new CodingAcceptanceEvaluated("job", new(CodingAcceptanceStatus.Failed, "Recorded checks.",
+            [new("Build", true, 0, false, ""), new("Tests", false, 0, false, "") { TestEvidence = report }])));
+
+        Assert.Empty(stdout.ToString());
+        Assert.Contains("Build: command check passed · exit 0", diagnostics.ToString());
+        Assert.Contains("Tests: no tests discovered · exit 0", diagnostics.ToString());
+        Assert.Contains("0 total · 0 executed · 0 passed · 0 failed · 0 errors · 0 skipped", diagnostics.ToString());
+        Assert.DoesNotContain("tests passed", diagnostics.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
 }

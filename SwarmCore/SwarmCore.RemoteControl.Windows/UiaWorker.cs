@@ -9,7 +9,6 @@ namespace SwarmCore.RemoteControl.Windows;
 /// the caller's apartment never matters, and UIA never runs on an STA thread that could need to pump our own
 /// windows while blocked in a cross-process call. Exceptions reach the caller unchanged (original stack kept).
 /// </summary>
-[SupportedOSPlatform("windows")]
 internal sealed class UiaWorker : IDisposable
 {
     private readonly BlockingCollection<Action> queue = new();
@@ -19,7 +18,7 @@ internal sealed class UiaWorker : IDisposable
     public UiaWorker(string name)
     {
         thread = new Thread(Run) { IsBackground = true, Name = name };
-        thread.SetApartmentState(ApartmentState.MTA);
+        if (OperatingSystem.IsWindows()) thread.SetApartmentState(ApartmentState.MTA);
         thread.Start();
     }
 

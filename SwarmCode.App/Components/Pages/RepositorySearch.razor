@@ -1,0 +1,232 @@
+@page "/repository/search"
+@implements IDisposable
+@using Microsoft.AspNetCore.Components
+@using SwarmCode.Hosting
+@using SwarmCore.Coding.Ide
+@using SwarmCore.Coding.RepositorySearch
+@inject AppState State
+@inject IdeIntegration Ide
+
+<PageTitle>Search repository files - @DesktopHost.ApplicationTitle</PageTitle>
+<div class="sc-page">
+    <header class="sc-topbar">
+        <div>
+            <h1 class="sc-topbar__title">Search repository files</h1>
+            @if (_selection is { } selected)
+            {
+                <p class="sc-topbar__copy" title="@selected.Workspace.FullRoot">@selected.Label · @AppNavigation.FolderName(selected.Workspace.FullRoot)</p>
+            }
+        </div>
+        @if (TaskId is not null)
+        {
+            <a class="sc-btn" href="@AppNavigation.SessionUrl(TaskId)">Back to task</a>
+        }
+    </header>
+    @if (_selection is not null)
+    {
+        <div class="sc-row" role="group" aria-label="Repository search mode">
+            <button type="button" class="sc-btn" aria-pressed="@(_symbolMode ? "false" : "true")" @onclick="ShowFilesAsync">Files</button>
+            <button type="button" class="sc-btn" aria-pressed="@(_symbolMode ? "true" : "false")" @onclick="ShowSymbols">C# symbols</button>
+        </div>
+    }
+    @if (_symbolMode && _selection is { } symbolSelection)
+    {
+        <RepositorySymbols @key="symbolSelection" Search="_search" Selection="symbolSelection" />
+    }
+    else
+    {
+    <section class="sc-card" aria-label="Repository file search">
+        @if (_selection is not null)
+        {
+            <form class="sc-history__controls" @onsubmit="SearchAsync" @onsubmit:preventDefault="true">
+                <input type="search" class="sc-input" aria-label="File name or path" placeholder="File name or path" @bind="_query" @bind:event="oninput" maxlength="@RepositoryFileIndex.MaxQueryLength" />
+                <select class="sc-select" aria-label="File name matching" @bind="_match">
+                    <option value="Fuzzy">Fuzzy</option>
+                    <option value="Exact">Exact text</option>
+                </select>
+                <button type="submit" class="sc-btn sc-btn--primary">Search</button>
+                <button type="button" class="sc-btn" @onclick="RefreshAsync">Refresh index</button>
+                @if (_operation is not null)
+                {
+                    <button type="button" class="sc-btn" @onclick="Cancel">Cancel</button>
+                }
+            </form>
+        }
+        @if (_operation is not null) { <p class="sc-muted" role="status">@_progress</p> }
+        @if (_error is not null) { <p class="sc-notice sc-notice--error" role="alert">@_error</p> }
+        @if (_result is { } result)
+        {
+            <div class="sc-row" aria-label="Search source and freshness">
+                <span class="sc-muted" title="@result.Source.WorkingRoot">@(result.Source.Branch?.Replace("refs/heads/", "", StringComparison.Ordinal) ?? "Detached HEAD")</span>
+                @if (result.Source.Commit is { } commit) { <code title="@commit">@commit[..Math.Min(10, commit.Length)]</code> }
+                @if (result.RefreshedAt is { } refreshed) { <span class="sc-muted">Index refreshed @AppNavigation.FullTime(refreshed.UtcDateTime) · @result.IndexedCount files</span> }
+                @if (result.MatchesCheckedAt is { } checkedAt) { <span class="sc-muted" title="@AppNavigation.FullTime(checkedAt.UtcDateTime)">Matches checked @checkedAt.ToLocalTime().ToString("T")</span> }
+            </div>
+            @if (result.Message is { } message) { <p class="sc-notice sc-notice--info" role="status">@message</p> }
+            @if (result.State != RepositoryIndexState.NeedsRefresh && result.Matches.Count == 0) { <p>No indexed files match this search.</p> }
+            @if (result.Matches.Count > 0)
+            {
+                <ul class="sc-list" aria-label="Matching files">
+                    @foreach (var file in result.Matches)
+                    {
+                        <li class="sc-list__row" @key="file.RelativePath">
+                            <span class="sc-grow sc-popover__path" title="@file.RelativePath">@file.RelativePath</span>
+                            <button type="button" class="sc-btn sc-btn--sm" aria-label="@($"Open {file.RelativePath} in editor")" @onclick="() => OpenAsync(result, file)">Open</button>
+                        </li>
+                    }
+                </ul>
+                @if (result.MoreMatches) { <p class="sc-muted">Showing the first @result.Matches.Count matches. Narrow the search to see others.</p> }
+            }
+            @if (result.Exclusions.Count > 0)
+            {
+                <details>
+                    <summary>Excluded at refresh</summary>
+                    <ul class="sc-list" aria-label="Files excluded from the index">
+                        @foreach (var exclusion in result.Exclusions)
+                        {
+                            <li>
+                                <span>@ExclusionLabel(exclusion.Reason) · @exclusion.Count</span>
+                                @foreach (var example in exclusion.Examples)
+                                {
+                                    <code class="sc-popover__path" title="@example">@example</code>
+                                }
+                            </li>
+                        }
+                    </ul>
+                </details>
+            }
+        }
+    </section>
+    }
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "task")] public string? TaskId { get; set; }
+    private RepositoryFileSearch _search = default!;
+    private RepositorySearchSelection? _selection;
+    private RepositoryFileSearchResult? _result;
+    private CancellationTokenSource? _operation;
+    private string? _identityTask, _identityProject, _error, _progress;
+    private string _query = "";
+    private RepositoryFileMatch _match = RepositoryFileMatch.Fuzzy;
+    private bool _loaded, _disposed, _symbolMode;
+
+    private string? ProjectRoot => State.HasProject ? State.RepositoryRoot : null;
+
+    protected override void OnInitialized()
+    {
+        _search = new(State.Paths, State.Sessions, State.WorkspaceOverridesForSessions);
+        State.Changed += OnWorkspaceChanged;
+    }
+
+    protected override Task OnParametersSetAsync() => SelectAsync();
+
+    private void OnWorkspaceChanged()
+    {
+        if (TaskId is null && ProjectRoot != _identityProject) _ = InvokeAsync(async () => { await SelectAsync(); StateHasChanged(); });
+    }
+
+    private Task SelectAsync()
+    {
+        var task = TaskId;
+        var project = task is null ? ProjectRoot : null;
+        if (_loaded && task == _identityTask && project == _identityProject) return Task.CompletedTask;
+        _loaded = true;
+        (_identityTask, _identityProject) = (task, project);
+        _selection = null;
+        return RunAsync("Reading the working folder…", async ct =>
+        {
+            var selected = await _search.SelectAsync(project, task, ct);
+            if (ct.IsCancellationRequested) return;
+            _selection = selected;
+            if (!_symbolMode) await SearchCoreAsync(selected, ct);
+        });
+    }
+
+    private Task ShowFilesAsync()
+    {
+        if (!_symbolMode) return Task.CompletedTask;
+        _symbolMode = false;
+        return SearchAsync();
+    }
+
+    private void ShowSymbols()
+    {
+        if (_symbolMode) return;
+        Cancel();
+        _symbolMode = true;
+    }
+
+    private Task SearchAsync() => _selection is { } selection
+        ? RunAsync("Checking file matches…", ct => SearchCoreAsync(selection, ct)) : Task.CompletedTask;
+
+    private Task RefreshAsync() => _selection is { } selection ? RunAsync("Refreshing the local file index…", async ct =>
+    {
+        await _search.RefreshAsync(selection, ct);
+        await SearchCoreAsync(selection, ct);
+    }) : Task.CompletedTask;
+
+    private async Task SearchCoreAsync(RepositorySearchSelection selection, CancellationToken ct)
+    {
+        var result = await _search.SearchAsync(selection, _query, _match, ct);
+        if (!ct.IsCancellationRequested) _result = result;
+    }
+
+    private Task OpenAsync(RepositoryFileSearchResult result, RepositoryIndexedFile file)
+        => _selection is { } selection && ReferenceEquals(_result, result) ? RunAsync("Checking the file…", async ct =>
+        {
+            var path = await _search.ValidateOpenAsync(selection, result.Source, file, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!await Ide.OpenAsync(new EditorTarget(path), result.Source.WorkingRoot, ct) && !ct.IsCancellationRequested)
+                _error = "Could not open the file in your editor.";
+        }, keepResults: true) : Task.CompletedTask;
+
+    private async Task RunAsync(string progress, Func<CancellationToken, Task> run, bool keepResults = false)
+    {
+        if (_disposed) return;
+        Cancel();
+        var operation = new CancellationTokenSource();
+        var token = operation.Token;
+        _operation = operation;
+        _progress = progress;
+        _error = null;
+        if (!keepResults) _result = null;
+        try { await run(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                _error = ex.Message;
+                _result = null;
+            }
+        }
+        finally
+        {
+            if (ReferenceEquals(_operation, operation)) _operation = null;
+            operation.Dispose();
+        }
+    }
+
+    private void Cancel() => _operation?.Cancel();
+
+    private static string ExclusionLabel(RepositoryFileExclusion reason) => reason switch
+    {
+        RepositoryFileExclusion.Ignored => "Git ignored files or folders",
+        RepositoryFileExclusion.Generated => "Generated files",
+        RepositoryFileExclusion.Linked => "Filesystem links",
+        RepositoryFileExclusion.Submodule => "Submodules or nested repositories",
+        RepositoryFileExclusion.Binary => "Binary or non-UTF-8 files",
+        RepositoryFileExclusion.TooLarge => "Files over 512 KB",
+        RepositoryFileExclusion.Missing => "Tracked files missing from disk",
+        RepositoryFileExclusion.Limit => "File count or size budget reached",
+        _ => "Unreadable or changed during refresh",
+    };
+
+    public void Dispose()
+    {
+        _disposed = true;
+        State.Changed -= OnWorkspaceChanged;
+        Cancel();
+    }
+}

@@ -1,0 +1,58 @@
+<div class="review-reviewer">
+    <label for="@_laneId">@Title provider</label>
+    <select id="@_laneId" class="@InputClass" value="@Pick?.Lane" @onchange="ChangeLaneAsync">
+        <option value="">Choose provider…</option>
+        @foreach (var lane in Lanes)
+        {
+            <option value="@lane.Name" selected="@(Pick?.Lane == lane.Name)">@lane.Provider (@lane.Name)</option>
+        }
+    </select>
+    @if (Lanes.FirstOrDefault(lane => lane.Name == Pick?.Lane) is { } selected)
+    {
+        var pick = Pick!;
+        var catalog = Catalog?.Lane == pick.Lane ? Catalog : null;
+        <label for="@_modelId">@Title model ID</label>
+        <input id="@_modelId" class="@InputClass" type="text" list="@_modelsId" value="@pick.Model" autocomplete="off" maxlength="256"
+               @oninput="e => ChangeModelAsync(pick, e)" />
+        <datalist id="@_modelsId">
+            @foreach (var model in Models(selected, catalog, pick.Model))
+            {
+                <option value="@model"></option>
+            }
+        </datalist>
+        @if (LoadCatalog.HasDelegate)
+        {
+            <button type="button" class="@ButtonClass" @onclick="() => LoadCatalog.InvokeAsync(pick.Lane)">Look up @Title.ToLowerInvariant() models</button>
+        }
+        @if (catalog?.Notice is { } notice) { <small role="status">@notice</small> }
+    }
+</div>
+
+@code {
+    [Parameter, EditorRequired] public string Title { get; set; } = "";
+    [Parameter] public string ButtonClass { get; set; } = "chat-changes__btn";
+    [Parameter] public string? InputClass { get; set; }
+    [Parameter] public IReadOnlyList<ReviewReviewerLane> Lanes { get; set; } = [];
+    [Parameter] public ReviewReviewerPick? Pick { get; set; }
+    [Parameter] public ReviewReviewerCatalog? Catalog { get; set; }
+    [Parameter] public EventCallback<ReviewReviewerPick?> PickChanged { get; set; }
+    [Parameter] public EventCallback<string> LoadCatalog { get; set; }
+
+    private readonly string _laneId = "review-provider-" + Guid.NewGuid().ToString("N");
+    private readonly string _modelId = "review-model-" + Guid.NewGuid().ToString("N");
+    private readonly string _modelsId = "review-models-" + Guid.NewGuid().ToString("N");
+
+    private Task ChangeLaneAsync(ChangeEventArgs e)
+    {
+        var selected = Lanes.FirstOrDefault(lane => lane.Name == e.Value?.ToString());
+        return PickChanged.InvokeAsync(selected is null ? null : new(selected.Name, selected.Provider, selected.DefaultModel));
+    }
+
+    private Task ChangeModelAsync(ReviewReviewerPick pick, ChangeEventArgs e) => Pick is { } current && current.Lane == pick.Lane && current.Provider == pick.Provider
+        ? PickChanged.InvokeAsync(pick with { Model = e.Value?.ToString() ?? "" }) : Task.CompletedTask;
+
+    private static IEnumerable<string> Models(ReviewReviewerLane lane, ReviewReviewerCatalog? catalog, string model) =>
+        (catalog?.Models ?? []).Prepend(lane.DefaultModel).Where(id => id.Length > 0)
+            .Where(id => id.Contains(model, StringComparison.OrdinalIgnoreCase) || model == lane.DefaultModel)
+            .Distinct(StringComparer.Ordinal).Take(60);
+}

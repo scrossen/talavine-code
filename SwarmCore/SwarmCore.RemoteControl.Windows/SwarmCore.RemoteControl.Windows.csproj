@@ -20,7 +20,7 @@
       reference that requires a -windows target (NETSDK1136), and this adapter uses only the native interfaces.
     -->
     <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
-    <PackageReference Include="System.Drawing.Common" Version="11.0.0-rc.2.26504.105" />
+    <PackageReference Include="System.Drawing.Common" Version="11.0.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\SwarmCore.RemoteControl\SwarmCore.RemoteControl.csproj" />

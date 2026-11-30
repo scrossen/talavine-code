@@ -26,8 +26,18 @@ namespace SwarmCore.LlmRouting.ToolUse;
 /// of the native path.
 /// </para>
 /// </summary>
-public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseContextWindowSource
+public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IInertTextTransport, IToolUseContextWindowSource
 {
+    public bool SupportsInertText(string model) => !OpenAIResponsesContract.IsSelected(_providerName, model)
+        || _chatCompletionsUrl.EndsWith("/chat/completions", StringComparison.Ordinal);
+
+    internal bool HasReviewedChargeBoundary(string provider, string model)
+        => provider.Equals(_providerName, StringComparison.OrdinalIgnoreCase)
+            && !OpenAIResponsesContract.IsSelected(provider, model)
+            && ProviderPacks.ProviderPackCatalog.TryGet(provider, out var pack)
+            && pack?.DirectApi is { ListedPricesBoundCost: true } tariff
+            && tariff.ExecutionEndpoints.Contains(_chatCompletionsUrl, StringComparer.Ordinal);
+
     private readonly string _providerName;
     private readonly string _chatCompletionsUrl;
     private readonly Func<CancellationToken, Task<AuthenticationHeaderValue?>> _authFactory;
@@ -35,6 +45,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
     private readonly ILogger _logger;
     private readonly Func<CancellationToken, Task<LlmCredential>>? _credentialFactory;
     private readonly bool _streamRequiredToolCalls;
+    private readonly bool _preserveReasoning;
+    private readonly long _maxAttempts;
 
     public string ProviderName => _providerName;
 
@@ -59,7 +71,9 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         IHttpClientFactory httpClientFactory,
         ILogger logger,
         Func<CancellationToken, Task<LlmCredential>>? credentialFactory = null,
-        bool streamRequiredToolCalls = true)
+        bool streamRequiredToolCalls = true,
+        int maxRetries = ToolUseHttpRetry.DefaultMaxAttempts - 1,
+        bool preserveReasoning = false)
     {
         _providerName = providerName;
         _chatCompletionsUrl = chatCompletionsUrl;
@@ -68,6 +82,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         _logger = logger;
         _credentialFactory = credentialFactory;
         _streamRequiredToolCalls = streamRequiredToolCalls;
+        _preserveReasoning = preserveReasoning;
+        _maxAttempts = (long)Math.Max(0, maxRetries) + 1;
     }
 
     /// <summary>
@@ -76,13 +92,15 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
     public static OpenAIStyleToolUseProvider ForOpenAI(
         ILlmApiKeyProvider apiKeyProvider,
         IHttpClientFactory httpClientFactory,
-        ILogger logger) =>
+        ILogger logger,
+        int maxRetries = ToolUseHttpRetry.DefaultMaxAttempts - 1) =>
         ForOpenAICompatible(
             providerName: "OpenAI",
             chatCompletionsUrl: "https://api.openai.com/v1/chat/completions",
             apiKeyProvider: apiKeyProvider,
             httpClientFactory: httpClientFactory,
-            logger: logger);
+            logger: logger,
+            maxRetries: maxRetries);
 
     /// <summary>
     /// Factory for any OpenAI-compatible chat-completions endpoint (Grok, DeepSeek,
@@ -96,7 +114,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         ILlmApiKeyProvider apiKeyProvider,
         IHttpClientFactory httpClientFactory,
         ILogger logger,
-        bool streamRequiredToolCalls = true) =>
+        bool streamRequiredToolCalls = true,
+        int maxRetries = ToolUseHttpRetry.DefaultMaxAttempts - 1) =>
         new(
             providerName: providerName,
             chatCompletionsUrl: chatCompletionsUrl,
@@ -112,7 +131,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             httpClientFactory,
             logger,
             _ => apiKeyProvider.GetCredentialAsync(providerName),
-            streamRequiredToolCalls);
+            streamRequiredToolCalls,
+            maxRetries);
 
     /// <summary>
     /// Only the Ollama family serves a runtime-owned window through a native
@@ -140,10 +160,14 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         await EnsureLocalOnlyBoundaryAsync(request, model, ct).ConfigureAwait(false);
 
         if (OpenAIResponsesContract.IsSelected(_providerName, model))
+        {
+            if (request.RequireInertTextTransport && !SupportsInertText(model))
+                throw new NotSupportedException("This route has no reviewed Responses endpoint.");
             return await CreateResponsesProvider().ChatAsync(request, ct).ConfigureAwait(false);
+        }
 
         var nameMap = BuildNameMap(request);
-        using var http = _httpClientFactory.CreateClient();
+        using var http = _httpClientFactory.CreateClient(LlmRouter.HasBoundedPhysicalTransport || request.RequireInertTextTransport ? LlmRouter.TaskBudgetHttpClient : string.Empty);
         // Disable the HttpClient's default 100s timeout — the caller's
         // CancellationToken (tied to the engine's HardTimeout on
         // AgentProfileSnapshot, typically 10 min) is the single source of
@@ -158,7 +182,38 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         using (response)
         {
             var body = await response.Content.ReadAsStringAsync(ct);
-            return ParseResponse(body, model, nameMap, request.Tools, payloadJson);
+            var ambiguous = false;
+            JsonDocument document;
+            try { document = JsonDocument.Parse(body, UniqueFields); }
+            catch (JsonException)
+            {
+                // Keep compatible reply text, but duplicate members cannot certify a model or bill.
+                document = JsonDocument.Parse(body);
+                ambiguous = true;
+            }
+            using (document)
+            {
+                var root = document.RootElement;
+                var objectResponse = !ambiguous && root.ValueKind == JsonValueKind.Object;
+                var wireModel = objectResponse && root.TryGetProperty("model", out var m) && m.ValueKind == JsonValueKind.String
+                    ? ToolUseResponseEvidence.ValidModel(m.GetString()) : null;
+                var counts = objectResponse && root.TryGetProperty("usage", out var u) ? ReadWireUsage(u) : null;
+                if (LlmRouter.HasBoundedPhysicalTransport)
+                    await LlmRouter.RecordPaidWireUsageAsync(wireModel, counts, objectResponse && StandardTier(root)).ConfigureAwait(false);
+                if (request.RequireInertTextTransport)
+                {
+                    if (!objectResponse || !root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() != 1
+                        || choices[0] is not { ValueKind: JsonValueKind.Object } choice || !choice.TryGetProperty("message", out var message)
+                        || message.ValueKind != JsonValueKind.Object || message.TryGetProperty("tool_calls", out var calls) &&
+                            (calls.ValueKind != JsonValueKind.Array || calls.GetArrayLength() != 0) || message.TryGetProperty("function_call", out _)
+                        || !choice.TryGetProperty("finish_reason", out var finish) || finish.ValueKind != JsonValueKind.String
+                        || finish.GetString() is not ("stop" or "content_filter"))
+                        throw new InvalidDataException("The provider did not return a complete tool-free response.");
+                    if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+                        throw new InvalidDataException("The provider returned an error.");
+                }
+                return ParseResponse(root, model, nameMap, request.Tools, payloadJson, wireModel, counts);
+            }
         }
     }
 
@@ -183,8 +238,22 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
     /// some current models), so a low balance refuses every call with HTTP 402
     /// long before an ordinary turn would exhaust it. When the 402 names the
     /// budget the balance still covers and the caller chose no budget of its
-    /// own, the request is sent once more with that budget.
+    /// own, the request may be sent once more with that budget. This consumes the
+    /// same configured retry allowance as transient failures; it never adds an
+    /// extra physical request after that allowance is exhausted.
     /// </summary>
+    internal string PrepareBoundedPayload(SwarmCore.Abstractions.Budgets.TaskModelQuote quote, ChatToolUseRequest request, bool streaming)
+    {
+        var model = request.Options!.OverrideModel!;
+        if (quote.Model != model || !HasReviewedChargeBoundary(quote.Provider, model))
+            throw new SwarmCore.Abstractions.Budgets.MissionBudgetExceededException("The selected model has no reviewed single-generation charge ceiling.");
+        var stream = streaming && !(request.RequireToolCall && request.Tools.Count > 0 && !_streamRequiredToolCalls);
+        var payload = BuildRequestPayload(request, model, stream, BuildNameMap(request), bounded: true);
+        // The reviewed pack prices standard processing. Do not inherit a project default service tier.
+        payload["service_tier"] = "default";
+        return payload.ToJsonString();
+    }
+
     private async Task<(HttpResponseMessage Response, string PayloadJson)> SendAsync(
         HttpClient http,
         ChatToolUseRequest request,
@@ -194,13 +263,20 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         CancellationToken ct)
     {
         int? affordableOutputTokens = null;
+        var retryBudget = new ToolUseHttpRetryBudget(LlmRouter.HasBoundedPhysicalTransport || request.RequireInertTextTransport ? 1 : _maxAttempts);
         while (true)
         {
-            var payloadJson = BuildRequestPayload(request, model, stream, nameMap, affordableOutputTokens).ToJsonString();
+            var payloadJson = LlmRouter.PreparedBudgetPayload ?? BuildRequestPayload(request, model, stream, nameMap, affordableOutputTokens).ToJsonString();
             var response = await ToolUseHttpRetry.SendAsync(http,
-                () => new HttpRequestMessage(HttpMethod.Post, _chatCompletionsUrl) { Content = new StringContent(payloadJson, Encoding.UTF8, "application/json") },
+                () =>
+                {
+                    if (!stream && request.RequireInertTextTransport && request.Options?.RequestControl?.PhysicalRequestBudget is { } budget
+                        && !budget.TryConsume())
+                        throw new InvalidOperationException("The physical inference request limit was reached before submission.");
+                    return new HttpRequestMessage(HttpMethod.Post, _chatCompletionsUrl) { Content = new StringContent(payloadJson, Encoding.UTF8, "application/json") };
+                },
                 stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
-                _logger, _providerName, ct).ConfigureAwait(false);
+                _logger, _providerName, ct, retryBudget).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return (response, payloadJson);
 
             string body;
@@ -211,7 +287,10 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
                 body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             }
 
-            if (affordableOutputTokens is null
+            if (request.RequireInertTextTransport) throw new HttpRequestException($"Text request failed (HTTP {(int)status}).", null, status);
+
+            if (retryBudget.CanAttempt
+                && affordableOutputTokens is null
                 && status == System.Net.HttpStatusCode.PaymentRequired
                 && !HasCallerOutputBudget(request)
                 && TryReadAffordableOutputTokens(body) is { } affordable
@@ -290,7 +369,7 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         }
 
         var nameMap = BuildNameMap(request);
-        using var http = _httpClientFactory.CreateClient();
+        using var http = _httpClientFactory.CreateClient(LlmRouter.HasBoundedPhysicalTransport ? LlmRouter.TaskBudgetHttpClient : string.Empty);
         // Streaming: the connection stays open for the entire generation, and
         // local Ollama models can take minutes before first token when the
         // model is cold. Let the caller's CancellationToken (engine hard
@@ -318,22 +397,44 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         var refusalBuilder = new StringBuilder();
         string? finishReason = null;
         ChatUsage? usage = null;
+        string? wireModel = null;
+        var modelConflict = false;
+        var streamEnded = false;
+        var standardTier = true;
+        var usageConflict = false;
         var emittedStart = new HashSet<int>();
 
         await foreach (var sse in SseParser.ParseAsync(body, ct))
         {
             // OpenAI signals the end with a literal "[DONE]" data line.
-            if (sse.Data == "[DONE]") break;
+            if (sse.Data == "[DONE]") { streamEnded = true; break; }
 
             JsonNode? node;
-            try { node = JsonNode.Parse(sse.Data); }
+            try { node = JsonNode.Parse(sse.Data, documentOptions: UniqueFields); }
             catch (JsonException)
             {
-                _logger.LogDebug("{Provider}: could not parse SSE data '{Raw}'.", _providerName, Truncate(sse.Data, 200));
+                modelConflict = usageConflict = true;
+                _logger.LogDebug("{Provider}: malformed SSE data left the model and billing evidence unconfirmed.", _providerName);
                 continue;
             }
 
-            if (node is not JsonObject root) continue;
+            if (node is not JsonObject root)
+            {
+                modelConflict = usageConflict = true;
+                continue;
+            }
+            if (root.TryGetPropertyValue("service_tier", out var tier))
+                standardTier &= tier is JsonValue field && field.TryGetValue<string>(out var value) && value == "default";
+            if (root.TryGetPropertyValue("model", out var reported))
+            {
+                if (reported is JsonValue fieldModel && fieldModel.TryGetValue<string>(out var identity)
+                    && ToolUseResponseEvidence.ValidModel(identity) is not null)
+                {
+                    modelConflict |= wireModel is not null && wireModel != identity;
+                    wireModel ??= identity;
+                }
+                else modelConflict = true;
+            }
 
             // OpenRouter, DeepSeek and other compatible servers report a failure
             // that happens after the 200 headers as an error record (sometimes
@@ -345,11 +446,13 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             // with an EMPTY choices array, so usage must be read before the
             // choices guard below — otherwise it is skipped and cost tracking
             // records zero input tokens for the call.
-            if (root["usage"] is JsonObject usageEl)
+            if (root["usage"] is { } usageEl)
             {
-                var inputTokens = (int?)usageEl["prompt_tokens"] ?? 0;
-                var outputTokens = (int?)usageEl["completion_tokens"] ?? 0;
-                usage = new ChatUsage(inputTokens, outputTokens) { CachedInputTokens = CachedPromptTokens(usageEl) };
+                // Ordinary pre-terminal chunks may contain null usage. Non-null conflicting or
+                // malformed evidence cannot be replaced by a later, cheaper report.
+                var next = ReadWireUsage(JsonSerializer.SerializeToElement(usageEl));
+                usageConflict |= next is null || (usage is not null && usage != next);
+                usage ??= next;
             }
 
             if (root["choices"] is not JsonArray choices || choices.Count == 0) continue;
@@ -430,6 +533,7 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             if (!string.IsNullOrEmpty(fr)) finishReason = fr;
         }
 
+        await LlmRouter.RecordPaidWireUsageAsync(modelConflict ? null : wireModel, streamEnded && !usageConflict ? usage : null, standardTier).ConfigureAwait(false);
         // Finalize tool calls: parse accumulated argument JSON.
         var finalToolCalls = new List<ToolUsePart>();
         foreach (var kv in toolCallsByIndex.OrderBy(k => k.Key))
@@ -461,7 +565,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         // Endpoints that ignore stream_options never send a usage chunk. Cost
         // tracking must not record zero input tokens for a paid call, so fall
         // back to a size-based estimate of the exact request we serialized.
-        usage ??= EstimateUsage(payloadJson, textBuilder, reasoningBuilder, finalToolCalls);
+        if (usageConflict || !streamEnded) usage = null;
+        usage ??= EstimateUsage(payloadJson, textBuilder, reasoningBuilder, finalToolCalls) with { Estimated = true };
 
         yield return new MessageStoppedEvent(new ChatToolUseResponse
         {
@@ -473,6 +578,7 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             StopReason = stopReason,
             Provider = _providerName,
             Model = model,
+            ModelIdentity = new(modelConflict ? null : wireModel),
             Usage = usage
         });
     }
@@ -494,10 +600,38 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             outputChars / 4);
     }
 
-    /// <summary>
-    /// Prompt tokens the provider served from its cache: OpenAI and OpenRouter report
-    /// <c>prompt_tokens_details.cached_tokens</c>, DeepSeek reports <c>prompt_cache_hit_tokens</c>.
-    /// </summary>
+    private static readonly JsonDocumentOptions UniqueFields = new() { AllowDuplicateProperties = false };
+
+    private static bool StandardTier(JsonElement response)
+        => !response.TryGetProperty("service_tier", out var tier) || (tier.ValueKind == JsonValueKind.String && tier.GetString() == "default");
+
+    private static ChatUsage? ReadWireUsage(JsonElement usage)
+    {
+        if (usage.ValueKind != JsonValueKind.Object || !usage.TryGetProperty("prompt_tokens", out var p)
+            || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out var input) || input < 0
+            || !usage.TryGetProperty("completion_tokens", out var c) || c.ValueKind != JsonValueKind.Number
+            || !c.TryGetInt32(out var output) || output < 0 || (long)input + output > int.MaxValue) return null;
+        if (usage.TryGetProperty("total_tokens", out var total) && (total.ValueKind != JsonValueKind.Number
+            || !total.TryGetInt64(out var sum) || sum != (long)input + output)) return null;
+        int? cached = null;
+        if (usage.TryGetProperty("prompt_tokens_details", out var details))
+        {
+            if (details.ValueKind != JsonValueKind.Object) return null;
+            if (details.TryGetProperty("cached_tokens", out var value))
+            {
+                if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var count) || count < 0 || count > input) return null;
+                cached = count;
+            }
+        }
+        if (usage.TryGetProperty("prompt_cache_hit_tokens", out var alternate))
+        {
+            if (alternate.ValueKind != JsonValueKind.Number || !alternate.TryGetInt32(out var count) || count < 0 || count > input
+                || (cached is not null && cached != count)) return null;
+            cached = count;
+        }
+        return new(input, output) { CachedInputTokens = cached ?? 0 };
+    }
+
     internal static int CachedPromptTokens(JsonObject usage)
     {
         if (usage["prompt_tokens_details"] is JsonObject details && (int?)details["cached_tokens"] is { } cached) return cached;
@@ -773,6 +907,15 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
                 }
             }
         }
+        // Some runtimes normalize both dots and hyphens to underscores in
+        // returned names. Resolve only aliases of the current advertised tools,
+        // and only when that spelling has exactly one possible target. Historical
+        // calls cannot introduce a new alias or override an actual wire name.
+        foreach (var group in request.Tools.Select(t => t.Name).Distinct(StringComparer.Ordinal)
+            .GroupBy(name => SanitizeToolName(name).Replace('-', '_'), StringComparer.Ordinal))
+        {
+            if (group.Count() == 1) map.TryAdd(group.Key, group.Single());
+        }
         return map;
     }
 
@@ -781,7 +924,7 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         string model,
         bool stream,
         Dictionary<string, string> nameMap,
-        int? affordableOutputTokens = null)
+        int? affordableOutputTokens = null, bool bounded = false)
     {
         var messages = new JsonArray();
         if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
@@ -844,15 +987,26 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
                      })
                 experimental.Remove(alias);
         }
-        var translated = contract.Translate(
-            model,
-            semantic,
-            request.Options?.RequestControl ?? new LlmRequestControl(),
-            experimental);
+        var control = request.Options?.RequestControl ?? new LlmRequestControl();
+        var metersPhysicalSends = !stream && request.RequireInertTextTransport && control.PhysicalRequestBudget is not null;
+        if (metersPhysicalSends) InertTextProtocol.ValidateCloudRequest(request, _providerName);
+        var translated = contract.Translate(model, semantic, control, experimental, metersPhysicalSends);
         foreach (var setting in translated.WireSettings.Where(pair =>
                      !pair.Key.StartsWith("__swarmcore_", StringComparison.Ordinal)))
         {
-            payload[setting.Key] = JsonSerializer.SerializeToNode(setting.Value);
+            if (request.RequireInertTextTransport && setting.Key is not ("stream" or "max_tokens" or "max_completion_tokens" or "temperature" or "top_p" or "seed" or "reasoning_effort"))
+                throw new NotSupportedException("This generation setting is unavailable for inert text requests.");
+            if (bounded && setting.Key is not ("stream" or "max_tokens" or "max_completion_tokens" or "top_p"
+                or "temperature" or "seed" or "response_format" or "reasoning_effort"))
+                throw new SwarmCore.Abstractions.Budgets.MissionBudgetExceededException("A generation setting has no reviewed provider charge ceiling.");
+            var value = JsonSerializer.SerializeToNode(setting.Value);
+            if (request.Options?.DisableFallback == true && setting.Key.Equals("model", StringComparison.OrdinalIgnoreCase))
+            {
+                if (value is not JsonValue modelValue || !modelValue.TryGetValue<string>(out var overrideId) || overrideId != model)
+                    throw new InvalidOperationException("A generation setting cannot replace the selected model on a pinned request.");
+                continue;
+            }
+            payload[setting.Key] = value;
         }
 
         if (stream && ShouldRequestStreamUsage())
@@ -1017,13 +1171,8 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
                     }
                     obj["tool_calls"] = arr;
                 }
-                // DeepSeek's thinking-mode requires the prior turn's
-                // `reasoning_content` to be echoed back, otherwise the API
-                // rejects subsequent requests with HTTP 400 "The
-                // `reasoning_content` in the thinking mode must be passed back
-                // to the API." OpenAI proper doesn't accept this field, so we
-                // only emit it when the configured provider is DeepSeek.
-                if (string.Equals(_providerName, "DeepSeek", StringComparison.OrdinalIgnoreCase))
+                // Only endpoints with an explicit replay contract receive this field.
+                if (_preserveReasoning || string.Equals(_providerName, "DeepSeek", StringComparison.OrdinalIgnoreCase))
                 {
                     var reasoning = string.Concat(m.Parts.OfType<ReasoningPart>().Select(p => p.Text));
                     if (!string.IsNullOrEmpty(reasoning))
@@ -1038,11 +1187,9 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
         }
     }
 
-    private ChatToolUseResponse ParseResponse(string body, string model, Dictionary<string, string> nameMap,
-        IReadOnlyList<ChatToolDefinition> offeredTools, string payloadJson)
+    private ChatToolUseResponse ParseResponse(JsonElement root, string model, Dictionary<string, string> nameMap,
+        IReadOnlyList<ChatToolDefinition> offeredTools, string payloadJson, string? reportedModel, ChatUsage? usage)
     {
-        using var doc = JsonDocument.Parse(body);
-        var root = doc.RootElement;
 
         // OpenRouter and several gateways answer an upstream failure with HTTP
         // 200 and an error object in place of choices.
@@ -1126,16 +1273,9 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             _ => toolCalls.Count > 0 ? ChatStopReason.ToolUse : ChatStopReason.EndTurn
         };
 
-        ChatUsage? usage = null;
-        if (root.TryGetProperty("usage", out var usageEl) && usageEl.ValueKind == JsonValueKind.Object)
-        {
-            var input = usageEl.TryGetProperty("prompt_tokens", out var pt) && pt.ValueKind == JsonValueKind.Number ? pt.GetInt32() : 0;
-            var output = usageEl.TryGetProperty("completion_tokens", out var ct2) && ct2.ValueKind == JsonValueKind.Number ? ct2.GetInt32() : 0;
-            usage = new ChatUsage(input, output) { CachedInputTokens = CachedPromptTokens(usageEl) };
-        }
         usage ??= new ChatUsage(
             Math.Max(1, payloadJson.Length / 4),
-            ((text?.Length ?? 0) + (reasoningContent?.Length ?? 0)) / 4);
+            ((text?.Length ?? 0) + (reasoningContent?.Length ?? 0)) / 4) with { Estimated = true };
 
         return new ChatToolUseResponse
         {
@@ -1147,6 +1287,7 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IToolUseConte
             StopReason = stopReason,
             Provider = _providerName,
             Model = model,
+            ModelIdentity = new(reportedModel),
             Usage = usage
         };
     }

@@ -58,6 +58,8 @@ public sealed record ControlInfo(
 {
     public string? HelpText { get; init; }
     public string? ParentRuntimeKey { get; init; }
+    /// <summary>Opaque native element lifetime identity, independent of a reusable tree path. Null when the adapter cannot prove it.</summary>
+    public string? InstanceId { get; init; }
     public bool? IsToggled { get; init; }
     public bool? IsSelected { get; init; }
     public bool IsReadOnly { get; init; }
@@ -156,6 +158,14 @@ public sealed class DesktopAutomationException : Exception
 /// </summary>
 public interface IDesktopAutomation
 {
+    /// <summary>The native default button for this exact window, or null if the platform exposes none.</summary>
+    ControlInfo? GetDefaultControl(long windowHandle) => null;
+    /// <summary>Verify a signed destination and exact password control without retrieving a credential.</summary>
+    DesktopSecretTarget InspectSecretTarget(long windowHandle, string runtimeKey, string instanceId, DesktopSecretRequirement requirement)
+        => throw new DesktopAutomationException("This adapter does not support destination-bound secrets.", FailureCategories.Unsupported);
+    /// <summary>Recheck native identity at delivery. Never fall back to unbound desktop typing.</summary>
+    DesktopSecretDelivery DeliverSecret(DesktopSecretTarget target, string value)
+        => new(false, false, "destination-bound-secrets-unsupported");
     IReadOnlyList<DisplayInfo> GetDisplays();
 
     /// <summary>Visible, titled, top-level windows (what a user calls "running apps"), foreground first then z-order.</summary>
@@ -180,8 +190,21 @@ public interface IDesktopAutomation
     ControlInfo? RefreshControl(long windowHandle, string runtimeKey);
     ControlInfo? GetControlAt(ScreenPoint point);
     ControlInfo? GetFocusedControl();
+    /// <summary>
+    /// Read-only native ancestry check in the specified window. True only when the current descendant's actual
+    /// native parent chain reaches the current ancestor. Geometry, names and runtime-key prefixes are not proof.
+    /// Adapters without this capability refuse descendant focus; exact element focus remains supported.
+    /// </summary>
+    bool IsControlDescendant(long windowHandle, string ancestorRuntimeKey, string descendantRuntimeKey) => false;
     /// <summary>Perform an accessibility-pattern action. <paramref name="value"/> is required for <see cref="ControlAction.SetValue"/>.</summary>
     ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null);
+    /// <summary>
+    /// Perform only if the adapter-resolved native element still has the observed lifetime identity immediately
+    /// before its action. A lookup that rebinds to a replacement must refuse rather than act on the new instance.
+    /// This is additive: adapters without bound-action support fail closed, never emulate it with a separate read.
+    /// </summary>
+    ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+        => throw new DesktopAutomationException("This adapter cannot admit an action against an observed native control instance.", FailureCategories.Unsupported);
 
     /// <summary>
     /// How long ago the person last touched the keyboard or mouse themselves (input this process injected does not

@@ -67,6 +67,7 @@ public partial class LlmRouter
 
     public async Task<LlmEmbeddingResult> GenerateEmbeddingAsync(string functionType, string text, LlmRouterOptions? options = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         await using var physicalInvocation = new PhysicalInvocation();
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
@@ -248,6 +249,7 @@ public partial class LlmRouter
 
     public async Task<List<LlmEmbeddingResult>> GenerateEmbeddingsAsync(string functionType, IList<string> texts, LlmRouterOptions? options = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         await using var physicalInvocation = new PhysicalInvocation();
         functionType = CanonicalizeRoutingFunctionType(functionType);
 

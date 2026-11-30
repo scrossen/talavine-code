@@ -504,8 +504,8 @@ internal static class AxReadOnlyRule
 /// <summary>Which CGWindowList entries count as user windows. Pure.</summary>
 internal static class CgWindowFilter
 {
-    public static bool IsCandidate(long? layer, double? alpha, RectD? bounds, string? ownerName) =>
-        layer == 0
+    public static bool IsCandidate(long? layer, double? alpha, RectD? bounds, string? ownerName, bool includeFloating = false) =>
+        (layer == 0 || includeFloating && layer > 0)
         && (alpha ?? 1) > 0
         && bounds is { IsEmpty: false }
         && !string.IsNullOrEmpty(ownerName);

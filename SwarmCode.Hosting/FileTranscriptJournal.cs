@@ -27,12 +27,14 @@ public sealed class FileTranscriptJournal
         Converters = { new JsonStringEnumConverter() },
     };
     private readonly string _directory;
+    private readonly FileTaskOwnership _ownership;
+    internal FileTaskOwnership Ownership => _ownership;
     private readonly object _gate = new();
 
     public FileTranscriptJournal(SwarmCodeDataPaths paths)
     {
+        _ownership = new(paths);
         _directory = Path.Combine(paths.SessionsDirectory, "presentation");
-        Directory.CreateDirectory(_directory);
     }
 
     /// <summary>True when the conversation has a journal file; a session created before the journal existed has none.</summary>
@@ -53,6 +55,8 @@ public sealed class FileTranscriptJournal
     public void AppendLines(string conversationId, IReadOnlyList<string> lines)
     {
         if (lines.Count == 0) return;
+        using var owner = _ownership.Write(conversationId);
+        Directory.CreateDirectory(_directory);
         lock (_gate)
         {
             using var writer = new StreamWriter(PathFor(conversationId), append: true);
@@ -67,6 +71,8 @@ public sealed class FileTranscriptJournal
     /// </summary>
     public void AppendClear(string conversationId, int transcriptMessageCount)
     {
+        using var owner = _ownership.Write(conversationId);
+        Directory.CreateDirectory(_directory);
         var line = JsonSerializer.Serialize(new Line
         {
             Kind = LineKind.Clear, Id = Guid.NewGuid().ToString("N"), AtUtc = DateTime.UtcNow, TranscriptMessageCount = transcriptMessageCount,
@@ -89,7 +95,11 @@ public sealed class FileTranscriptJournal
             var order = new List<string>();
             var byId = new Dictionary<string, TranscriptEntry>(StringComparer.Ordinal);
             var reconcileFrom = 0;
-            foreach (var raw in File.ReadLines(path))
+            // Goals' chat reader and the runner use separate journal instances. A read
+            // must not deny the active writer access or make its completed entries vanish.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } raw)
             {
                 if (string.IsNullOrWhiteSpace(raw)) continue;
                 Line? line;
@@ -114,6 +124,7 @@ public sealed class FileTranscriptJournal
 
     public void Delete(string conversationId)
     {
+        using var owner = _ownership.Write(conversationId, cleanup: true);
         lock (_gate)
         {
             var path = PathFor(conversationId);

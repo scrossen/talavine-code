@@ -59,4 +59,14 @@ public static class MacVaultBridge
         => socket => ContentsDirectory(helper) is { } contents && IsUnlinkedOwnedFile(contents, helper)
             && string.Equals(Path.GetFullPath(helper), Path.Combine(contents, RelativeHelperPath.Replace('/', Path.DirectorySeparatorChar)), StringComparison.Ordinal)
             && KeyStoreBrokerProtocol.IsPeerExecutable(socket, helper);
+
+    /// <summary>The owning app selects its exact bundled helper inventory; links never confer authority.</summary>
+    public static Func<Socket, bool> OwnedHelpersPeerPolicy(string appExecutable, params string[] relativeHelpers)
+    {
+        var contents = ContentsDirectory(appExecutable);
+        if (contents is null || !IsOwnedAppExecutable(contents, appExecutable)) return _ => false;
+        var helpers = relativeHelpers.Select(relative => Path.GetFullPath(Path.Combine(contents, relative))).ToArray();
+        return socket => helpers.Any(helper => IsUnlinkedOwnedFile(contents, helper)
+            && KeyStoreBrokerProtocol.IsPeerExecutable(socket, helper));
+    }
 }

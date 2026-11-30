@@ -15,7 +15,7 @@ public static class MissionPrimitiveTools
 {
     public static IReadOnlyList<string> ToolIds { get; } =
     [
-        ShellExecTool.ToolId, ReadFileTool.ToolId, WriteFileTool.ToolId, ListFilesTool.ToolId, HttpRequestTool.ToolId,
+        ShellExecTool.ToolId, ReadFileTool.ToolId, WriteFileTool.ToolId, ListFilesTool.ToolId, HttpRequestTool.ToolId, ClaimOwnedTool.ToolId, RemoveOwnedTool.ToolId,
     ];
 
     /// <summary>Registers every primitive descriptor; safe to call more than once (registration replaces by tool id).</summary>
@@ -27,11 +27,13 @@ public static class MissionPrimitiveTools
         catalog.Register(services.GetRequiredService<WriteFileTool>().Descriptor);
         catalog.Register(services.GetRequiredService<ListFilesTool>().Descriptor);
         catalog.Register(services.GetRequiredService<HttpRequestTool>().Descriptor);
+        catalog.Register(services.GetRequiredService<ClaimOwnedTool>().Descriptor);
+        catalog.Register(services.GetRequiredService<RemoveOwnedTool>().Descriptor);
     }
 }
 
 /// <summary>Hosted registrar so the primitives are in the catalog before the first turn.</summary>
-public sealed class MissionPrimitiveToolRegistrationService(IServiceProvider services) : IHostedService
+public sealed class MissionPrimitiveToolRegistrationService(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

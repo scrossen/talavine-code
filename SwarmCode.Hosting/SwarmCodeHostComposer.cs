@@ -145,6 +145,8 @@ public static class SwarmCodeHostComposer
         services.Configure<LMStudioProviderOptions>(configuration.GetSection("LlmProviders:LMStudio"));
 
         services.AddSwarmCodeSecrets(options.DataPaths);
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            services.TryAddSingleton<SwarmCore.RemoteControl.Agent.IDesktopSecretSlots, Secrets.MacAuthorizationSecretSlots>();
         services.TryAddSingleton<SettingsApiKeyProvider>();
         services.TryAddSingleton<SwarmCodeApiKeyProvider>();
 
@@ -197,7 +199,13 @@ public static class SwarmCodeHostComposer
         // Append-only presentation journal: the runner records each finalized entry (tool cards, notices,
         // hand-offs, answers) so a reopened session replays exactly what the user saw.
         services.TryAddSingleton<FileTranscriptJournal>();
+        services.TryAddSingleton<FileTaskOwnership>();
+        services.TryAddSingleton<SwarmCore.Coding.TaskControl.ITaskDebuggerAgentHost, TaskDebuggerAgentHost>();
+        services.TryAddSingleton<SwarmCore.Coding.Projects.ICheckoutPreparationAgent, CheckoutPreparationAgentHost>();
+        services.AddHostedService<DeletedTaskCleanup>();
         services.TryAddSingleton<WorkspaceSessionCatalog>();
+        services.TryAddSingleton<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore>(sp => sp.GetRequiredService<WorkspaceSessionCatalog>());
+        services.TryAddSingleton<SwarmCore.Abstractions.LlmRouting.ITaskInferenceDestinationPolicy>(sp => sp.GetRequiredService<WorkspaceSessionCatalog>());
         services.TryAddSingleton<ConversationForkService>();
         // Saved sessions across every repository (index + turns journals) for history search and work summaries.
         services.TryAddSingleton<SwarmCore.Coding.History.IConversationHistorySource, ConversationHistorySource>();
@@ -208,6 +216,8 @@ public static class SwarmCodeHostComposer
         services.TryAddSingleton<FileConversationPlanStore>();
         services.TryAddSingleton<SwarmCore.Coding.Planning.IConversationPlanStore>(sp => sp.GetRequiredService<FileConversationPlanStore>());
         services.TryAddSingleton<AttachmentStore>();
+        services.TryAddSingleton<ICodingTestReportArtifacts>(sp => sp.GetRequiredService<AttachmentStore>());
+        services.AddHostedService<TestReportAttachmentCleanup>();
         services.AddCodingComputer(o =>
         {
             o.BrowserProfileDirectory = Path.Combine(options.DataPaths.RootDirectory, "browser", "chrome");
@@ -245,6 +255,18 @@ public static class SwarmCodeHostComposer
             },
             lanes => configuration.GetSection(CodingLaneOptions.SectionName).Bind(lanes));
         Goals.SwarmCodeGoals.AddSwarmCodeGoals(services);
+        // Owned scratch roots for fs.remove_owned: the workspace's test and build folders, profile scratch and this host's temp roots.
+        services.TryAddSingleton<SwarmCore.Missions.IOwnedScratchRoots, SwarmCodeOwnedScratchRoots>();
+        services.TryAddSingleton<SwarmCore.Missions.IOwnedScratchClaims, FileOwnedScratchClaims>();
+        // Host state the file tools never write or remove, on any authority (a shell acts with the person's own authority).
+        services.PostConfigure<SwarmCore.Missions.SandboxOptions>(sandbox =>
+        {
+            var paths = options.DataPaths;
+            foreach (var path in new[] { Path.Combine(paths.RootDirectory, "owned-claims.json"), paths.UserConfigPath, paths.SettingsPath, paths.SecretsDbPath,
+                         paths.McpServersPath, Path.Combine(paths.RootDirectory, "preferences.json"), Path.Combine(paths.RootDirectory, "goals"),
+                         Path.Combine(paths.RootDirectory, "memory"), paths.SessionsDirectory })
+                if (!sandbox.ProtectedPaths.Contains(path)) sandbox.ProtectedPaths.Add(path);
+        });
         services.AddSingleton<IPostConfigureOptions<CodingLaneOptions>, DefaultLaneSeeder>();
         // user.ask: the agent asks the person a question mid-turn (native lanes reach it as user_ask through the bridge).
         SwarmCore.Coding.Interaction.UserQuestionServiceCollectionExtensions.AddSwarmCoreUserQuestions(services);
@@ -281,11 +303,14 @@ public static class SwarmCodeHostComposer
             ? SwarmCore.Coding.History.WorkSummaryPrompts.Guidance
             : coding.AdditionalInstructions.Trim() + Environment.NewLine + SwarmCore.Coding.History.WorkSummaryPrompts.Guidance);
         // Background shells (shell.background.*).
+        services.TryAddSingleton(new BackgroundShellOwnership(options.DataPaths.RootDirectory));
         services.AddSwarmCoreBackgroundShell(o => configuration.GetSection(BackgroundShellOptions.SectionName).Bind(o));
         // schedules.* when the host keeps a scheduler above its workspaces.
         SwarmCore.Coding.Scheduling.ScheduleServiceCollectionExtensions.AddSwarmCoreCodingScheduleTools(services);
         // Operating the person's apps (Talavine, the CRM, any MCP server) by prompt.
-        services.TryAddSingleton(sp => new Apps.ConnectedApps(options.DataPaths, sp.GetRequiredService<SwarmCore.Secrets.ISecretVault>(), sp.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()?.CreateLogger("SwarmCode.Apps")));
+        services.TryAddSingleton(_ => new SwarmCore.Mcp.Core.McpSessionPool<SwarmCore.Mcp.Core.HttpMcpRelay>());
+        services.TryAddSingleton(sp => new Apps.ConnectedApps(options.DataPaths, sp.GetRequiredService<SwarmCore.Secrets.ISecretVault>(), sp.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()?.CreateLogger("SwarmCode.Apps"),
+            sp.GetRequiredService<SwarmCore.Mcp.Core.McpSessionPool<SwarmCore.Mcp.Core.HttpMcpRelay>>()));
         services.AddHostedService<Apps.ConnectedAppsToolRegistration>();
         // GitHub / pull-request tools (opt-in forge registrar; never part of CodingToolRegistrar.CodingToolIds).
         services.AddSwarmCoreCodingForge(configuration);

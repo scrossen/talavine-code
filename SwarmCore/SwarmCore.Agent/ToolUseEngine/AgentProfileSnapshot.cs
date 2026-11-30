@@ -30,6 +30,12 @@ public sealed record AgentProfileSnapshot
     public string? ReasoningEffort { get; init; }
 
     /// <summary>
+    /// Optional positive output-token ceiling for each model request in this turn.
+    /// Null retains existing behavior. This is not a cumulative or physical-request budget.
+    /// </summary>
+    public int? MaxOutputTokens { get; init; }
+
+    /// <summary>
     /// Who supplied the complete provider/model route. Only an explicitly
     /// user-pinned persisted profile uses <see cref="LlmOverrideProvenance.Profile"/>;
     /// a paired per-turn picker override uses <see cref="LlmOverrideProvenance.User"/>.

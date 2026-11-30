@@ -49,7 +49,7 @@ There is no Linux desktop installer. Build the terminal harness:
 ```sh
 git clone https://github.com/scrossen/talavine-code
 cd talavine-code
-# SDK pinned in global.json. This tree currently uses a .NET 11 release candidate.
+# SDK pinned in global.json. This tree uses the .NET 11 SDK pinned in global.json.
 dotnet run --project SwarmCode -- --help
 ```
 
@@ -99,7 +99,7 @@ Pin a provider and model if you want it again. Optional automatic selection can 
 
 If hand-off is on (the default), a lane that refuses, stalls, or is unreachable does not end the task. The harness continues the same conversation on another lane. Completed tool calls stay in the transcript. The next model is told to build on them, not to redo them.
 
-After a refusal, lanes marked as decline fallbacks are tried first. That set is:
+After a refusal, the harness tries eligible ordinary alternatives before dedicated decline fallbacks. Those fallbacks include:
 
 - an installed Ollama model whose name, tags, or your own classification say **abliterated** or **uncensored**, when local refusal fallback is enabled
 - Venice's configured decline-fallback model (the default id is `venice-uncensored-1-2`) when a Venice key is set
@@ -128,7 +128,13 @@ Terminal: `--permission-mode ask-risky`, or `/mode ask-risky`. One-shot `-p` and
 
 ## Build from source
 
+Install Git and the .NET SDK selected by this checkout's [`global.json`](global.json).
+The CLI solution does not require MAUI workloads. Start from a local clone:
+
 ```sh
+git clone https://github.com/scrossen/talavine-code.git
+cd talavine-code
+dotnet --version
 dotnet restore TalavineCode.Cli.slnx
 dotnet build TalavineCode.Cli.slnx --no-restore
 dotnet run --project SwarmCode -- --help

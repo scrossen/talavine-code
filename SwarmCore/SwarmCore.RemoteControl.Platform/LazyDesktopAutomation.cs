@@ -34,6 +34,7 @@ internal sealed class LazyDesktopAutomation(Func<string?>? unavailableReason, Fu
         }
     }
 
+    public ControlInfo? GetDefaultControl(long windowHandle) => Inner.GetDefaultControl(windowHandle);
     public IReadOnlyList<DisplayInfo> GetDisplays() => Inner.GetDisplays();
     public IReadOnlyList<WindowInfo> GetWindows() => Inner.GetWindows();
     public WindowInfo? GetWindow(long handle) => Inner.GetWindow(handle);
@@ -57,8 +58,15 @@ internal sealed class LazyDesktopAutomation(Func<string?>? unavailableReason, Fu
     public ControlInfo? RefreshControl(long windowHandle, string runtimeKey) => Inner.RefreshControl(windowHandle, runtimeKey);
     public ControlInfo? GetControlAt(ScreenPoint point) => Inner.GetControlAt(point);
     public ControlInfo? GetFocusedControl() => Inner.GetFocusedControl();
+    public bool IsControlDescendant(long windowHandle, string ancestorRuntimeKey, string descendantRuntimeKey)
+        => Inner.IsControlDescendant(windowHandle, ancestorRuntimeKey, descendantRuntimeKey);
     public ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null)
         => Inner.PerformAction(windowHandle, runtimeKey, action, value);
+    public DesktopSecretTarget InspectSecretTarget(long windowHandle, string runtimeKey, string instanceId, DesktopSecretRequirement requirement)
+        => Inner.InspectSecretTarget(windowHandle, runtimeKey, instanceId, requirement);
+    public DesktopSecretDelivery DeliverSecret(DesktopSecretTarget target, string value) => Inner.DeliverSecret(target, value);
+    public ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+        => Inner.PerformActionOnInstance(windowHandle, runtimeKey, instanceId, action, value);
     public TimeSpan? GetUserIdleTime() => Inner.GetUserIdleTime();
     public ScreenPoint GetMousePosition() => Inner.GetMousePosition();
     public void MoveMouse(ScreenPoint point) => Inner.MoveMouse(point);

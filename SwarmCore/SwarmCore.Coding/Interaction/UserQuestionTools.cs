@@ -90,7 +90,7 @@ public static class UserQuestionTools
 }
 
 /// <summary>Publishes <c>user.ask</c> for engine lanes; the owner is the current turn's conversation.</summary>
-public sealed class UserQuestionToolRegistration(IServiceProvider services) : IHostedService
+public sealed class UserQuestionToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

@@ -13,6 +13,18 @@ public sealed record RemoteProfileInvocation(Guid ProfileId, Guid GrantId, Guid 
 
     /// <summary>Conversation key prefix and authority name recorded on the turn context.</summary>
     public string Authority { get; init; } = "explicit-profile-connection";
+
+    /// <summary>
+    /// Optional account boundary for this one operation (<see cref="CurrentTurnContext.AllowedSourceAccountIds"/>):
+    /// a standing send scope or an owner-approved send pins the run to the account the owner saw.
+    /// </summary>
+    public IReadOnlySet<Guid>? AllowedSourceAccountIds { get; init; }
+
+    /// <summary>
+    /// True when the person approved exactly this input on a durable card. An invocation guard that merely asks for
+    /// approval is then already answered; a guard that blocks still blocks.
+    /// </summary>
+    public bool OwnerApproved { get; init; }
 }
 public sealed record RemoteProfileOperationReceipt(string ToolId, Guid OperationId, ToolSideEffect SideEffect, string State, string? Error = null)
 {
@@ -21,6 +33,9 @@ public sealed record RemoteProfileOperationReceipt(string ToolId, Guid Operation
 
     /// <summary>The tool input the client sent, for the host's receipt. Hosts sanitize it before storing it.</summary>
     public JsonObject? Input { get; init; }
+
+    /// <summary>The authority the operation ran under (the connection, an owner approval, or a standing scope).</summary>
+    public string? Authority { get; init; }
 }
 
 /// <summary>Shared execution over the same guard, authority context and durable scheduler as local assistant tools.
@@ -39,6 +54,7 @@ public sealed class RemoteProfileToolRunner(IServiceProvider services, IToolSche
             throw new InvalidOperationException("The read operation cannot change data.");
         var conversation = "remote-profile:" + invocation.GrantId.ToString("N");
         var context = new CurrentTurnContext(conversation, invocation.OperationId, invocation.ProfileId, UserMessage: invocation.UserRequest,
+            AllowedSourceAccountIds: invocation.AllowedSourceAccountIds,
             ToolAccessState: new(), CommunicationScopeKind: AgentCommunicationScopeKind.TrustedProfileWide,
             CommunicationScopeAuthority: invocation.Authority, CommunicationScopeUserInitiated: true)
             { AdmittedToolIds = new HashSet<string>(StringComparer.Ordinal) { descriptor.ToolId } };
@@ -69,7 +85,8 @@ public sealed class RemoteProfileToolRunner(IServiceProvider services, IToolSche
                         foreach (var guard in services.GetServices<IToolInvocationGuard>())
                         {
                             var decision = await guard.InspectAsync(new(descriptor.ToolId, sideEffect, typed, conversation, session.Transcript), token);
-                            if (!decision.Allowed || decision.RequiresApproval)
+                            // The person's explicit approval of this exact input answers a guard that only asks for approval.
+                            if (!decision.Allowed || (decision.RequiresApproval && !invocation.OwnerApproved))
                                 return new("The existing action checks require clarification. " + decision.BlockReason, true, false);
                         }
                     }
@@ -94,6 +111,7 @@ public sealed class RemoteProfileToolRunner(IServiceProvider services, IToolSche
             result = call.Result?.Content, isError = call.Result?.IsError ?? true, wasDispatched = call.Result?.WasDispatched ?? false,
             instructions = call.State == ScheduledToolState.Uncertain ? "Outcome is uncertain. Inspect the actual target; do not repeat this action with a fresh operation ID." : null };
 
-        Task Record(string state, string? error, CancellationToken token) => recordReceipt(new(descriptor.ToolId, invocation.OperationId, sideEffect, state, error), token);
+        Task Record(string state, string? error, CancellationToken token)
+            => recordReceipt(new(descriptor.ToolId, invocation.OperationId, sideEffect, state, error) { Authority = invocation.Authority }, token);
     }
 }

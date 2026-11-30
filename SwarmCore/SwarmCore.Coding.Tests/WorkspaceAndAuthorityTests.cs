@@ -458,6 +458,21 @@ public sealed class WorkspaceAndAuthorityTests : IDisposable
     }
 
     [Fact]
+    public async Task Explicit_instruction_directory_cannot_disclose_private_content_or_path()
+    {
+        var privateRoot = Directory.CreateDirectory(Path.Combine(_repoB, ".ssh")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(privateRoot, "AGENTS.md"), "private-rule-sentinel");
+        var active = new ActiveCodingWorkspaces();
+        using var binding = active.Enter("task", new CodingWorkspace { RepositoryRoot = _repoB, InstructionRoots = [privateRoot] });
+        var injector = new RepoInstructionsInjector(Options.Create(new CodingOptions()), null, active);
+        var sources = new List<ContextSourceView>();
+        var block = await injector.BuildAsync(new("task", "hi", Guid.Empty) { ObserveSource = sources.Add });
+        Assert.DoesNotContain("private-rule-sentinel", block);
+        Assert.DoesNotContain(".ssh", block);
+        Assert.Equal(new ContextSourceView("Instruction", null, null, "Withheld", 0), Assert.Single(sources));
+    }
+
+    [Fact]
     public async Task A_large_outer_instruction_file_cannot_crowd_out_the_repositorys_own()
     {
         await File.WriteAllTextAsync(Path.Combine(_repoB, "AGENTS.md"), "Rules for B");
@@ -468,7 +483,11 @@ public sealed class WorkspaceAndAuthorityTests : IDisposable
 
         using (active.Enter("c", new CodingWorkspace { RepositoryRoot = _repoB, InstructionRoots = [outer, _repoB] }))
         {
-            var block = (await injector.BuildAsync(new ContextInjectionRequest("c", "hi", Guid.NewGuid())))!;
+            var sources = new List<ContextSourceView>();
+            var block = (await injector.BuildAsync(new ContextInjectionRequest("c", "hi", Guid.NewGuid()) { ObserveSource = sources.Add }))!;
+            Assert.Equal(["Clipped", "Included"], sources.Select(s => s.Decision));
+            Assert.Equal([989, 11], sources.Select(s => s.Characters));
+            Assert.Contains(new string('x', sources[0].Characters) + "\n[truncated]", block);
             Assert.Contains("Rules for B", block); // the repository's own file keeps its budget
             Assert.Contains("[truncated]", block);  // the outer file gets what is left
             Assert.True(block.IndexOf("outer-home", StringComparison.Ordinal) < block.IndexOf("Rules for B", StringComparison.Ordinal));

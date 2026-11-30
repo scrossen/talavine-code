@@ -185,6 +185,15 @@ public static class SubscriptionCliDiscovery
         }
 
         var spec = ResolveProviderSpec(providerName);
+        if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase))
+        {
+            // Google retired personal OAuth on standalone @google/gemini-cli in favor of
+            // Antigravity CLI (`agy`). Prefer `agy` when installed, keeping `gemini` as fallback.
+            foreach (var discovered in FindExecutableCandidates(Providers.AntigravityCliProtocol.CommandName))
+            {
+                AddPath(discovered);
+            }
+        }
         foreach (var discovered in FindExecutableCandidates(spec.CommandName))
         {
             AddPath(discovered);
@@ -196,7 +205,10 @@ public static class SubscriptionCliDiscovery
     public static string? FindExecutableForProvider(string providerName)
     {
         var spec = ResolveProviderSpec(providerName);
-        var candidates = FindExecutableCandidates(spec.CommandName);
+        IEnumerable<string> candidates = providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            ? FindExecutableCandidates(Providers.AntigravityCliProtocol.CommandName)
+                .Concat(FindExecutableCandidates(spec.CommandName))
+            : FindExecutableCandidates(spec.CommandName);
         // The MSIX package's internal CLI is visible to File.Exists and PATH,
         // but a normal desktop child process is not allowed to execute it.
         // Prefer a real CLI/shim whenever one is installed; retain the package
@@ -215,9 +227,12 @@ public static class SubscriptionCliDiscovery
         string? failedExecutable)
     {
         var spec = ResolveProviderSpec(providerName);
+        IEnumerable<string> candidates = providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            ? FindExecutableCandidates(Providers.AntigravityCliProtocol.CommandName)
+                .Concat(FindExecutableCandidates(spec.CommandName))
+            : FindExecutableCandidates(spec.CommandName);
         return SelectFreshestReplacementExecutable(
-            FindExecutableCandidates(spec.CommandName)
-                .Where(candidate => !IsProtectedDesktopPackageCli(candidate)),
+            candidates.Where(candidate => !IsProtectedDesktopPackageCli(candidate)),
             failedExecutable);
     }
 
@@ -534,6 +549,20 @@ public static class SubscriptionCliDiscovery
                     yield return candidate;
             }
 
+            if (command.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(localAppData))
+                {
+                    foreach (var candidate in WindowsCommandCandidates(localAppData, "agy", "bin", command))
+                        yield return candidate;
+                }
+                if (!string.IsNullOrWhiteSpace(userProfile))
+                {
+                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".agy", "bin", command))
+                        yield return candidate;
+                }
+            }
+
             if (command.Equals("claude", StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(appData))
             {
@@ -597,6 +626,10 @@ public static class SubscriptionCliDiscovery
         if (command.Equals("claude", StringComparison.OrdinalIgnoreCase))
         {
             yield return Path.Combine(home, ".local", "bin", "claude-code-latest");
+        }
+        if (command.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase))
+        {
+            yield return Path.Combine(home, ".agy", "bin", command);
         }
 
         foreach (var candidate in homeRelativeCandidates) yield return candidate;
@@ -838,6 +871,15 @@ public static class SubscriptionCliDiscovery
             yield break;
         }
 
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+        {
+            // Process.GetProcesses can fault in CoreCLR's Catalyst ProcessInfo
+            // materializer. Read executable paths directly from Darwin instead.
+            foreach (var path in DarwinProcessPaths.Read())
+                if (ProcessNameMatchesCommand(Path.GetFileName(path), command)) yield return path;
+            yield break;
+        }
+
         foreach (var process in Process.GetProcesses())
         {
             using (process)
@@ -881,7 +923,7 @@ public static class SubscriptionCliDiscovery
         if (OperatingSystem.IsWindows() || OperatingSystem.IsMacCatalyst())
         {
             // Catalyst avoids this optional /bin/ps child. Known paths, PATH,
-            // and Process APIs still provide candidates without adding
+            // and Darwin executable paths still provide candidates without adding
             // ungated posix_spawn churn to the interpreted UI process.
             return candidates;
         }
@@ -1191,10 +1233,10 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                 }
             }
 
-            var statusArguments = SubscriptionCliLoginProbe.GetLoginStatusArguments(providerName);
+            var statusArguments = SubscriptionCliLoginProbe.GetLoginStatusArguments(providerName, path);
             if (statusArguments is null)
             {
-                // Gemini has no status command; its auth state is on disk.
+                // Standalone Gemini CLI has no status command; its auth state is on disk.
                 if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase))
                 {
                     var geminiProbe = Providers.GeminiCliAuthProbe.Probe();
@@ -1228,7 +1270,8 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                 loginStatus.ExitCode,
                 loginStatus.StdOut,
                 loginStatus.StdErr,
-                loginStatus.LaunchInfrastructureBlocked);
+                loginStatus.LaunchInfrastructureBlocked,
+                path);
             if (loginOutcome == SubscriptionCliLoginProbeStatus.InfrastructureBlocked)
             {
                 // Mirror the runtime provider's anyProbeCompleted principle:

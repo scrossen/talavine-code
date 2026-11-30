@@ -14,7 +14,7 @@
             {
                 <button type="button" class="sc-goals__contact @(contact.GoalId == _selected ? "sc-goals__contact--active" : "")"
                         aria-pressed="@(contact.GoalId == _selected ? "true" : "false")" @onclick="() => SelectAsync(contact.GoalId)">
-                    <strong>@contact.Name</strong><span>@("@" + contact.Handle)</span><span class="sc-muted">@contact.Status</span>
+                    <strong>@DisplayName(contact)</strong><span>@("@" + contact.Handle)</span><span class="sc-muted">@contact.Status</span>
                 </button>
             }
         </nav>
@@ -27,10 +27,12 @@
             {
                 var items = Items().ToArray();
                 <header class="sc-goals__header">
-                    <div><h2>@selected.Name</h2><span class="sc-muted">@("@" + selected.Handle) · @selected.Status</span></div>
+                    <div><h2>@DisplayName(selected)</h2><span class="sc-muted">@("@" + selected.Handle) · @selected.Status</span></div>
                     <div class="sc-row"><a class="sc-btn" href="@SwarmCode.App.Services.AppNavigation.SessionUrl(selected.ConversationId)">Open work</a>
+                    <a class="sc-btn" href="@($"/goals/{selected.GoalId}/progress")">Progress map</a>
                     <button type="button" class="sc-btn" @onclick="BeginRename">Rename agent</button></div>
                 </header>
+                @if (DisplayName(selected) != selected.Name) { <details><summary>Saved agent name</summary><p class="sc-observe-prose">@selected.Name</p></details> }
                 @if (_renaming)
                 {
                     <div class="sc-card sc-goals__rename">
@@ -71,7 +73,8 @@
                 @if (!string.IsNullOrWhiteSpace(selected.Blocker)) { <p class="sc-muted">Last recorded blocker: @selected.Blocker</p> }
                 @if (_view == PanelView.Messages)
                 {
-                <p class="sc-muted">Received means saved; Delivered means handed to the worker. Read and Incorporated require its acknowledgment. Status notices explain held work; only Resume restarts paused work.</p>
+                <p class="sc-muted">Messages are saved here. Paused work stays paused until you resume it.</p>
+                <details><summary>Message status details</summary><p class="sc-muted">Received means saved; Delivered means handed to the worker. Read and Incorporated require its acknowledgment. Status notices explain held work; only Resume restarts paused work.</p></details>
                 <div class="sc-goals__scroll">
                     <ChatScrollRegion ConversationKey="@selected.GoalId.ToString()" JumpLabel="@(_hasMore ? "Jump to latest loaded" : "Jump to latest")" ContentRevision="@((items.Length, items.Select(i => i.Sequence).DefaultIfEmpty().Max()))">
                         <div class="sc-goals__messages" role="list" aria-label="Messages and replies" aria-live="polite">
@@ -180,7 +183,7 @@
                                                         @foreach (var item in report.Held)
                                                         {
                                                             <li><strong>@item.Request</strong><span class="sc-report__reason">@item.Reason</span>
-                                                            @if (!string.IsNullOrWhiteSpace(item.Unblock)) { <span class="sc-report__unblock"><span class="sc-report__lead">To unblock:</span> @item.Unblock</span> }</li>
+                                                            @if (!string.IsNullOrWhiteSpace(item.Unblock)) { <span class="sc-report__unblock"><span class="sc-report__lead">To unblock: </span>@foreach (var segment in Segments(item.Unblock)) { if (segment.Url is { } url) { <a href="@url" target="_blank" rel="noopener noreferrer" title="@url">@segment.Text</a> } else { @segment.Text } }</span> }</li>
                                                         }
                                                     </ul>
                                                 </div>
@@ -338,6 +341,7 @@
     [Parameter, EditorRequired] public IGoalMailbox Mailbox { get; set; } = default!;
     [Parameter] public Guid? InitialGoalId { get; set; }
     [Parameter] public bool Poll { get; set; } = true;
+    [Parameter] public Func<string, CancellationToken, Task<string?>>? ReadConversationTitle { get; set; }
     /// <summary>Optional host ledger; without it the panel shows messages only.</summary>
     [Parameter] public ICodingGoalLedger? Ledger { get; set; }
     /// <summary>Optional host results ledger: what the agent delivered (posts, messages, emails, submissions).</summary>
@@ -366,6 +370,9 @@
     private bool _includeObservations, _ledgerLoading, _ledgerRefreshAgain;
     private string? _ledgerError;
     private IReadOnlyList<GoalContact> _contacts = [];
+    private Dictionary<string, string> _displayTitles = new(StringComparer.Ordinal);
+    private string DisplayName(GoalContact contact) => SwarmCode.App.Services.GoalDisplayText.Title(
+        contact.Revision == 0 ? _displayTitles.GetValueOrDefault(contact.ConversationId) : null, contact.Name);
     private IReadOnlyList<GoalInboxMessage> _messages = [];
     private IReadOnlyList<GoalReply> _replies = [];
     private GoalContact? _contact;
@@ -430,6 +437,17 @@
             var data = await Task.Run(async () =>
             {
                 var contacts = await Mailbox.ListAsync(_lifetime.Token);
+                var titles = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (ReadConversationTitle is { } readTitle)
+                    foreach (var item in contacts.Where(item => item.Revision == 0 && (item.Name.Length > 100 || item.Name.Contains('\n'))))
+                    {
+                        try
+                        {
+                            if (await readTitle(item.ConversationId, _lifetime.Token) is { Length: > 0 } title) titles[item.ConversationId] = title;
+                        }
+                        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { throw; }
+                        catch { /* Keep the inbox usable when optional title metadata is unavailable. */ }
+                    }
                 var messages = new List<GoalInboxMessage>(); var replies = new List<GoalReply>();
                 GoalContact? contact = contacts.SingleOrDefault(c => c.GoalId == selected);
                 var more = false; var next = cursor;
@@ -440,10 +458,10 @@
                     more = thread.HasMore; next = thread.NextSequence;
                     if (more && next <= cursor) throw new InvalidOperationException("The inbox page cursor did not advance.");
                 }
-                return (contacts, contact, messages, replies, more, next);
+                return (contacts, contact, messages, replies, more, next, titles);
             });
             if (selected != _selected) return;
-            _contacts = data.contacts; _contact = data.contact;
+            _contacts = data.contacts; _contact = data.contact; _displayTitles = data.titles;
             _messages = _messages.Concat(data.messages).GroupBy(m => m.Id).Select(group => group.MaxBy(m => m.Sequence)!).ToArray();
             _replies = _replies.Concat(data.replies).GroupBy(r => r.Id).Select(group => group.MaxBy(r => r.Sequence)!).ToArray();
             _hasMore = data.more; _cursor = data.next;

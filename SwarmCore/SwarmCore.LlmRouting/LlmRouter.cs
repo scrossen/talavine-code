@@ -1147,12 +1147,22 @@ public partial class LlmRouter : ILlmRouter
     /// </summary>
     public async Task<string> GenerateResponseAsync(string functionType, string prompt, LlmRouterOptions? options = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         await using var physicalInvocation = new PhysicalInvocation();
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
         var stopwatch = Stopwatch.StartNew();
         var cleanedPrompt = CleanHtmlFromPrompt(prompt);
         var requestId = Guid.NewGuid().ToString("N")[..8];
+
+        // Multi-image typed calls use the ordinary response path with attachments.
+        // Resolve the pinned native alias before testing its vision capability,
+        // just as the single-image entry point does. This grants no new route.
+        if (options?.RequiresVision == true
+            && !string.IsNullOrWhiteSpace(options.OverrideProvider)
+            && !string.IsNullOrWhiteSpace(options.OverrideModel)
+            && _providerRegistry.GetProvider(options.OverrideProvider) is ILlmVisionModelPreparer preparer)
+            await preparer.PrepareVisionModelAsync(options.OverrideModel, options.RequestCancellationToken).ConfigureAwait(false);
 
         var selectedModel = await SelectOptimalModelInternalAsync(functionType, cleanedPrompt, options);
         var primaryExecutionStarted = false;
@@ -1572,6 +1582,7 @@ public partial class LlmRouter : ILlmRouter
     public async Task<string> GenerateVisionResponseAsync(string functionType, string prompt, string imageBase64,
         LlmRouterOptions? options = null, object? payloadMetadata = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         await using var physicalInvocation = new PhysicalInvocation();
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
@@ -1580,6 +1591,10 @@ public partial class LlmRouter : ILlmRouter
 
         // Select model with vision requirement
         var modifiedOptions = options ?? new LlmRouterOptions();
+        if (!string.IsNullOrWhiteSpace(modifiedOptions.OverrideProvider)
+            && !string.IsNullOrWhiteSpace(modifiedOptions.OverrideModel)
+            && _providerRegistry.GetProvider(modifiedOptions.OverrideProvider) is ILlmVisionModelPreparer preparer)
+            await preparer.PrepareVisionModelAsync(modifiedOptions.OverrideModel, modifiedOptions.RequestCancellationToken).ConfigureAwait(false);
         var selectedModel = await SelectOptimalModelInternalAsync(functionType, prompt, modifiedOptions, requiresVision: true);
         var primaryExecutionStarted = false;
         var primaryTerminalReceiptWritten = false;
@@ -2437,6 +2452,7 @@ public partial class LlmRouter : ILlmRouter
 
     public async Task<T> GenerateResponseAsync<T>(string functionType, string prompt, LlmRouterOptions? options = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         functionType = CanonicalizeRoutingFunctionType(functionType);
         var jsonOptions = EnsureJsonContractOptions<T>(options);
         var scope = new TypedJsonAttemptScope();
@@ -2625,6 +2641,7 @@ public partial class LlmRouter : ILlmRouter
     public async Task<T> GenerateVisionResponseAsync<T>(string functionType, string prompt, string imageBase64,
         LlmRouterOptions? options = null, object? payloadMetadata = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         var previousScope = TypedJsonScope.Value;
         var scope = new TypedJsonAttemptScope();
         TypedJsonScope.Value = scope;
@@ -2634,6 +2651,14 @@ public partial class LlmRouter : ILlmRouter
                 .ConfigureAwait(false);
         }
         finally { TypedJsonScope.Value = previousScope; }
+    }
+
+    // The tool-use adapter verifies the server and artifact at each physical send. Other
+    // transport protocols cannot inherit that proof, including calls copied from a bound turn.
+    private static void HoldUnverifiedInferenceTransport(LlmRouterOptions? options)
+    {
+        if (LocalInferenceTaskScope.Required || options?.LocalInferenceRoute is not null)
+            throw new InvalidOperationException("This model transport has no verified local inference destination.");
     }
 
     private async Task<T> GenerateTypedVisionJsonCoreAsync<T>(string functionType, string prompt, string imageBase64,
@@ -3068,26 +3093,43 @@ public partial class LlmRouter : ILlmRouter
     /// callback switches the caller to its provider budget; a retry or fallback
     /// observes the same callback and cannot extend that budget.
     /// </summary>
-    private static async Task NotifyProviderExecutionStartingAsync(LlmRouterOptions? options)
+    private static async Task NotifyProviderExecutionStartingAsync(LlmRouterOptions? options, bool consumeProviderInvocation = true, Func<SwarmCore.Abstractions.Budgets.TaskModelQuote, string?>? preparePayload = null)
     {
         var ct = options?.RequestCancellationToken ?? CancellationToken.None;
         ct.ThrowIfCancellationRequested();
+        if (options?.RequestControl?.ProviderInvocationBudget is { } invocationBudget
+            && (consumeProviderInvocation ? !invocationBudget.TryConsume() : invocationBudget.Exhausted))
+            throw new LlmProviderInvocationLimitException();
         options?.ProviderExecutionStartCallback?.TryInvoke();
-        if (PhysicalInvocationSlot.Value is { Budget: { } budget, Attempt: { Reserved: true } attempt })
-        {
-            await budget.Ledger.MarkDispatchedAsync(budget.ProfileId, budget.Reference, attempt.Id.ToString("N"), ct).ConfigureAwait(false);
-            attempt.Dispatched = true;
-        }
-        // Cancellation can race the phase switch at the exact routing deadline.
-        // Recheck before any provider receives the request.
         ct.ThrowIfCancellationRequested();
+        if (consumeProviderInvocation) await StartTaskChargeAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (PhysicalInvocationSlot.Value?.Attempt is { TaskCharge: { } charge } prepared && charge.Quote.CeilingUsd > 0)
+                prepared.PreparedPayload = preparePayload?.Invoke(charge.Quote)
+                    ?? throw new SwarmCore.Abstractions.Budgets.MissionBudgetExceededException("The reviewed physical request is unavailable.");
+            ct.ThrowIfCancellationRequested();
+            if (PhysicalInvocationSlot.Value is { Budget: { } budget, Attempt: { Reserved: true, ExternalImageOperationId: null } attempt })
+            {
+                await budget.Ledger.MarkDispatchedAsync(budget.ProfileId, budget.Reference, attempt.Id.ToString("N"), ct).ConfigureAwait(false);
+                attempt.Dispatched = true;
+            }
+        }
+        catch
+        {
+            // No adapter has been invoked. A task claim can be safely returned even when mission admission failed.
+            await ReleaseTaskBeforeTransportAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     internal static LlmRouterOptions CloneRouterOptions(LlmRouterOptions? source)
     {
         var clone = new LlmRouterOptions
         {
+            RecoverModelRefusals = source?.RecoverModelRefusals ?? true,
             ModelRequest = source?.ModelRequest?.Snapshot(),
+            LocalInferenceRoute = source?.LocalInferenceRoute,
             StrategyId = source?.StrategyId,
             SuppressStructuredOutputRetry = source?.SuppressStructuredOutputRetry ?? false,
             ResponseContentValidator = source?.ResponseContentValidator,
@@ -3101,6 +3143,7 @@ public partial class LlmRouter : ILlmRouter
             RequestControl = source?.RequestControl,
             RequestCancellationToken = source?.RequestCancellationToken ?? CancellationToken.None,
             ProviderExecutionStartCallback = source?.ProviderExecutionStartCallback,
+            ModelScoutProgress = source?.ModelScoutProgress,
             UserId = source?.UserId,
             SessionId = source?.SessionId,
             TurnId = source?.TurnId,

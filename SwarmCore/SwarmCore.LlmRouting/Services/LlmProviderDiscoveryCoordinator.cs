@@ -300,6 +300,12 @@ public sealed class LlmProviderDiscoveryCoordinator
                 "Provider model discovery timed out.",
                 deferredWhenUnavailable: true);
         }
+        catch (LlmRouteTemporarilyUnavailableException)
+        {
+            await worker.CompletionObserved.Task.ConfigureAwait(false);
+            return ModelSnapshot(state, identity, "Provider model discovery is waiting for capacity.",
+                deferredWhenUnavailable: true);
+        }
         catch (Exception ex)
         {
             await worker.CompletionObserved.Task.ConfigureAwait(false);

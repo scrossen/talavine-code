@@ -3,11 +3,14 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.LlmRouting;
+using Microsoft.Extensions.DependencyInjection;
+using SwarmCore.LlmRouting.Providers;
 
 namespace SwarmCore.LlmRouting.LocalRuntime;
 
 public sealed record OllamaInstalledModel(string Name, string Digest, long SizeBytes, IReadOnlyList<string> Capabilities, bool IsOnDevice = false)
 {
+    public bool HasInstalledWeights { get; init; }
     public bool SupportsTools => Capabilities.Contains("tools", StringComparer.OrdinalIgnoreCase);
 }
 public sealed record OllamaInventory(string Version, IReadOnlyList<OllamaInstalledModel> Models);
@@ -21,6 +24,10 @@ public sealed record OllamaModelTest(bool Passed, string Message, TimeSpan Elaps
 public sealed partial class OllamaSetupClient(IHttpClientFactory http)
 {
     public const string DefaultEndpoint = "http://127.0.0.1:11434";
+
+    public static void ConfigureHttpClient(IServiceCollection services) =>
+        services.AddHttpClient(OllamaLlmProvider.VerifiedLocalClient)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
 
     public static string ValidateEndpoint(string endpoint)
     {
@@ -61,6 +68,7 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
             var name = item.GetProperty("name").GetString()!;
             var capabilities = Strings(item, "capabilities");
             var onDevice = false;
+            var installedWeights = false;
                 // Show is also the locality authority: a cloud model can be copied to an arbitrary alias.
                 try
                 {
@@ -70,10 +78,12 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
                     capabilities = Strings(show.RootElement, "capabilities");
                     var remoteHost = show.RootElement.TryGetProperty("remote_host", out var remote) ? remote.GetString() : null;
                     var recognized = show.RootElement.TryGetProperty("capabilities", out _) || show.RootElement.TryGetProperty("model_info", out _);
-                    onDevice = OllamaModelLocalityPolicy.HasAuthoritativeOnDeviceEvidence(name, recognized, remoteHost);
+                    onDevice = OllamaModelLocalityPolicy.HasAuthoritativeOnDeviceEvidence(name, recognized, remoteHost)
+                        && !(show.RootElement.TryGetProperty("remote_model", out var remoteModel) && !string.IsNullOrWhiteSpace(remoteModel.GetString()));
+                    installedWeights = show.RootElement.TryGetProperty("model_info", out var info) && OllamaModelLocalityPolicy.HasInstalledWeights(info);
                 }
                 catch (HttpRequestException) { }
-                return new OllamaInstalledModel(name, item.GetProperty("digest").GetString()!, Number(item, "size"), capabilities, onDevice);
+                return new OllamaInstalledModel(name, item.GetProperty("digest").GetString()!, Number(item, "size"), capabilities, onDevice) { HasInstalledWeights = installedWeights };
             }
             finally { slots.Release(); }
         })).ConfigureAwait(false);
@@ -111,41 +121,68 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
     }
 
     /// <summary>A small real tool-call probe, not a coding benchmark or a grant of tool authority.</summary>
-    public async Task<OllamaModelTest> TestAsync(string endpoint, string model, CancellationToken ct = default)
+    public async Task<OllamaModelTest> TestAsync(string endpoint, string model, CancellationToken ct = default) =>
+        (await TestCoreAsync(endpoint, model, null, null, ct).ConfigureAwait(false)).AsModelTest();
+
+    public async Task<OllamaModelTest> TestExactAsync(string endpoint, string model, string expectedDigest, Action checkBeforeDispatch, CancellationToken ct) =>
+        (await ProbeExactAsync(endpoint, model, expectedDigest, checkBeforeDispatch, ct).ConfigureAwait(false)).AsModelTest();
+
+    public Task<OllamaToolProbeResult> ProbeExactAsync(string endpoint, string model, string expectedDigest, Action checkBeforeDispatch, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectedDigest);
+        return TestCoreAsync(endpoint, model, expectedDigest, checkBeforeDispatch, ct);
+    }
+
+    private async Task<OllamaToolProbeResult> TestCoreAsync(string endpoint, string model, string? expectedDigest, Action? checkBeforeDispatch, CancellationToken ct)
     {
         endpoint = ValidateEndpoint(endpoint); model = NormalizeModel(model);
-        var before = (await InventoryAsync(endpoint, ct).ConfigureAwait(false)).Models.SingleOrDefault(m => m.Name == model)
+        var key = ManagedOllamaArtifact.ModelKey(model);
+        var before = (await InventoryAsync(endpoint, ct).ConfigureAwait(false)).Models.SingleOrDefault(m => ManagedOllamaArtifact.ModelKey(m.Name) == key)
             ?? throw new InvalidOperationException("Install this exact model before testing it.");
+        if (expectedDigest is not null && !ManagedOllamaArtifact.SameDigest(expectedDigest, before.Digest))
+            throw new InvalidOperationException("The installed model changed. Refresh its version before testing.");
         if (!before.IsOnDevice) throw new InvalidOperationException("Ollama did not confirm on-device execution for this model. The local test was not sent.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromMinutes(3));
         using var client = Client(); client.Timeout = Timeout.InfiniteTimeSpan;
         var watch = System.Diagnostics.Stopwatch.StartNew();
+        checkBeforeDispatch?.Invoke();
         using var response = await client.PostAsJsonAsync(endpoint + "/api/chat", new
         {
-            model, stream = false, think = false, keep_alive = "5m",
+            model = before.Name, stream = false, think = false, keep_alive = "5m",
             messages = new[] { new { role = "user", content = "Call report_ready with ready=true. Do not write prose." } },
             tools = new[] { new { type = "function", function = new { name = "report_ready", description = "Report readiness for this isolated test. No external action is performed.",
                 parameters = new { type = "object", properties = new { ready = new { type = "boolean" } }, required = new[] { "ready" } } } } },
             options = new { num_ctx = 4096, num_predict = 128, temperature = 0 }
         }, timeout.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false));
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
+            new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = json.RootElement;
-        var passed = root.TryGetProperty("message", out var message) && message.TryGetProperty("tool_calls", out var calls)
+        if (root.ValueKind != JsonValueKind.Object || root.TryGetProperty("error", out _)
+            || !root.TryGetProperty("done", out var done) || done.ValueKind != JsonValueKind.True
+            || !root.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Ollama did not return a complete tool test response.");
+        if (!root.TryGetProperty("model", out var reported) || reported.ValueKind != JsonValueKind.String
+            || reported.GetString() is not { Length: > 0 } reportedModel || ManagedOllamaArtifact.ModelKey(reportedModel) != key)
+            throw new InvalidDataException("Ollama did not confirm the exact tested model in its response.");
+        var passed = message.TryGetProperty("tool_calls", out var calls)
             && calls.ValueKind == JsonValueKind.Array && calls.GetArrayLength() == 1
-            && calls[0].TryGetProperty("function", out var function) && function.GetProperty("name").GetString() == "report_ready"
+            && calls[0].ValueKind == JsonValueKind.Object && calls[0].TryGetProperty("function", out var function)
+            && function.ValueKind == JsonValueKind.Object && function.TryGetProperty("name", out var name)
+            && name.ValueKind == JsonValueKind.String && name.GetString() == "report_ready"
             && function.TryGetProperty("arguments", out var arguments) && arguments.ValueKind == JsonValueKind.Object
             && arguments.TryGetProperty("ready", out var ready) && ready.ValueKind == JsonValueKind.True;
-        var after = (await InventoryAsync(endpoint, ct).ConfigureAwait(false)).Models.SingleOrDefault(m => m.Name == model);
-        if (after?.Digest != before.Digest) throw new InvalidOperationException("The model changed during the test. Test its new version again.");
-        return new(passed, passed ? "Passed a real local tool-call test. Coding quality still depends on the task."
-            : "The model loaded but did not return the requested tool call. Try another model or update Ollama.", watch.Elapsed);
+        var after = (await InventoryAsync(endpoint, ct).ConfigureAwait(false)).Models.SingleOrDefault(m => ManagedOllamaArtifact.ModelKey(m.Name) == key);
+        if (after is not { IsOnDevice: true } || !ManagedOllamaArtifact.SameDigest(after.Digest, before.Digest))
+            throw new InvalidOperationException("The model changed during the test. Test its new version again.");
+        ct.ThrowIfCancellationRequested();
+        return new(passed ? OllamaToolProbeVerdict.Passed : OllamaToolProbeVerdict.Failed, DateTimeOffset.UtcNow, watch.Elapsed);
     }
 
     private HttpClient Client()
     {
-        var client = http.CreateClient(); client.MaxResponseContentBufferSize = 8 * 1024 * 1024; return client;
+        var client = http.CreateClient(OllamaLlmProvider.VerifiedLocalClient); client.MaxResponseContentBufferSize = 8 * 1024 * 1024; return client;
     }
     private static async Task<JsonDocument> GetAsync(HttpClient client, string url, CancellationToken ct)
     {

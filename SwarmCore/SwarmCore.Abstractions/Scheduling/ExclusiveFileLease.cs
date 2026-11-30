@@ -6,6 +6,9 @@ namespace SwarmCore.Abstractions.Scheduling;
 public static class ExclusiveFileLease
 {
     public static IDisposable? TryAcquire(string path)
+        => TryOpen(path);
+
+    public static FileStream? TryOpen(string path)
     {
         try
         {

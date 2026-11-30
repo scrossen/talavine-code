@@ -76,11 +76,19 @@
         {
             <div class="chat-changes__diff">
                 <div class="chat-changes__diff-title">@selected.Path</div>
+                @if (selected.OriginalPath is { } original)
+                {
+                    <div class="chat-changes__empty">Renamed or copied from <bdi>@original</bdi></div>
+                }
                 @if (FileActions is not null)
                 {
                     @FileActions(selected)
                 }
-                @if (_diffLoading)
+                @if (FileReview is not null)
+                {
+                    @FileReview(selected)
+                }
+                else if (_diffLoading)
                 {
                     <div class="chat-changes__empty">Loading diff...</div>
                 }
@@ -115,10 +123,12 @@
     [Parameter] public string AriaLabel { get; set; } = "Changes";
     /// <summary>Shows a close button when set.</summary>
     [Parameter] public EventCallback OnClose { get; set; }
-    /// <summary>Reports the number of changed files after each refresh.</summary>
+    /// <summary>Reports the number of changed files after each refresh, or zero to clear an unavailable count.</summary>
     [Parameter] public EventCallback<int> OnCountChanged { get; set; }
     /// <summary>Per-file actions (for example "open") shown above the selected file's diff.</summary>
     [Parameter] public RenderFragment<ChangedFile>? FileActions { get; set; }
+    /// <summary>Optional host-owned revision review for the selected file.</summary>
+    [Parameter] public RenderFragment<ChangedFile>? FileReview { get; set; }
     /// <summary>Shows a collapse toggle; a collapsed panel keeps only its header (with the file count).</summary>
     [Parameter] public bool Collapsible { get; set; }
     /// <summary>Collapsed state. Owner-controlled when <see cref="CollapsedChanged"/> is set; otherwise the initial state.</summary>
@@ -174,7 +184,11 @@
                 _cts.Cancel();
                 _cts.Dispose();
                 _cts = new CancellationTokenSource();
-                _status = null; _selected = null; _diff = null; _diffError = null; _diffTruncated = false; _error = null;
+                ++_gen;
+                _status = null;
+                _error = null;
+                _loading = false;
+                ClearSelection();
             }
             await RefreshAsync();
         }
@@ -193,33 +207,50 @@
         {
             var result = await Task.Run(() => source.GetStatusAsync(ct), ct);
             if (gen != _gen) return;
-            if (result is null) { _error = "The working tree status is unavailable."; _status = null; }
-            else if (result.Error is not null) { _error = result.Error; _status = null; }
-            else _status = result;
-            if (_selected is not null && _status is not null)
+            _error = result is null ? "The working tree status is unavailable." : result.Error;
+            _status = _error is null ? result : null;
+            if (_selected is { } selected)
             {
-                var current = _status.Files.FirstOrDefault(e => e.Path == _selected.Path);
-                if (current is null) { _selected = null; _diff = null; _diffError = null; }
+                var current = _status?.Files.FirstOrDefault(e => e.Path == selected.Path);
+                if (current is null) ClearSelection();
                 else { _selected = current; await LoadDiffAsync(current); }
             }
         }
         catch (OperationCanceledException) { return; }
-        catch (Exception ex) { if (gen == _gen) { _error = ex.Message; _status = null; } }
+        catch (Exception ex)
+        {
+            if (gen == _gen)
+            {
+                _error = ex.Message;
+                _status = null;
+                ClearSelection();
+            }
+        }
         finally { if (gen == _gen) _loading = false; }
-        if (gen == _gen && _status is not null) await OnCountChanged.InvokeAsync(_status.Files.Count);
+        if (gen == _gen && !ct.IsCancellationRequested) await OnCountChanged.InvokeAsync(_status?.Files.Count ?? 0);
     }
 
     private async Task SelectAsync(ChangedFile entry)
     {
-        if (_selected?.Path == entry.Path) { _selected = null; _diff = null; _diffError = null; ++_diffGen; return; }
+        if (_selected?.Path == entry.Path) { ClearSelection(); return; }
         _selected = entry;
         await LoadDiffAsync(entry);
+    }
+
+    private void ClearSelection()
+    {
+        ++_diffGen;
+        _selected = null;
+        _diff = null;
+        _diffError = null;
+        _diffTruncated = false;
+        _diffLoading = false;
     }
 
     private async Task LoadDiffAsync(ChangedFile entry)
     {
         var source = Source;
-        if (source is null) return;
+        if (source is null || FileReview is not null) return;
         var gen = ++_diffGen;
         _diffLoading = true;
         _diff = null;

@@ -16,6 +16,8 @@ public sealed class FileGoalReports(SwarmCodeDataPaths paths, FileCodingGoalStor
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
     private readonly string _path = Path.Combine(paths.RootDirectory, "goals", "reports.json");
+    public Task<int> DeleteForGoalsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+        => Access((doc, _) => doc.Reports.RemoveAll(r => ids.Contains(r.GoalId)), true, ct);
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     public Task<GoalReport> RecordAsync(Guid goalId, string conversationId, string leaseToken, GoalReportDraft draft, CancellationToken ct = default)

@@ -51,7 +51,8 @@ public static class ModelScoutProviderProbeCoordinator
             return new ModelScoutProviderProbe(
                 false,
                 "Provider validation timed out before its model inventory could be checked.",
-                []);
+                [],
+                Deferred: true);
         }
 
         var catalog = await coordinator.GetModelCatalogAsync(

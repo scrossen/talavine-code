@@ -51,7 +51,8 @@ public sealed class ExternalMcpServersFile(SwarmCodeDataPaths paths)
     public string Path => paths.McpServersPath;
 
     /// <summary>Save a shared Streamable HTTP endpoint. The file contains a vault reference, never its value.</summary>
-    public string? UpsertHttp(string name, string url, string? bearerTokenReference = null, bool trusted = false, bool required = false)
+    public string? UpsertHttp(string name, string url, string? bearerTokenReference = null, bool trusted = false, bool required = false,
+        bool requireUnchanged = false, string? expectedEntry = null)
     {
         if (!IsValidName(name) || string.Equals(name, McpServerLaunch.DefaultServerName, StringComparison.OrdinalIgnoreCase))
             return "Use a valid server name other than the reserved credential bridge name.";
@@ -66,6 +67,10 @@ public sealed class ExternalMcpServersFile(SwarmCodeDataPaths paths)
             if (root is null) return McpClientConfigEdit.Refused("The server list must be an object.");
             var servers = root[JsonMcpServersConfigFormat.ServersPropertyName] as System.Text.Json.Nodes.JsonObject ?? new();
             if (servers.Parent is null) root[JsonMcpServersConfigFormat.ServersPropertyName] = servers;
+            if (requireUnchanged && servers.Any(pair => pair.Key.Equals(name, StringComparison.OrdinalIgnoreCase) && pair.Key != name))
+                return McpClientConfigEdit.Refused("The saved connection name changed during sign-in. Its current settings were kept.");
+            if (requireUnchanged && servers[name]?.ToJsonString() != expectedEntry)
+                return McpClientConfigEdit.Refused("The saved connection changed during sign-in. Its current settings were kept. Refresh and try again.");
             var entry = servers[name]?.DeepClone() as System.Text.Json.Nodes.JsonObject ?? new();
             JsonMcpServersConfigFormat.ClearLaunchCoordinates(entry);
             entry.Remove(ExternalMcpServer.TrustedProperty);
@@ -85,16 +90,46 @@ public sealed class ExternalMcpServersFile(SwarmCodeDataPaths paths)
             : result.Problem ?? "The HTTP server could not be saved.";
     }
 
+    /// <summary>Checked per-entry baseline for a long-running host operation such as browser sign-in.</summary>
+    public string? ReadEntryBaseline(string name)
+    {
+        var snapshot = _store.Read(Path);
+        if (snapshot.Problem is not null) throw new InvalidOperationException("The saved connection settings could not be read; they were kept.");
+        var document = JsonMcpServersConfigFormat.ReadAll(snapshot.Content);
+        if (!document.IsValid) throw new InvalidOperationException("The saved connection settings are invalid; they were kept.");
+        var root = System.Text.Json.Nodes.JsonNode.Parse(snapshot.Content ?? "{}") as System.Text.Json.Nodes.JsonObject;
+        return root?[JsonMcpServersConfigFormat.ServersPropertyName]?[name]?.ToJsonString();
+    }
+
+    /// <summary>The parsed entry and its CAS baseline come from the same immutable file read.</summary>
+    public (ExternalMcpServer? Server, string? Baseline) ReadEntryForUpdate(string name)
+    {
+        var snapshot = _store.Read(Path);
+        if (snapshot.Problem is not null) throw new InvalidOperationException("Saved connection settings could not be read.");
+        var parsed = ReadSnapshot(snapshot);
+        if (parsed.Problems.Count != 0) throw new InvalidOperationException("Saved connection settings need review; nothing was replaced.");
+        var server = parsed.Servers.SingleOrDefault(item => item.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        var root = System.Text.Json.Nodes.JsonNode.Parse(snapshot.Content ?? "{}") as System.Text.Json.Nodes.JsonObject;
+        return (server, root?[JsonMcpServersConfigFormat.ServersPropertyName]?[server?.Name ?? name]?.ToJsonString());
+    }
+
     public ExternalMcpServersSnapshot Read()
     {
         if (!File.Exists(Path)) return ExternalMcpServersSnapshot.Empty;
         var snapshot = _store.Read(Path);
+        return ReadSnapshot(snapshot);
+    }
+
+    private static ExternalMcpServersSnapshot ReadSnapshot(McpClientConfigSnapshot snapshot)
+    {
         if (snapshot.Problem is not null) return new([], [snapshot.Problem]);
         var document = JsonMcpServersConfigFormat.ReadAll(snapshot.Content);
         if (!document.IsValid) return new([], [document.Problem ?? "The MCP server list could not be read."]);
 
         var servers = new List<ExternalMcpServer>();
         var problems = new List<string>();
+        if (document.Servers.GroupBy(item => item.Name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
+            return new([], ["Connection names must be unique regardless of letter case."]);
         foreach (var entry in document.Servers)
         {
             if (!IsValidName(entry.Name))
@@ -192,12 +227,23 @@ public sealed class ExternalMcpServersFile(SwarmCodeDataPaths paths)
     }
 
     /// <summary>Removes one server. Returns null on success (including when it was not listed), otherwise why nothing was written.</summary>
-    public string? Remove(string name)
+    public string? Remove(string name, bool requireUnchanged = false, string? expectedEntry = null)
     {
-        if (!File.Exists(Path)) return null;
-        var result = _store.Update(Path, snapshot => snapshot.Exists
-            ? _format.Remove(snapshot.Content, name, new McpClientConfigTextStyle(snapshot.NewLine))
-            : McpClientConfigEdit.Unchanged());
+        if (!File.Exists(Path) && !requireUnchanged) return null;
+        var result = _store.Update(Path, snapshot =>
+        {
+            if (requireUnchanged)
+            {
+                var document = JsonMcpServersConfigFormat.ReadAll(snapshot.Content);
+                if (!document.IsValid) return McpClientConfigEdit.Refused(document.Problem ?? "The server list is invalid.");
+                var root = System.Text.Json.Nodes.JsonNode.Parse(snapshot.Content ?? "{}") as System.Text.Json.Nodes.JsonObject;
+                var servers = root?[JsonMcpServersConfigFormat.ServersPropertyName] as System.Text.Json.Nodes.JsonObject;
+                if (servers?.Any(pair => pair.Key.Equals(name, StringComparison.OrdinalIgnoreCase) && pair.Key != name) == true
+                    || servers?[name]?.ToJsonString() != expectedEntry)
+                    return McpClientConfigEdit.Refused("The saved connection changed. Its settings and credentials were kept.");
+            }
+            return snapshot.Exists ? _format.Remove(snapshot.Content, name, new McpClientConfigTextStyle(snapshot.NewLine)) : McpClientConfigEdit.Unchanged();
+        });
         return result.Outcome is McpClientConfigWriteOutcome.Changed or McpClientConfigWriteOutcome.Unchanged ? null : result.Problem ?? "The MCP server list could not be saved.";
     }
 

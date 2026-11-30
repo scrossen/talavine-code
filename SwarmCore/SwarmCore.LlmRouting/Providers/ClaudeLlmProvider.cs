@@ -51,9 +51,11 @@ public class ClaudeLlmProvider : LlmProviderBase, ILlmModelCatalogProvider
 
     private async Task<List<string>> DiscoverModelsAsync(bool strict, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         try
         {
             var apiKey = await GetApiKeyAsync();
+            ct.ThrowIfCancellationRequested();
             using var client = HttpClientFactory.CreateClient();
             client.DefaultRequestHeaders.Add("x-api-key", apiKey);
             client.DefaultRequestHeaders.Add("anthropic-version", AnthropicApiVersion);
@@ -81,7 +83,7 @@ public class ClaudeLlmProvider : LlmProviderBase, ILlmModelCatalogProvider
             Logger.LogInformation("Claude: fetched {Count} models from API", _cachedModels.Count);
             return _cachedModels;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             if (strict) throw new InvalidOperationException("Could not load the provider model catalog. Check the connection and refresh, or enter a custom model ID.", ex);
             Logger.LogDebug(ex, "Failed to fetch Claude model list from API; using defaults");

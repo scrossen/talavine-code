@@ -1,9 +1,8 @@
 <Project>
   <PropertyGroup>
-    <MauiVersion>11.0.0-rc.2.26505.5</MauiVersion>
-    <!-- Every project targets .NET 11 (RC2). -->
+    <MauiVersion>11.0.0</MauiVersion>
+    <!-- Application and shared projects target the .NET 11 GA SDK/runtime. -->
     <TalavineTargetNetVersion>11.0</TalavineTargetNetVersion>
-    <TalavineMauiCanaryVersion>11.0.0-rc.2.26513.6</TalavineMauiCanaryVersion>
 
     <!--
       Mac Catalyst target selection. The development and stable names are kept
@@ -13,14 +12,8 @@
     -->
     <TalavineMacDevelopmentTargetFramework>net11.0-maccatalyst</TalavineMacDevelopmentTargetFramework>
     <TalavineMacStableTargetFramework>net11.0-maccatalyst</TalavineMacStableTargetFramework>
-    <!--
-      The workload set's original RC2 MAUI application packages predate MAUI's
-      Xcode 27 adoption and abort at startup with a MauiSearchBar registrar
-      TypeLoadException. Pin the first validated post-adoption RC2 daily while
-      retaining the official workload SDK/tasks installed by the workload set.
-    -->
-    <TalavineMacMauiVersion>11.0.0-rc.2.26513.6</TalavineMacMauiVersion>
-    <TalavineStableMauiVersion>11.0.0-rc.2.26505.5</TalavineStableMauiVersion>
+    <TalavineMacMauiVersion>$(MauiVersion)</TalavineMacMauiVersion>
+    <TalavineStableMauiVersion>$(MauiVersion)</TalavineStableMauiVersion>
 
     <!-- Speed up development builds -->
     <UseXamlPreCompilation>false</UseXamlPreCompilation>

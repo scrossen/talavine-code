@@ -13,7 +13,7 @@ public sealed class ConversationJobFileLockTests : TempDirTest
         // the write must keep its new snapshot until Windows permits replacement.
         var release = new Thread(() => { Thread.Sleep(120); reader.Dispose(); });
         release.Start();
-        try { store.Save("conv", new() { State = "Running", Request = "new" }); }
+        try { store.Save("conv", store.Load("conv")! with { State = "Running", Request = "new" }); }
         finally { release.Join(); }
         Assert.Equal("new", store.Load("conv")!.Request);
         Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(path)!, "*.tmp"));
@@ -28,7 +28,7 @@ public sealed class ConversationJobFileLockTests : TempDirTest
         var original = File.ReadAllBytes(path);
         using (var reader = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            var error = await Record.ExceptionAsync(() => Task.Run(() => store.Save("conv", new() { Request = "new" })).WaitAsync(TimeSpan.FromSeconds(3)));
+            var error = await Record.ExceptionAsync(() => Task.Run(() => store.Save("conv", store.Load("conv")! with { Request = "new" })).WaitAsync(TimeSpan.FromSeconds(3)));
             var denied = Assert.IsType<UnauthorizedAccessException>(error);
             Assert.Equal(5, denied.HResult & 0xffff);
             Assert.Equal(original, File.ReadAllBytes(path));

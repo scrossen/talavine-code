@@ -16,6 +16,7 @@
   </ItemGroup>
   <ItemGroup><Using Include="Xunit" /></ItemGroup>
   <ItemGroup><Compile Include="../TestSupport/TestTempRoot.cs" Link="TestSupport/TestTempRoot.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../SwarmCore/Testing/FileSystemLinks.cs" Link="TestSupport/FileSystemLinks.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../TestSupport/SqliteTestScratchCleanup.cs" Link="TestSupport/SqliteTestScratchCleanup.cs" /></ItemGroup>
   <ItemGroup>
     <Compile Remove="AppRuntimeFixture/**/*.cs" />

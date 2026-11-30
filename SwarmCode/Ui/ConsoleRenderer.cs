@@ -103,8 +103,11 @@ public sealed class ConsoleRenderer
         if (evt is TurnUsageReported usage)
         {
             // Providers report deltas; native and API lanes alike. Kept for /cost and /status.
-            TurnTokens = (TurnTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
-            SessionTokens = (SessionTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
+            if (!usage.Estimated)
+            {
+                TurnTokens = (TurnTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
+                SessionTokens = (SessionTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
+            }
             if (usage.CostUsd is { } cost) SessionCostUsd = (SessionCostUsd ?? 0) + cost;
         }
         if (_options.Json)
@@ -195,9 +198,13 @@ public sealed class ConsoleRenderer
                     CodingAcceptanceStatus.Failed => "acceptance failed",
                     _ => "completion unverified"
                 };
-                _diag.WriteLine(Paint($"[{status}: {acceptance.Result.Summary}]", acceptance.Result.Status == CodingAcceptanceStatus.Passed ? Cyan : Yellow));
-                foreach (var check in acceptance.Result.Checks.Where(c => !c.Passed))
-                    _diag.WriteLine(Paint($"  {check.Name}: exit {check.ExitCode?.ToString() ?? "unavailable"}{(check.TimedOut ? " (timed out)" : "")}", Yellow));
+                if (acceptance.Result.Checks.Count == 0)
+                    _diag.WriteLine(Paint($"[{status}: {acceptance.Result.Summary}]", acceptance.Result.Status == CodingAcceptanceStatus.Passed ? Cyan : Yellow));
+                else
+                {
+                    _diag.WriteLine("[verification]");
+                    foreach (var check in acceptance.Result.Checks) RenderVerificationCheck(check);
+                }
                 if (_options.Quiet && acceptance.Result.Status != CodingAcceptanceStatus.Failed && FinalText is not null)
                     _out.WriteLine(FinalText);
                 _atLineStart = true;
@@ -301,6 +308,41 @@ public sealed class ConsoleRenderer
                 break;
         }
     }
+
+    private void RenderVerificationCheck(CodingAcceptanceCheck check)
+    {
+        var exit = $"exit {check.ExitCode?.ToString() ?? "unavailable"}{(check.TimedOut ? " (timed out)" : "")}";
+        var name = DiagnosticField(check.Name);
+        if (check.TestEvidence is not { } test)
+        {
+            _diag.WriteLine($"  {name}: command check {(check.Passed ? "passed" : "failed")} · {exit}");
+            return;
+        }
+        var label = test.Status switch
+        {
+            CodingTestRunStatus.Passed => "tests passed at recorded source",
+            CodingTestRunStatus.FailedTests => "tests failed",
+            CodingTestRunStatus.NoTests when test.Counts is { Total: > 0, Executed: 0 } => "no tests executed",
+            CodingTestRunStatus.NoTests => "no tests discovered",
+            CodingTestRunStatus.ProcessFailed => "test command failed",
+            CodingTestRunStatus.MissingReport => "test report missing",
+            CodingTestRunStatus.InvalidReport => "test report unreadable",
+            CodingTestRunStatus.InconsistentReport => "test report disagrees with the run",
+            CodingTestRunStatus.SourceUnavailable => "test source unavailable",
+            CodingTestRunStatus.SourceChanged => "source changed during tests",
+            _ => "test result unavailable",
+        };
+        _diag.WriteLine($"  {name}: {label} · {exit}");
+        if (test.Counts is { } counts)
+            _diag.WriteLine($"    {counts.Total} total · {counts.Executed} executed · {counts.Passed} passed · {counts.Failed} failed · {counts.Errors} errors · {counts.Skipped} skipped");
+        if (test.Source is { } source)
+            _diag.WriteLine($"    Recorded source: {DiagnosticField(source.Reference)} {DiagnosticField(source.Revision)}");
+        if (test.Status != CodingTestRunStatus.Passed && !string.IsNullOrWhiteSpace(test.Message))
+            _diag.WriteLine($"    {DiagnosticField(test.Message)}");
+    }
+
+    private static string DiagnosticField(string? value) =>
+        value is null ? "unavailable" : new string(value.Take(250).Select(ch => char.IsControl(ch) ? ' ' : ch).ToArray());
 
     private void RenderJson(TurnEvent evt)
     {

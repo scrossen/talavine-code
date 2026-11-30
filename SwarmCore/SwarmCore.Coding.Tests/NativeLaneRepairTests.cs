@@ -33,7 +33,7 @@ public sealed class NativeLaneRepairTests
     {
         var channel = Channel.CreateUnbounded<TurnEvent>();
         var transcript = new List<ChatMessage>();
-        var names = new Dictionary<string, (string Name, DateTime Started)>(StringComparer.Ordinal);
+        var names = new Dictionary<string, (string Name, DateTime Started, JsonObject? Input)>(StringComparer.Ordinal);
         var assistant = (JsonObject)JsonNode.Parse("""{"type":"assistant","message":{"content":[{"type":"text","text":"Editing."},{"type":"tool_use","id":"toolu_1","name":"Edit","input":{"file_path":"a.cs"}}]}}""")!;
         ClaudeCodeNativeLaneRunner.HandleAssistant(assistant, "t", channel.Writer, transcript, names);
         Assert.Contains(transcript, m => m.Parts.OfType<ToolUsePart>().Any(p => p.Id == "toolu_1"));
@@ -52,7 +52,7 @@ public sealed class NativeLaneRepairTests
     {
         var channel = Channel.CreateUnbounded<TurnEvent>();
         var transcript = new List<ChatMessage>();
-        var names = new Dictionary<string, (string Name, DateTime Started)>(StringComparer.Ordinal) { ["toolu_1"] = ("Read", DateTime.UtcNow) };
+        var names = new Dictionary<string, (string Name, DateTime Started, JsonObject? Input)>(StringComparer.Ordinal) { ["toolu_1"] = ("Read", DateTime.UtcNow, null) };
         var user = (JsonObject)JsonNode.Parse("""{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"line 1"}],"is_error":false}]}}""")!;
         ClaudeCodeNativeLaneRunner.HandleToolResults(user, "t", channel.Writer, transcript, names);
         var part = Assert.IsType<ToolResultPart>(Assert.Single(Assert.Single(transcript).Parts));
@@ -67,6 +67,7 @@ public sealed class NativeLaneRepairTests
 
     [Theory]
     [InlineData("You are not logged in. Please run /login", LlmFailureCategory.AuthInvalid)]
+    [InlineData(RefusalDetectorTests.SubscriptionDenied, LlmFailureCategory.AuthInvalid)]
     [InlineData("Error: 401 unauthorized", LlmFailureCategory.AuthInvalid)]
     [InlineData("usage limit reached, resets at 3pm", LlmFailureCategory.RateLimit)]
     [InlineData("HTTP 429 rate_limit_error", LlmFailureCategory.RateLimit)]

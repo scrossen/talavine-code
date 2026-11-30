@@ -16,12 +16,9 @@
     <div class="sc-repo__actions">
         <button type="button" class="sc-btn sc-btn--sm sc-grow" @onclick="OpenAsync" disabled="@State.IsOpeningWorkspace">Open…</button>
         <button type="button" class="sc-btn sc-btn--sm" @onclick="ToggleRecentAsync" aria-expanded="@(_showRecent ? "true" : "false")">Recent ▾</button>
-    </div>
-    <div class="sc-repo__actions">
-        <button type="button" class="sc-btn sc-btn--sm sc-grow" disabled="@State.IsOpeningWorkspace" @onclick='() => Nav.NavigateTo("/new-project")'>New Project…</button>
         @if (State.HasProject)
         {
-            <button type="button" class="sc-btn sc-btn--sm" disabled="@State.IsOpeningWorkspace" @onclick="CloseAsync">Close Project</button>
+            <button type="button" class="sc-btn sc-btn--sm" disabled="@State.IsOpeningWorkspace" title="Close project" aria-label="Close project" @onclick="CloseAsync">Close</button>
         }
     </div>
     @if (_showRecent)

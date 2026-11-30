@@ -44,7 +44,8 @@ public sealed class LocalModelServerDiscovery(ConfiguredModelCatalog catalog)
                     var models = await catalog.DiscoverAsync(source, timeout.Token).ConfigureAwait(false);
                     // Internal model workers can expose /v1/models with a file path instead
                     // of a public model ID. Their ephemeral ports are not user-facing routes.
-                    var model = models.FirstOrDefault(m => !Path.IsPathFullyQualified(m)
+                    var model = models.FirstOrDefault(m => !m.StartsWith('/')
+                        && !Path.IsPathFullyQualified(m)
                         && !(Uri.TryCreate(m, UriKind.Absolute, out var path) && path.IsFile));
                     return model is null ? null : source with { Model = model };
                 }

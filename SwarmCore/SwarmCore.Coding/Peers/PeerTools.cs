@@ -46,6 +46,12 @@ public static class PeerTools
             (input, ct) => InTurn(owner, async id =>
             {
                 if (!canDelegate()) throw new InvalidOperationException("Peer delegation requires a user-authorized turn and is unavailable in a child agent.");
+                if (SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required)
+                    throw new InvalidOperationException("This peer cannot enforce the task's local inference setting.");
+                // An external worker cannot claim this local root ledger. Keep cap activation
+                // fenced through assignment so the user cannot enable it between check and submit.
+                using var budgetFence = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Current is { } account
+                    ? await account.Store.OpenUnmeteredAsync(account.TaskId, ct).ConfigureAwait(false) : null;
                 return await peers.DelegateAsync(id, input, ct).ConfigureAwait(false);
             }), keywords: ["peer", "delegate", "swarm", "remote", "agent"]),
         ToolDescriptor.Create<PeersListInput, string>("peers.work", "coding.peers",
@@ -78,7 +84,7 @@ public static class PeerTools
 }
 
 public sealed class PeerToolRegistration(ICapabilityCatalog catalog, PeerCoordinator peers, ICurrentTurnContextAccessor turns,
-    PeerToolScope scope) : IHostedService
+    PeerToolScope scope) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

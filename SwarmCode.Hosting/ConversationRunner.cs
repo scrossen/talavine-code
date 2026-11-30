@@ -1,4 +1,5 @@
 using SwarmCore.Coding.Planning;
+using SwarmCore.Coding.Prompting;
 using System.Threading.Channels;
 using SwarmCore.Coding.Files;
 using Microsoft.Extensions.DependencyInjection;
@@ -48,6 +49,36 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private Task _journalTail = Task.CompletedTask;
     private readonly object _gate = new();
     private readonly IDisposable? _brokerSubscription;
+    private readonly FileTaskOwnership? _ownership;
+    private bool _taskReady;
+    private readonly bool _allowInstalledRepair;
+    internal bool RequireOpenedHookSession { get; init; }
+    private bool _hookSessionOpened;
+    // Replacing the owner generation for saved settings does not run repository exit hooks.
+    internal sealed record EditorHookSession(bool Opened, string? PendingContext);
+    private bool _replacingEditorRuntime;
+    internal EditorHookSession RetireEditorRuntime()
+    {
+        EditorHookSession hooks;
+        lock (_gate)
+        {
+            hooks = new(_hookSessionOpened, _pendingSessionContext);
+            _replacingEditorRuntime = true;
+        }
+        Dispose();
+        return hooks;
+    }
+    internal void RestoreEditorHookSession(EditorHookSession? hooks)
+    {
+        if (hooks is null) return;
+        lock (_gate) { _hookSessionOpened = hooks.Opened; _pendingSessionContext = hooks.PendingContext; }
+    }
+    private readonly bool _hasSavedExecution;
+    private bool AwaitingSavedHistory => _hasSavedExecution && !_taskReady;
+    private readonly SwarmCore.Coding.CodingTaskOwner? _taskOwner;
+    private readonly SwarmCore.Coding.Tools.BackgroundShell.BackgroundShellManager? _ownedShells;
+    private IDisposable? BindTaskOwner() => _taskOwner is null ? null : _ownership!.Bind(_taskOwner);
+    public IDisposable BeginTaskMaintenance() => _ownership!.BeginMaintenance(_taskOwner!);
     private readonly IDisposable? _questionSubscription;
     private CancellationTokenSource? _turnCts;
     private bool _completionCommitted;
@@ -66,6 +97,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private string _jobState = "Idle";
     private string? _jobRequest;
     private SwarmCore.Abstractions.Collaboration.TurnAssistanceOptions? _jobAssistance;
+    private bool _jobLocalInferenceOnly;
     private bool _jobOpinionsObtained;
     private CodingContinuationContext? _jobContinuation;
     private IReadOnlyList<CodingAttachment> _jobAttachments = [];
@@ -90,12 +122,19 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private ConversationPlan _plan = ConversationPlan.Empty;
     private bool _planMode;
     private bool _planProposed;
+    private long _planRevision;
+    private string? _proposalId, _proposalText;
+    private DateTime _proposalPlanUpdatedUtc;
+    private Guid? _lastPlanCommand;
+    private bool _savingPlan;
+    private Task? _planSave;
 
     public sealed record QueuedTurn(string Text, string? Lane, bool RequireApproval, bool? AllowHandOff)
     {
         public string Id { get; init; } = Guid.NewGuid().ToString("N");
         public string? ModelOverride { get; init; }
         public bool IsSteering { get; init; }
+        public bool LocalInferenceOnly { get; init; }
         public string? OriginalTask { get; init; }
         public CodingContinuationContext? Continuation { get; init; }
         public Guid? GoalId { get; init; }
@@ -112,28 +151,66 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         => _services.GetService<ILocalLlmRuntimeManager>()?.GetQueueSnapshotAsync(ct)
             ?? Task.FromResult(new LocalLlmRuntimeQueueSnapshot([], true));
 
-    public ConversationRunner(IServiceProvider services, string conversationId)
+    public ConversationRunner(IServiceProvider services, string conversationId, bool allowInstalledRepair = true)
     {
+        _allowInstalledRepair = allowInstalledRepair;
         _services = services;
         ConversationId = conversationId;
+        var birthStopGeneration = _stopGeneration;
+        RuntimeHandoffBirthControlFence = () =>
+        {
+            lock (_gate) return !_disposed && _stopGeneration == birthStopGeneration;
+        };
         _logger = services.GetRequiredService<ILogger<ConversationRunner>>();
         _broker = services.GetService<IPermissionBroker>() as UiPermissionBroker;
         _secrets = services.GetService<SecretIntake>();
         _jobs = services.GetService<FileConversationJobStore>();
         _journal = services.GetService<FileTranscriptJournal>();
-        if (_broker is not null) _brokerSubscription = _broker.Subscribe(OnPermissionRequested);
+        _ownership = services.GetService<FileTaskOwnership>() ?? _jobs?.Ownership ?? _journal?.Ownership
+            ?? (services.GetService<IConversationStore>() as FileConversationStore)?.Ownership
+            ?? (services.GetService<IAgentSessionStore>() as FileAgentSessionStore)?.Ownership;
         _questions = services.GetService<IUserQuestionBroker>() as UiUserQuestionBroker;
-        if (_questions is not null) _questionSubscription = _questions.Subscribe(OnQuestionRequested);
         _plans = services.GetService<IConversationPlanStore>();
-        if (_plans is not null) _plans.Changed += OnPlanChanged;
         _runAdmission = services.GetService<ConversationRunAdmission>() ?? ConversationRunAdmission.Shared;
-        _runAdmission.Available += OnRunAdmissionAvailable;
+        _runtimeWork = services.GetService<SwarmCore.Coding.RuntimeWorkAdmission>();
+        _taskOwner = _ownership?.Open(conversationId, services);
+        try
+        {
+            _ownedShells = _taskOwner is null ? null : services.GetService<SwarmCore.Coding.Tools.BackgroundShell.BackgroundShellManager>();
+            _hasSavedExecution = _ownership?.HasSavedExecution(conversationId) == true;
+            if (_broker is not null) _brokerSubscription = _broker.Subscribe(OnPermissionRequested);
+            if (_questions is not null) _questionSubscription = _questions.Subscribe(OnQuestionRequested);
+            if (_plans is not null) _plans.Changed += OnPlanChanged;
+            _runAdmission.Available += OnRunAdmissionAvailable;
+        }
+        catch
+        {
+            try
+            {
+                _runAdmission.Available -= OnRunAdmissionAvailable;
+                _brokerSubscription?.Dispose();
+                _questionSubscription?.Dispose();
+                if (_plans is not null) _plans.Changed -= OnPlanChanged;
+            }
+            finally { _taskOwner?.Dispose(); }
+            throw;
+        }
     }
 
     private readonly ConversationRunAdmission _runAdmission;
+    private readonly SwarmCore.Coding.RuntimeWorkAdmission? _runtimeWork;
+    private SwarmCore.Coding.RuntimeWorkAdmission? RuntimeWork => _runtimeWork;
+
+    /// <summary>Includes paused queues and operations that have not yet published a running turn.</summary>
+    public bool HasActiveOrQueuedWork
+    {
+        get { lock (_gate) return _running || _undoing || _forking || _clearing || _queueMutations > 0 || _queue.Count > 0; }
+    }
     private void OnRunAdmissionAvailable()
     {
+        lock (_gate) { if (_disposed) return; }
         StartNextQueued();
+        lock (_gate) { if (_taskOwner is not null && !_taskReady) return; }
         _ = Task.Run(async () =>
         {
             try { await TryContinueAfterInstalledRepairAsync(CancellationToken.None).ConfigureAwait(false); }
@@ -145,13 +222,15 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public ConversationPlan Plan { get { lock (_gate) return _plan; } }
 
     /// <summary>
-    /// Plan mode for this session's next turns (the person's toggle; in memory, off after a restart): the agent
+    /// Plan mode for this task's next turns (the person's saved choice): the agent
     /// investigates read-only and ends with a proposed plan. Host state only; the harness enforces it per lane.
     /// </summary>
     public bool PlanMode { get { lock (_gate) return _planMode; } }
 
+    public string? PendingProposalId { get { lock (_gate) return PlanAwaitingApproval ? _proposalId : null; } }
+
     /// <summary>True after a plan-mode turn delivered a plan and plan mode is still on: the person can approve it.</summary>
-    public bool PlanAwaitingApproval { get { lock (_gate) return _planMode && _planProposed && !_running; } }
+    public bool PlanAwaitingApproval { get { lock (_gate) return _planMode && _planProposed && !_running && _proposalPlanUpdatedUtc == _plan.UpdatedUtc; } }
 
     /// <summary>
     /// The person asked (<c>/compact</c>) for the working context to be compacted at the start of the next turn. Engine
@@ -174,24 +253,51 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         return true;
     }
 
-    public void SetPlanMode(bool enabled)
+    public void SetPlanMode(bool enabled) => SetPlanModeAsync(enabled).GetAwaiter().GetResult();
+
+    public Task SetPlanModeAsync(bool enabled) => SavePlanModeAsync(enabled, null);
+
+    private Task SavePlanModeAsync(bool enabled, Guid? operation)
     {
         lock (_gate)
         {
-            if (_planMode == enabled) return;
-            _planMode = enabled;
-            _planProposed = false;
+            if (_disposed || AwaitingSavedHistory || _savingPlan || _running || _clearing || _forking)
+                throw new InvalidOperationException("Wait for the current operation before changing the plan setting.");
+            if (_planMode == enabled && operation is null) return Task.CompletedTask;
+            _savingPlan = true;
+            return _planSave = CommitAsync();
         }
-        Changed?.Invoke();
+
+        async Task CommitAsync()
+        {
+            try
+            {
+                await PersistAsync(enabled, operation).ConfigureAwait(false);
+            }
+            finally { lock (_gate) _savingPlan = false; }
+            NotifyRouteSwitch();
+            StartNextQueued();
+        }
     }
 
-    /// <summary>Leaves plan mode and asks the agent to implement the approved plan (queued when a turn is running).</summary>
-    public async Task<bool> ApprovePlanAsync(string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto, bool? allowHandOff = null, string? modelOverride = null)
+    private void ChangePlanMode(bool enabled, Guid? command = null)
     {
-        lock (_gate) { _planMode = false; _planProposed = false; }
-        Changed?.Invoke();
-        if (TrySend(CodingPlanMode.ApprovalMessage, laneName, permissionMode, allowHandOff, modelOverride)) return true;
-        return await EnqueueAsync(CodingPlanMode.ApprovalMessage, laneName, permissionMode, allowHandOff, modelOverride).ConfigureAwait(false);
+        _planMode = enabled;
+        _planProposed = false;
+        _proposalId = _proposalText = null;
+        _lastPlanCommand = command;
+        ++_planRevision;
+    }
+
+    public Task<bool> ApprovePlanAsync(string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto, bool? allowHandOff = null, string? modelOverride = null, string? expectedProposalId = null)
+    {
+        lock (_gate)
+        {
+            if (!PlanAwaitingApproval || expectedProposalId is not null && expectedProposalId != _proposalId || !TrySendCore(CodingPlanMode.ApprovalMessage, laneName, permissionMode,
+                allowHandOff, modelOverride, false, null, null, null)) return Task.FromResult(false);
+            ChangePlanMode(false);
+            return Task.FromResult(true);
+        }
     }
 
     private void OnPlanChanged(string conversationId, ConversationPlan plan)
@@ -210,18 +316,21 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public bool IsRunning => _running;
 
     /// <summary>Lane the current or last turn ran on.</summary>
-    public string? ActiveLane { get; private set; }
-    public string? ActiveModel { get; private set; }
-    public string JobState { get { lock (_gate) return _jobState; } }
-    public DateTime? JobStartedUtc { get { lock (_gate) return _jobStarted; } }
+    private string? _chatLane, _chatModel;
+    public string? ActiveLane { get { lock (_gate) return _editActivity is { } edit ? edit.Selected?.Lane : _chatLane; } private set => _chatLane = value; }
+    public string? ActiveModel { get { lock (_gate) return _editActivity is { } edit ? edit.Selected?.Model : _chatModel; } private set => _chatModel = value; }
+    private IReadOnlyList<SwarmCore.Coding.Agents.AgentModelRoute> _observedModelRoutes = [];
+    public IReadOnlyList<SwarmCore.Coding.Agents.AgentModelRoute> ObservedModelRoutes { get { lock (_gate) return _observedModelRoutes; } }
+    public string JobState { get { lock (_gate) return _editActivity is null ? _jobState : _turnCts?.IsCancellationRequested == true ? "Stopping" : "Editing selection"; } }
+    public DateTime? JobStartedUtc { get { lock (_gate) return _editActivity?.Started ?? _jobStarted; } }
     public bool QueuePaused { get { lock (_gate) return _queuePaused; } }
-    public bool HasInterruptedWork { get { lock (_gate) return _jobState == "Interrupted" && _jobRequest is not null; } }
-    public TimeSpan Elapsed { get { lock (_gate) return _elapsed; } }
-    public int CompletedToolCalls { get { lock (_gate) return _completedToolCalls; } }
-    public long? ReportedTokens { get { lock (_gate) return _reportedTokens; } }
-    public decimal? ReportedCostUsd { get { lock (_gate) return _reportedCost; } }
-    public CodingAcceptanceResult? Acceptance { get { lock (_gate) return _acceptance; } }
-    public string? Phase { get { lock (_gate) return _phase; } }
+    public bool HasInterruptedWork { get { lock (_gate) return _editActivity is null && _jobState == "Interrupted" && _jobRequest is not null; } }
+    public TimeSpan Elapsed { get { lock (_gate) return _editActivity is { } edit ? DateTime.UtcNow - edit.Started : _elapsed; } }
+    public int CompletedToolCalls { get { lock (_gate) return _editActivity is null ? _completedToolCalls : 0; } }
+    public long? ReportedTokens { get { lock (_gate) return _editActivity is { } edit ? edit.ReportedTokens : _reportedTokens; } }
+    public decimal? ReportedCostUsd { get { lock (_gate) return _editActivity is null ? _reportedCost : null; } }
+    public CodingAcceptanceResult? Acceptance { get { lock (_gate) return _editActivity is null ? _acceptance : null; } }
+    public string? Phase { get { lock (_gate) return _editActivity is null ? _phase : "Preparing a selection edit"; } }
 
     /// <summary>Snapshot of the transcript; safe to enumerate from the UI thread.</summary>
     public IReadOnlyList<TranscriptEntry> Entries { get { lock (_gate) return _entries.ToList(); } }
@@ -235,6 +344,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     // Lifecycle hooks (SessionStart context waiting for the next lane message; the SessionEnd run started by Dispose).
     private string? _pendingSessionContext;
     private Task? _sessionEnd;
+    private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>
     /// Runs the SessionStart hooks for this session (<paramref name="source"/>: startup, resume or new). Context the hooks
@@ -244,6 +354,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public async Task RunSessionStartHooksAsync(string source, CancellationToken ct = default)
     {
         var result = await SwarmCodeTurnHooks.SessionStartAsync(_services, ConversationId, source, ct).ConfigureAwait(false);
+        lock (_gate) _hookSessionOpened = true;
         foreach (var warning in result.Warnings) AddNotice(NoticeKind.Info, warning);
         if (result.Context is null) return;
         lock (_gate) _pendingSessionContext = _pendingSessionContext is null ? result.Context : _pendingSessionContext + "\n\n" + result.Context;
@@ -285,6 +396,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// </summary>
     public async Task LoadHistoryAsync(CancellationToken ct = default)
     {
+        using var owner = BindTaskOwner();
+        if (owner is not null && !_taskReady) await TaskOwnerRecovery.CheckAsync(_services, ConversationId, ct).ConfigureAwait(false);
         // The stores complete synchronously, so run the whole load on the thread pool: a
         // caller on the UI dispatcher must not pay for file reads, migration writes, or
         // JSON folding of a long session.
@@ -314,9 +427,21 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 _queuePaused = saved.QueuePaused || saved.Queue.Count > 0;
                 ActiveLane = saved.ActiveLane;
                 ActiveModel = saved.ActiveModel;
+                if (saved.ActiveLane is { } savedLane && saved.ActiveModel is { } savedModel)
+                    _observedModelRoutes = [new(savedLane, null, savedModel, CodingModelLocation.Unknown, DateTime.UtcNow, "Saved last route; observation time is load time")];
                 _jobStarted = saved.StartedUtc;
                 _jobRequest = saved.Request;
                 _jobAssistance = saved.Assistance;
+                _jobLocalInferenceOnly = saved.LocalInferenceOnly;
+                _planMode = saved.PlanMode;
+                _planRevision = saved.PlanRevision;
+                _lastPlanCommand = saved.LastPlanCommand;
+                _proposalId = saved.ProposalId; _proposalText = saved.ProposalText;
+                _proposalPlanUpdatedUtc = saved.ProposalPlanUpdatedUtc;
+                _planProposed = _planMode && _proposalId is not null;
+                _savedRouteSwitchTurnId = saved.RouteSwitchTurnId ?? saved.RouteSwitches.LastOrDefault()?.TurnId;
+                _savedRouteSwitches = saved.RouteSwitches.Select(r => r.Status is RouteSwitchStatus.Applying or RouteSwitchStatus.Queued
+                    ? r with { Status = RouteSwitchStatus.Interrupted, Reason = "The run closed before the switch was confirmed." } : r).ToArray();
                 _jobOpinionsObtained = saved.OpinionsObtained;
                 _jobContinuation = saved.Continuation ?? (saved.Request is null ? null : new(saved.Request, []));
                 _jobAttachments = saved.Attachments;
@@ -332,6 +457,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             }
         }
         if (saved is not null) await PersistAsync().ConfigureAwait(false);
+        lock (_gate) _taskReady = true;
         Changed?.Invoke();
         await TryContinueAfterInstalledRepairAsync(ct).ConfigureAwait(false);
     }
@@ -390,6 +516,11 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         => TrySendCore(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation, attachments, origin, null);
 
     /// <summary>Automatic agent reports cannot resume stopped work or replace an unfinished goal with an ordinary turn.</summary>
+    public bool CanAcceptAgentReport
+    {
+        get { lock (_gate) return !_disposed && !_queuePaused && !_runningGoal && (_goal is null || GoalEnded(_goal)); }
+    }
+
     public bool TrySendAgentReport(string text, string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto,
         bool? allowHandOff = null, string? modelOverride = null, TurnOrigin? origin = null)
     {
@@ -402,13 +533,28 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         }
     }
 
-    private bool TrySendCore(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment>? attachments, TurnOrigin? origin, CodingContinuationContext? continuation, bool startGoal = false, Guid? goalId = null)
+    /// <summary>Acknowledges automatic handoff only after its protected input reaches durable storage.</summary>
+    public async Task<bool> SendAgentReportAsync(string text, string? laneName, CodingPermissionMode permissionMode,
+        bool? allowHandOff, string? modelOverride, TurnOrigin? origin, CancellationToken ct)
+    {
+        var intake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            if (_queuePaused || _runningGoal || _goal is { } goal && !GoalEnded(goal)) return false;
+            if (!TrySendCore(text, laneName, permissionMode, allowHandOff, modelOverride, true, null, origin, null,
+                    reportIntake: intake)) return false;
+        }
+        await intake.Task.WaitAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private bool TrySendCore(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment>? attachments, TurnOrigin? origin, CodingContinuationContext? continuation, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, bool fromQueue = false, bool localInferenceOnly = false, string? logicalRunId = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         lock (_gate)
         {
             // An undo writing files must finish first; the caller queues the message instead.
-            if (_disposed || _running || _undoing || _forking) return false;
+            if (_disposed || AwaitingSavedHistory || _savingPlan || _running || _undoing || _forking) return false;
             var runAdmission = _runAdmission.TryEnterTurn();
             if (runAdmission is null) return false;
             // A fresh request starts a new queue cycle. An earlier stop/failure must not
@@ -422,15 +568,29 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             _running = true;
             _runningGoal = startGoal || goalId is not null;
             _jobIsGoal = _runningGoal;
+            // Only this interactive host owns normal foreground completion. Scheduled/agent/email
+            // owners retain their runner and completion subscriptions until their own work finishes.
+            _runtimeHandoffEligible = origin is null || origin.Metadata?.ContainsKey(HostContinuationMetadata) == true;
             if (startGoal) _goal = null;
             ++_turnSequence;
+            _savedRouteSwitches = RouteSwitches;
+            _activeRouteSwitch = new(logicalRunId ?? Guid.NewGuid().ToString("N"), SaveRouteSwitchAsync, NotifyRouteSwitch);
+            if (!fromQueue) ++_runtimeHandoffGeneration;
             _jobRequest = null;
             if (!isContinuation) { _jobAssistance = null; _jobOpinionsObtained = false; }
+            _jobLocalInferenceOnly = localInferenceOnly || isContinuation && _jobLocalInferenceOnly;
             _turnTask = Task.Run(async () =>
             {
+                using var owner = BindTaskOwner();
                 using (runAdmission)
-                    await RunTurnAsync(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation,
-                        attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await RunTurnAsync(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation,
+                            attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId, reportIntake, editorDocument, contextSelection).ConfigureAwait(false);
+                    }
+                    finally { reportIntake?.TrySetException(new IOException("The report did not reach durable intake.")); }
+                }
             }, CancellationToken.None);
             return true;
         }
@@ -440,7 +600,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     {
         lock (_gate)
         {
+            if (_disposed) return;
             ++_stopGeneration;
+            _activeRouteSwitch?.Close(stopped: true);
             _resumeSteering = false;
             _queuePaused = true;
             // Once terminal success enters its durable commit, Stop applies to the queue.
@@ -453,13 +615,14 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// <summary>Protects and queues a follow-up for this session, independent of the visible page.</summary>
     public async Task<bool> EnqueueAsync(string text, string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto, bool? allowHandOff = null, string? modelOverride = null, IReadOnlyList<CodingAttachment>? attachments = null)
     {
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(CancellationToken.None).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(text)) return false;
-        lock (_gate) { if (_disposed) return false; }
-        string message;
-        try { message = await IntakeSecretsAsync(text, CancellationToken.None).ConfigureAwait(false); }
+        lock (_gate) { if (_disposed || AwaitingSavedHistory) return false; }
+        (string Text, bool LocalInferenceOnly) message;
+        try { message = await ProtectQueuedPromptAsync(text).ConfigureAwait(false); }
         catch (Exception)
         {
-            AddNotice(NoticeKind.Error, "Could not protect credentials. Your follow-up was not queued. Retry or save credentials in Settings.");
+            AddNotice(NoticeKind.Error, "Could not protect your follow-up and its task settings. The follow-up was not queued.");
             Changed?.Invoke();
             return false;
         }
@@ -471,7 +634,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             lock (_gate)
             {
                 if (_disposed) return false;
-                queued = new QueuedTurn(message, laneName, permissionMode != CodingPermissionMode.Auto, allowHandOff) { PermissionMode = CodingPermissionPolicy.Name(permissionMode), ModelOverride = modelOverride, Attachments = attachments?.ToArray() ?? [] };
+                queued = new QueuedTurn(message.Text, laneName, permissionMode != CodingPermissionMode.Auto, allowHandOff) { LocalInferenceOnly = message.LocalInferenceOnly, PermissionMode = CodingPermissionPolicy.Name(permissionMode), ModelOverride = modelOverride, Attachments = attachments?.ToArray() ?? [] };
                 _queue.Add(queued);
             }
             try { await PersistAsync().ConfigureAwait(false); }
@@ -507,14 +670,24 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public async Task<bool> UpdateQueuedAsync(string id, string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        string protectedText;
-        try { protectedText = await IntakeSecretsAsync(text, CancellationToken.None).ConfigureAwait(false); }
+        lock (_gate) { if (_disposed || AwaitingSavedHistory) return false; }
+        (string Text, bool LocalInferenceOnly) protectedText;
+        try { protectedText = await ProtectQueuedPromptAsync(text).ConfigureAwait(false); }
         catch (Exception) { AddNotice(NoticeKind.Error, "Could not protect the edited prompt. The queued message was not changed."); Changed?.Invoke(); return false; }
-        return await ChangeQueuedAsync(id, protectedText).ConfigureAwait(false);
+        return await ChangeQueuedAsync(id, protectedText.Text, protectedText.LocalInferenceOnly).ConfigureAwait(false);
     }
 
-    private async Task<bool> ChangeQueuedAsync(string id, string? replacement)
+    private async Task<(string Text, bool LocalInferenceOnly)> ProtectQueuedPromptAsync(string text)
     {
+        var required = LocalInferenceTaskScope.Required || _services.GetService<WorkspaceSessionCatalog>() is { } catalog
+            && await catalog.RequiresLocalInferenceAsync(ConversationId).ConfigureAwait(false);
+        using var inference = LocalInferenceTaskScope.Enter(required);
+        return (await IntakeSecretsAsync(text, CancellationToken.None).ConfigureAwait(false), required);
+    }
+
+    private async Task<bool> ChangeQueuedAsync(string id, string? replacement, bool localInferenceOnly = false)
+    {
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(CancellationToken.None).ConfigureAwait(false);
         await _queueControlGate.WaitAsync().ConfigureAwait(false);
         QueuedTurn? original = null;
         var index = -1;
@@ -527,7 +700,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 if (_disposed || index < 0) return false;
                 original = _queue[index];
                 if (replacement is null) _queue.RemoveAt(index);
-                else _queue[index] = original with { Text = replacement };
+                else _queue[index] = original with { Text = replacement, LocalInferenceOnly = original.LocalInferenceOnly || localInferenceOnly };
             }
             await PersistAsync().ConfigureAwait(false);
             return true;
@@ -567,11 +740,13 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
 
     private async Task<bool> SteerCoreAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, string? queuedId, IReadOnlyList<CodingAttachment>? attachments)
     {
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(CancellationToken.None).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(text)) return false;
         long turnSequence;
-        lock (_gate) { if (_disposed || !_running || _jobRequest is null) return false; turnSequence = _turnSequence; }
+        lock (_gate) { if (_disposed || _editorEditRunId is not null || !_running || _jobRequest is null) return false; turnSequence = _turnSequence; }
         string correction;
-        try { correction = await IntakeSecretsAsync(text, CancellationToken.None).ConfigureAwait(false); }
+        bool localInferenceOnly;
+        try { (correction, localInferenceOnly) = await ProtectQueuedPromptAsync(text).ConfigureAwait(false); }
         catch (Exception) { AddNotice(NoticeKind.Error, "Could not protect the correction. Work was not interrupted."); Changed?.Invoke(); return false; }
         await _queueControlGate.WaitAsync().ConfigureAwait(false);
         QueuedTurn? original = null;
@@ -602,6 +777,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 _queuePaused = true;
                 steering = new QueuedTurn(correction, laneName, permissionMode != CodingPermissionMode.Auto, allowHandOff)
                     { PermissionMode = CodingPermissionPolicy.Name(permissionMode), ModelOverride = modelOverride, IsSteering = true, OriginalTask = _jobRequest,
+                        LocalInferenceOnly = localInferenceOnly || _jobLocalInferenceOnly || original?.LocalInferenceOnly == true,
                         Continuation = (_jobContinuation ?? new(_jobRequest, [])).WithUpdate(correction), GoalId = _runningGoal ? _goal?.Id : null,
                         Attachments = _jobAttachments.Concat(original?.Attachments ?? attachments ?? []).DistinctBy(a => a.Id).ToArray() };
                 _queue.Insert(0, steering);
@@ -640,7 +816,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
 
     public async Task ResumeQueueAsync()
     {
-        lock (_gate) { if (_disposed || _running) return; _queuePaused = false; }
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(CancellationToken.None).ConfigureAwait(false);
+        lock (_gate) { if (_disposed || AwaitingSavedHistory || _running) return; _queuePaused = false; }
         try { await PersistAsync().ConfigureAwait(false); }
         catch (Exception)
         {
@@ -672,7 +849,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             var context = next.IsSteering ? next.Continuation ?? new CodingContinuationContext(next.OriginalTask ?? "Inspect the saved conversation.", [next.Text]) : null;
             var message = context is null ? next.Text : CodingContinuationPrompt.Resume(context);
             if (!TrySendCore(message, next.Lane, next.Mode, next.AllowHandOff, next.ModelOverride, next.IsSteering, next.Attachments, null, context,
-                    goalId: next.GoalId)) return;
+                    goalId: next.GoalId, fromQueue: true, localInferenceOnly: next.LocalInferenceOnly)) return;
             _queue.RemoveAt(0);
             _resumeSteering = false;
         }
@@ -689,7 +866,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             cancellation = _turnCts?.Token ?? CancellationToken.None;
             if (cancellation.IsCancellationRequested) result.Cancelled = true;
             _jobState = result.Cancelled ? "Stopped" : result.Error is not null ? "Failed" : result.Completed ? "Completed" : "Incomplete";
-            if (result.Cancelled || result.Error is not null || !result.Completed) _queuePaused = true;
+            FinishContextAttemptUnlocked(result.Cancelled ? "Stopped" : result.Error is not null ? "Held" : result.Completed ? "Completed" : "Ended");
+            _activeRouteSwitch?.Close(result.Cancelled);
+            if (result.Cancelled || result.Error is not null || !result.Completed && !result.RuntimeYielded) _queuePaused = true;
             _runningGoal = false;
         }
         var saved = await PersistSafelyAsync().ConfigureAwait(false);
@@ -728,7 +907,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 _queuePaused = true;
                 persistFinalState = true;
             }
-            if (result.Completed && !result.Cancelled && result.Error is null) _completionCommitted = true;
+            if ((result.Completed || result.RuntimeYielded) && !result.Cancelled && result.Error is null) _completionCommitted = true;
             // A Stop during the eligibility commit pauses follow-ups without rewriting success.
             persistFinalState |= _completionCommitted && _queuePaused;
             if (!persistFinalState) _running = false;
@@ -739,7 +918,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             lock (_gate) _running = false;
         }
         Changed?.Invoke();
-        TurnFinished?.Invoke(result);
+        // A settings handoff is not a terminal job result for completion observers.
+        if (!result.RuntimeYielded) TurnFinished?.Invoke(result);
         if (_resumeSteering || (!result.Cancelled && result.Error is null)) StartNextQueued();
 
         void CommitCompletion()
@@ -759,20 +939,22 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// is treated as Conversation.
     /// </summary>
     public void Respond(string requestId, bool approved, PermissionGrantScope scope = PermissionGrantScope.Once)
+        => TryRespond(requestId, approved, scope);
+
+    private bool TryRespond(string requestId, bool approved, PermissionGrantScope scope)
     {
         if (scope == PermissionGrantScope.Always) scope = PermissionGrantScope.Conversation;
         if (!approved) scope = PermissionGrantScope.Once;
         lock (_gate)
         {
-            if (_entries.OfType<PermissionEntry>().FirstOrDefault(p => p.RequestId == requestId) is { } entry)
-            {
-                entry.Approved = approved;
-                entry.Scope = approved ? scope : null;
-                Journal(entry);
-            }
+            if (_disposed || _entries.OfType<PermissionEntry>().FirstOrDefault(p => p.RequestId == requestId) is not { IsPending: true } entry
+                || _broker?.TryRespond(requestId, approved, scope) != true) return false;
+            entry.Approved = approved;
+            entry.Scope = approved ? scope : null;
+            Journal(entry);
         }
-        _broker?.Respond(requestId, approved, scope);
-        Changed?.Invoke();
+        NotifyRouteSwitch();
+        return true;
     }
 
     /// <summary>
@@ -784,17 +966,14 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         var answer = UserAnswer.From(text, selected);
         lock (_gate)
         {
-            if (_entries.OfType<QuestionEntry>().FirstOrDefault(q => q.RequestId == requestId) is { IsPending: true } entry)
-            {
-                entry.Answered = answer.Answered;
-                entry.Answer = answer.Text;
-                entry.Selected = answer.Selected;
-                Journal(entry);
-            }
+            if (_disposed || _entries.OfType<QuestionEntry>().FirstOrDefault(q => q.RequestId == requestId) is not { IsPending: true } entry || _questions?.Answer(requestId, answer) != true) return false;
+            entry.Answered = answer.Answered;
+            entry.Answer = answer.Text;
+            entry.Selected = answer.Selected;
+            Journal(entry);
         }
-        var delivered = _questions?.Answer(requestId, answer) ?? false;
-        Changed?.Invoke();
-        return delivered;
+        NotifyRouteSwitch();
+        return true;
     }
 
     /// <summary>The person skips a pending question; the tool tells the model to decide itself.</summary>
@@ -835,18 +1014,16 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// <summary>Withdraws the conversation grant an approval created; the next matching request asks again.</summary>
     public bool RevokePermission(string requestId)
     {
-        var revoked = _broker?.RevokeGrant(requestId) ?? false;
         lock (_gate)
         {
-            if (_entries.OfType<PermissionEntry>().FirstOrDefault(p => p.RequestId == requestId) is { Scope: PermissionGrantScope.Conversation, GrantRevoked: false } entry)
-            {
-                entry.GrantRevoked = true;
-                Journal(entry);
-                revoked = true;
-            }
+            if (_disposed || _entries.OfType<PermissionEntry>().FirstOrDefault(p => p.RequestId == requestId)
+                is not { Scope: PermissionGrantScope.Conversation, GrantRevoked: false } entry) return false;
+            entry.GrantRevoked = true;
+            Journal(entry);
         }
+        _broker?.RevokeGrant(requestId);
         Changed?.Invoke();
-        return revoked;
+        return true;
     }
 
     /// <summary>
@@ -856,7 +1033,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// </summary>
     public void ClearTranscript()
     {
-        lock (_gate) { if (_forking || _clearing) return; _clearing = true; }
+        using var admission = RuntimeWork?.TryEnter();
+        if (RuntimeWork is not null && admission is null) return;
+        lock (_gate) { if (_disposed || AwaitingSavedHistory || _forking || _clearing) return; _clearing = true; }
         try
         {
             // A cleared conversation starts over: grants given for it no longer apply, and a question nobody can see any more is skipped.
@@ -864,6 +1043,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             _questions?.ClearConversation(ConversationId);
             lock (_gate)
             {
+                ClearContextHistoryUnlocked();
                 ResetEntries([]);
                 _clearedThroughEvent = Interlocked.Read(ref _producedEvents);
                 // Text after the clear starts a new visible bubble instead of extending a cleared one.
@@ -887,12 +1067,48 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         finally { lock (_gate) _clearing = false; }
     }
 
-    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null)
+    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null)
     {
         var result = new TurnResult();
         var started = DateTime.UtcNow;
         // What the turn reports that may be SwarmCode's own defect or a missing capability; classified after the turn.
         var diagnostics = new List<Improvement.TurnDiagnostic>();
+        bool localInferenceOnly;
+        try
+        {
+            if (_taskOwner is not null && !_taskReady)
+            {
+                await TaskOwnerRecovery.CheckAsync(_services, ConversationId, ct).ConfigureAwait(false);
+                lock (_gate) _taskReady = true;
+            }
+            if (RequireOpenedHookSession && !_hookSessionOpened)
+                await RunSessionStartHooksAsync(Entries.OfType<UserEntry>().Skip(1).Any() ? "resume" : "new", ct).ConfigureAwait(false);
+            localInferenceOnly = _services.GetService<WorkspaceSessionCatalog>() is { } destinations
+                && await destinations.RequiresLocalInferenceAsync(ConversationId, ct).ConfigureAwait(false);
+            if (goalId is { } id && _services.GetService<SwarmCore.Coding.Goals.ICodingGoalStore>() is { } goals
+                && await goals.GetAsync(id, ct).ConfigureAwait(false) is { } goal)
+                localInferenceOnly |= SwarmCore.Coding.Goals.CodingGoalPayload.Read(goal).LocalInferenceOnly;
+            lock (_gate) localInferenceOnly = _jobLocalInferenceOnly |= localInferenceOnly;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            result.Cancelled = true;
+            AddNotice(NoticeKind.Cancelled, "Stopped.");
+            await FinishAsync(result).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            result.Error = ex is TaskRecoveryRequiredException ? ex.Message
+                : "The task settings could not be loaded. Reopen the task to check its inference destination.";
+            AddNotice(NoticeKind.Error, result.Error);
+            await FinishAsync(result).ConfigureAwait(false);
+            return;
+        }
+        using var taskBudget = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(_services.GetService<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore>(), ConversationId);
+        using var inferenceScope = SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Enter(localInferenceOnly);
+        var recoveryFailures = new Dictionary<string, List<(string Id, string Result)>>(StringComparer.Ordinal);
+        var reportedRecovery = new HashSet<string>(StringComparer.Ordinal);
         string message;
         try
         {
@@ -951,19 +1167,58 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             }
             laneMessage = prompt.LaneMessage;
 
-            // @path mentions: the lane gets the referenced files' content as evidence; the transcript keeps the typed text.
-            var mentions = await ExpandFileMentionsAsync(laneMessage, ct).ConfigureAwait(false);
-            laneMessage = mentions.LaneMessage;
-            foreach (var note in mentions.Notes) AddNotice(NoticeKind.Info, note);
+        }
+
+        var suppliedContext = new List<ContextSourceView>();
+        ContextCheckout? evidenceCheckout = null;
+        if (contextSelection is not null || !isContinuation && laneMessage.Contains('@') || editorDocument is not null)
+        {
+            try
+            {
+                evidenceCheckout = await ReadContextCheckoutAsync(ct).ConfigureAwait(false);
+                if (contextSelection is not null && contextSelection.Checkout != evidenceCheckout)
+                    throw new InvalidOperationException("The task checkout changed.");
+                if (!isContinuation)
+                {
+                    var mentions = await FileMentions.ExpandAsync(laneMessage, evidenceCheckout?.Root, contextSelection?.Excluded, ct).ConfigureAwait(false);
+                    if (contextSelection is not null && mentions.Sources.Any(s => s.Key is { } key && !contextSelection.Reviewed.Contains(key)))
+                        throw new InvalidOperationException("A newly available reference needs review.");
+                    laneMessage = mentions.LaneMessage;
+                    suppliedContext.AddRange(mentions.Sources);
+                    foreach (var note in mentions.Notes) AddNotice(NoticeKind.Info, note);
+                }
+                if (editorDocument is { } editor)
+                {
+                    var evidence = await EditorPromptEvidence.AppendAsync(laneMessage, evidenceCheckout?.Root, editor, ct).ConfigureAwait(false);
+                    laneMessage = evidence.Message;
+                    suppliedContext.Add(evidence.Source);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                result.Cancelled = true;
+                AddNotice(NoticeKind.Cancelled, "Stopped.");
+                await FinishAsync(result).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                result.Error = "The task context could not be verified. Refresh the context and send again.";
+                AddNotice(NoticeKind.Error, result.Error);
+                await FinishAsync(result).ConfigureAwait(false);
+                return;
+            }
         }
         // SessionStart hook context goes in front of the first lane message after the session opened, once.
         laneMessage = CodingHooks.WithSessionContext(laneMessage, TakePendingSessionContext());
 
+        UserEntry? durableReport = null;
         lock (_gate)
         {
             var userEntry = new UserEntry { Text = message, IsContinuation = isContinuation, Attachments = attachments };
             AddEntry(userEntry);
-            Journal(userEntry);
+            if (reportIntake is null) Journal(userEntry);
+            else durableReport = userEntry;
             _jobContinuation = isContinuation ? continuation ?? _jobContinuation ?? new(_jobRequest ?? message, []) : new(message, []);
             _jobRequest = _jobContinuation.OriginalRequest;
             _jobAttachments = attachments;
@@ -976,7 +1231,22 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             _acceptance = null;
             _phase = "working";
         }
-        try { await PersistAsync().ConfigureAwait(false); }
+        try
+        {
+            if (durableReport is not null)
+            {
+                if (_jobs is null) throw new IOException("No durable conversation store is available.");
+                if (_journal is not null)
+                {
+                    await DrainJournalAsync().ConfigureAwait(false);
+                    var line = FileTranscriptJournal.Serialize(durableReport);
+                    // Unlike presentation writes, report intake must propagate failure to its sender.
+                    await Task.Run(() => _journal.AppendLines(ConversationId, [line])).ConfigureAwait(false);
+                }
+            }
+            await PersistAsync().ConfigureAwait(false);
+            reportIntake?.TrySetResult();
+        }
         catch (Exception)
         {
             result.Error = "Could not save the job. No agent action was started. Check the data folder and retry.";
@@ -998,6 +1268,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         var runtimeSchedulingOwner = ConversationId;
         var assistance = new SwarmCore.Abstractions.Collaboration.TurnAssistanceOptions();
         string? assistanceSettingsError = null;
+        WorkspaceSessionInfo? turnSession = null;
         if (_services.GetService<WorkspaceSessionCatalog>() is { } catalog)
         {
             try { await catalog.TouchAsync(ConversationId, laneName, titleHint: message, ct: ct).ConfigureAwait(false); }
@@ -1006,6 +1277,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             {
                 var session = await catalog.GetAsync(ConversationId, ct).ConfigureAwait(false);
                 if (session is null) throw new InvalidOperationException("The conversation was deleted.");
+                turnSession = session;
                 runtimeSchedulingOwner = await catalog.GetSchedulingOwnerIdAsync(ConversationId, ct).ConfigureAwait(false);
                 assistance = session.Assistance;
                 temporary = session?.Temporary == true;
@@ -1026,7 +1298,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             if (isContinuation && _jobOpinionsObtained) assistance = assistance with { GetOpinionsFirst = false };
         }
         var memoryTurns = _services.GetService<SwarmCodeMemoryTurns>();
-        var memoryTurn = memoryTurns?.Create(ConversationId, temporary, isContinuation ? null : message, Guid.NewGuid().ToString("N"));
+        var memoryTurn = memoryTurns?.Create(ConversationId, temporary || localInferenceOnly, isContinuation ? null : message, Guid.NewGuid().ToString("N"));
 
         var channel = Channel.CreateBounded<(long Sequence, TurnEvent Event)>(new BoundedChannelOptions(512) { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         var orchestrator = _services.GetRequiredService<ICodingTurnOrchestrator>();
@@ -1034,10 +1306,13 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         lock (_gate) { planMode = _planMode; _planProposed = false; compactFirst = _compactNextTurn; _compactNextTurn = false; }
         result.CompletionEvidence = new(false, false, false, false, directUserRequest, planMode, temporary, isContinuation,
             JournalSaved: false, SuccessfulWorkTool: false, AcceptanceFailed: false);
-        // The person's rules plus the repository's own (deny always; allow once approved), read fresh for this turn.
-        var permissionPolicy = await SwarmCodePermissions.PolicyAsync(permissionMode, _services).ConfigureAwait(false);
-        var request = SwarmCodeTurnPolicy.Apply(new CodingTurnRequest
+        var request = new CodingTurnRequest
         {
+            LocalInferenceOnly = localInferenceOnly,
+            ContextObservation = startGoal || goalId is not null ? null : CreateContextObservation(),
+            SuppliedContext = suppliedContext.AsReadOnly(),
+            CheckContextCheckoutAsync = evidenceCheckout is null ? null : token => CheckContextCheckoutAsync(evidenceCheckout, token),
+            RouteSwitch = _activeRouteSwitch,
             PlanMode = planMode,
             Assistance = origin?.Unattended == true && !isContinuation ? new() : assistance,
             CompactWorkingContextFirst = compactFirst,
@@ -1054,7 +1329,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             RememberModelResponses = !temporary,
             UnattendedAgentTurn = origin?.Unattended == true,
             Metadata = origin?.Metadata,
-        }, permissionPolicy, origin?.Authority ?? "swarmcode-app");
+        };
 
         var decisionCoordinator = _services.GetService<DecisionSessionCoordinator>();
         long? selectionRevision = null;
@@ -1072,7 +1347,10 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 if (decisionCoordinator is not null)
                 {
                     var selection = await decisionCoordinator.PrepareAsync(ConversationId, message, laneName, modelOverride,
-                        orchestrator.Lanes, isContinuation, ct).ConfigureAwait(false);
+                        orchestrator.Lanes, isContinuation, ct, failedGoalContinuation: goalId is { } retryGoalId
+                            && _goal is { Status: SwarmCore.Agent.Continual.ContinualObjectiveStatus.AttentionRequired } failedGoal
+                            && failedGoal.Id == retryGoalId && failedGoal.NextAttemptAtUtc is not null,
+                        allowContinuationRecovery: allowHandOff != false).ConfigureAwait(false);
                     selectionRevision = selection.Revision;
                     // Picker choices select the first attempt; the person's hand-off preference still governs retries.
                     request = request with { LaneName = selection.Lane, ModelOverride = selection.Model,
@@ -1091,6 +1369,11 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                             } : request.RoutingDemand };
                     if (selection.Notice is { } notice) AddNotice(NoticeKind.Info, notice);
                 }
+                using var policyScope = _services.CreateScope();
+                var policyServices = policyScope.ServiceProvider;
+                request = await SwarmCodePermissions.BindTaskTurnAsync(request, permissionMode, policyServices,
+                    policyServices.GetService<ICodingWorkspaceResolver>(), null, turnSession, ct).ConfigureAwait(false);
+                request = SwarmCodeTurnPolicy.Apply(request, request.Permissions!, origin?.Authority ?? "swarmcode-app");
                 var stream = startGoal || goalId is not null
                     ? RunGoalStreamAsync(request, startGoal, goalId, continuation, ct)
                     : orchestrator.RunAsync(request, ct);
@@ -1107,13 +1390,24 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             {
                 Apply(evt, result, sequence);
                 CollectDiagnostic(evt, diagnostics);
-                if (evt is ToolCallCompleted { IsError: true } recovery &&
-                    SwarmCore.Coding.Routing.RepeatedToolCallGuard.IsRecoveryBlock(recovery.Result) &&
-                    diagnostics.Count(d => d.Kind == Improvement.TurnDiagnosticKind.ToolError && d.ToolName == recovery.ToolName &&
-                        SwarmCore.Coding.Routing.RepeatedToolCallGuard.IsRecoveryBlock(d.Message)) == 1)
-                    await Improvement.SelfImprovementCapture.ToolRecoveryAsync(_services, ConversationId, recovery.ToolName, origin).ConfigureAwait(false);
+                if (!(startGoal || goalId is not null) && evt is ToolCallCompleted recovery)
+                {
+                    if (!RepeatedToolCallGuard.IsFailureResult(recovery.IsError, recovery.Result)) recoveryFailures.Clear();
+                    else
+                    {
+                        if (!recoveryFailures.TryGetValue(recovery.ToolName, out var failures)) recoveryFailures[recovery.ToolName] = failures = [];
+                        failures.Add((recovery.ToolCallId, recovery.Result));
+                        if (failures.Count > 16) failures.RemoveAt(0);
+                        if (!reportedRecovery.Contains(recovery.ToolName)
+                            && SwarmCore.Coding.SelfImprovement.CodingBlockerPolicy.ToolRecovery(recovery.ToolName, failures, DateTimeOffset.UtcNow) is { } blocker)
+                        {
+                            reportedRecovery.Add(recovery.ToolName);
+                            await Improvement.SelfImprovementCapture.ToolRecoveryAsync(_services, ConversationId, recovery.ToolName, origin, blocker).ConfigureAwait(false);
+                        }
+                    }
+                }
                 if (evt is CodingLanesExhausted { ReassessModel: false }) reassessModel = false;
-                if (decisionCoordinator is not null && evt is CodingLaneSelected selected)
+                if (decisionCoordinator is not null && evt is CodingLaneSelected { AwaitingSwitchConfirmation: false } selected)
                     selectionRevision = await decisionCoordinator.ObserveAsync(ConversationId, selectionRevision,
                         selected.Lane, selected.Attempt > 1, ct).ConfigureAwait(false);
                 // Receipt and lane boundaries are durable before another event is displayed.
@@ -1177,8 +1471,18 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             if (memoryTurn is { Incognito: false, AuthenticatedUserMessage: not null } && result.Completed && !result.Cancelled && result.Error is null)
                 _services.GetService<SwarmCodeMemoryCapture>()?.Schedule(memoryTurn);
             if (planMode && result.Completed && !result.Cancelled && result.Error is null)
-                lock (_gate) _planProposed = _planMode;
-            if (decisionCoordinator is not null && reassessModel && !result.Cancelled && (!result.Completed || result.Error is not null)
+                lock (_gate)
+                {
+                    if (_planMode && !string.IsNullOrWhiteSpace(result.FinalText))
+                    {
+                        _planProposed = true;
+                        _proposalId = Guid.NewGuid().ToString("N");
+                        _proposalText = result.FinalText;
+                        _proposalPlanUpdatedUtc = _plan.UpdatedUtc;
+                        ++_planRevision;
+                    }
+                }
+            if (decisionCoordinator is not null && reassessModel && !result.RuntimeYielded && !result.Cancelled && (!result.Completed || result.Error is not null)
                 && (!(startGoal || goalId is not null) || _goal?.Status is not (SwarmCore.Agent.Continual.ContinualObjectiveStatus.WaitingForInput
                     or SwarmCore.Agent.Continual.ContinualObjectiveStatus.Paused or SwarmCore.Agent.Continual.ContinualObjectiveStatus.Cancelled)))
             {
@@ -1188,7 +1492,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             foreach (var warning in await SwarmCodeTurnHooks.AfterTurnAsync(_services, ConversationId, result.Completed, result.Cancelled, result.Error).ConfigureAwait(false))
                 AddNotice(NoticeKind.Info, warning);
             // Self-improvement: product defects and capability gaps this turn surfaced go to the backlog (never for a cycle's own turn).
-            Improvement.SelfImprovementCapture.AfterTurn(_services, ConversationId, diagnostics, origin, isContinuation ? null : message);
+            Improvement.SelfImprovementCapture.AfterTurn(_services, ConversationId, diagnostics, origin, isContinuation ? null : message,
+                startGoal || goalId is not null ? _goal?.Id : null);
             await FinishAsync(result).ConfigureAwait(false);
             await TryContinueAfterInstalledRepairAsync(CancellationToken.None).ConfigureAwait(false);
         }
@@ -1280,7 +1585,10 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// <summary>What undoing <paramref name="entryId"/> would restore now, with any conflicts; changes nothing.</summary>
     public async Task<TurnUndoResult> PreviewUndoAsync(string entryId, CancellationToken ct = default)
     {
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(ct).ConfigureAwait(false);
+        lock (_gate) { if (_disposed) return UndoUnavailable("This session is closed."); }
         if (FindUndoTarget(entryId) is not { } entry) return UndoUnavailable("That turn has no recorded file changes.");
+        if (await CheckTaskUndoWorkspaceAsync(entry, ct).ConfigureAwait(false) is { } issue) return UndoUnavailable(issue);
         if (_services.GetService<TurnCheckpointService>() is not { } service) return UndoUnavailable("Undo is not available in this host.");
         return await Task.Run(() => service.PreviewUndoAsync(entry.RepositoryRoot, ConversationId, entry.CheckpointId, ct), ct).ConfigureAwait(false);
     }
@@ -1291,7 +1599,10 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// </summary>
     public async Task<TurnUndoResult> UndoAsync(string entryId, TurnUndoConflictMode mode, CancellationToken ct = default)
     {
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(ct).ConfigureAwait(false);
+        lock (_gate) { if (_disposed) return UndoUnavailable("This session is closed."); }
         if (FindUndoTarget(entryId) is not { } entry) return UndoUnavailable("That turn has no recorded file changes.");
+        if (await CheckTaskUndoWorkspaceAsync(entry, ct).ConfigureAwait(false) is { } issue) return UndoUnavailable(issue);
         if (_services.GetService<TurnCheckpointService>() is not { } service) return UndoUnavailable("Undo is not available in this host.");
         lock (_gate)
         {
@@ -1388,6 +1699,20 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     _phase = recovery.Summary;
                     AddNoticeUnlocked(NoticeKind.Info, recovery.Summary);
                     break;
+                case TurnRouteSwitchChanged { Receipt.Status: RouteSwitchStatus.Applied } change:
+                    ActiveLane = change.Receipt.LaneName;
+                    ActiveModel = change.Receipt.Model;
+                    if (!result.LanesUsed.Contains(ActiveLane)) result.LanesUsed.Add(ActiveLane);
+                    _observedModelRoutes = _observedModelRoutes.Append(new SwarmCore.Coding.Agents.AgentModelRoute(
+                        ActiveLane, change.Receipt.Provider, ActiveModel, CodingModelLocation.Unknown, DateTime.UtcNow,
+                        "Active switch returned on this route")).TakeLast(12).ToArray();
+                    break;
+                case SwarmCore.Coding.Goals.CodingGoalRuntimeYielded yielded:
+                    _goal = yielded.Goal;
+                    result.RuntimeYielded = true;
+                    _phase = "Applying saved settings";
+                    CloseStreaming();
+                    break;
                 case SwarmCore.Coding.Goals.CodingGoalChanged goalChanged:
                     _goal = goalChanged.Goal;
                     AddNoticeUnlocked(NoticeKind.Info, GoalStatusText);
@@ -1400,11 +1725,23 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     result.Error = null;
                     result.FinalText = null;
                     _acceptance = null;
+                    if (sel.AwaitingSwitchConfirmation)
+                    {
+                        AddNoticeUnlocked(NoticeKind.Info, $"Waiting for {sel.Lane.Route} to confirm the requested switch.");
+                        CloseStreaming();
+                        break;
+                    }
                     ActiveLane = sel.Lane.Name;
                     ActiveModel = sel.Lane.Model;
+                    _selectedRouteExecutionId = null;
+                    _observedModelRoutes = _observedModelRoutes.Append(new SwarmCore.Coding.Agents.AgentModelRoute(
+                        sel.Lane.Name, sel.Lane.Provider, sel.Lane.Model, sel.Lane.ModelLocation, DateTime.UtcNow)).TakeLast(12).ToArray();
                     result.LanesUsed.Add(sel.Lane.Name);
                     AddNoticeUnlocked(NoticeKind.LaneSelected, sel.Attempt == 1 ? $"{sel.Lane.SelectionLabel} ({sel.Lane.Route})" : $"Continuing on {sel.Lane.SelectionLabel} ({sel.Lane.Route})");
                     CloseStreaming();
+                    break;
+                case TurnStarted started:
+                    _selectedRouteExecutionId = started.TurnId;
                     break;
                 case CodingLaneNotice laneNotice:
                     AddNoticeUnlocked(NoticeKind.Info, $"{laneNotice.Lane}: {laneNotice.Message}", laneNotice.Details);
@@ -1471,7 +1808,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     break;
                 case TurnUsageReported usage:
                     // Native and API providers report deltas. Null means the provider supplied no report.
-                    _reportedTokens = (_reportedTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
+                    ObserveRouteUsage(usage);
+                    if (!usage.Estimated) _reportedTokens = (_reportedTokens ?? 0) + usage.InputTokens + usage.OutputTokens;
                     if (usage.CostUsd is { } cost) _reportedCost = (_reportedCost ?? 0) + cost;
                     break;
                 case WorkingContextCompactionStarted started:
@@ -1585,7 +1923,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         {
             _journalTail = _journalTail.ContinueWith(async _ =>
             {
-                try { await write().ConfigureAwait(false); }
+                try { using var owner = BindTaskOwner(); await write().ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogWarning(ex, "Could not journal {What} for {Conversation}.", what, ConversationId); }
             }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
         }
@@ -1601,8 +1939,11 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
 
     public async Task<WorkspaceSessionInfo> ForkAsync(CancellationToken ct = default)
     {
+        using var owner = BindTaskOwner();
+        using var admission = RuntimeWork is null ? null : await RuntimeWork.EnterAsync(ct).ConfigureAwait(false);
         lock (_gate)
         {
+            if (AwaitingSavedHistory) throw new InvalidOperationException("Open the saved task before forking it.");
             if (_disposed || _running || _undoing || _forking || _clearing)
                 throw new InvalidOperationException("Wait for the current operation to finish before forking.");
             _forking = true;
@@ -1618,26 +1959,6 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         finally { lock (_gate) _forking = false; StartNextQueued(); }
     }
 
-    /// <summary>Attaches the files named by <c>@path</c> mentions (resolved in this session's repository) to the lane message.</summary>
-    private async Task<SwarmCore.Coding.Prompting.FileMentionExpansion> ExpandFileMentionsAsync(string laneMessage, CancellationToken ct)
-    {
-        if (!laneMessage.Contains('@')) return new(laneMessage, [], []);
-        try
-        {
-            string? root = null;
-            if (_services.GetService<ICodingWorkspaceResolver>() is { } resolver)
-                root = (await resolver.ResolveAsync(ConversationId, ct).ConfigureAwait(false))?.FullRoot;
-            root ??= _services.GetService<Microsoft.Extensions.Options.IOptions<CodingOptions>>()?.Value.RepositoryRoot;
-            return await Task.Run(() => SwarmCore.Coding.Prompting.FileMentions.Expand(laneMessage, root), ct).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Could not expand @file mentions for {Conversation}.", ConversationId);
-            return new(laneMessage, [], []);
-        }
-    }
-
     /// <summary>
     /// Appends a finalized entry to the presentation journal; a journal failure never affects
     /// the turn. Callers hold <c>_gate</c>. An entry the user has already cleared from the
@@ -1647,20 +1968,41 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private void Journal(TranscriptEntry entry)
     {
         if (_journal is null || !_live.Contains(entry)) return;
-        var line = FileTranscriptJournal.Serialize(entry);
+        if (!TrySerialize(entry, out var line)) return;
         EnqueueJournal(() => { _journal.AppendLines(ConversationId, [line]); return Task.CompletedTask; }, "a transcript entry");
     }
 
     private void JournalRange(IReadOnlyList<TranscriptEntry> entries)
     {
         if (_journal is null || entries.Count == 0) return;
-        var lines = entries.Select(FileTranscriptJournal.Serialize).ToList();
+        var lines = new List<string>(entries.Count);
+        foreach (var entry in entries)
+            if (TrySerialize(entry, out var line)) lines.Add(line);
+        if (lines.Count == 0) return;
         EnqueueJournal(() => { _journal.AppendLines(ConversationId, lines); return Task.CompletedTask; }, $"{lines.Count} transcript entries");
     }
 
-    private async Task PersistAsync()
+    /// <summary>
+    /// Serializing an entry can fail on its own, independent of the file write (for example a
+    /// tool result large enough to exceed System.Text.Json's string-length limit). That must be
+    /// as harmless to the turn as a failed write, so it is caught here rather than left to
+    /// propagate out of <see cref="Journal"/>/<see cref="JournalRange"/> into the turn loop.
+    /// </summary>
+    private bool TrySerialize(TranscriptEntry entry, out string line)
     {
-        if (_jobs is null) return;
+        try { line = FileTranscriptJournal.Serialize(entry); return true; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not journal a transcript entry for {Conversation}.", ConversationId);
+            line = string.Empty;
+            return false;
+        }
+    }
+
+    private async Task PersistAsync(bool? planChange = null, Guid? planOperation = null)
+    {
+        using var owner = BindTaskOwner();
+        if (_jobs is null) { if (planChange is { } value) lock (_gate) ChangePlanMode(value, planOperation); return; }
         await _journalGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -1669,9 +2011,17 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 snapshot = new ConversationJob
                 {
                     Assistance = _jobAssistance, OpinionsObtained = _jobOpinionsObtained,
+                    LocalInferenceOnly = _jobLocalInferenceOnly,
+                    PlanMode = planChange ?? _planMode, PlanRevision = planChange.HasValue ? checked(_planRevision + 1) : _planRevision,
+                    LastPlanCommand = planChange.HasValue ? planOperation : _lastPlanCommand,
+                    ProposalPlanUpdatedUtc = _proposalPlanUpdatedUtc,
+                    ProposalId = !planChange.HasValue && _planProposed ? _proposalId : null,
+                    ProposalText = !planChange.HasValue && _planProposed ? _proposalText : null,
+                    RouteSwitches = RouteSwitches,
+                    RouteSwitchTurnId = LastRouteSwitchTurnId,
                     State = _jobState, Request = _jobRequest, Continuation = _jobContinuation, Attachments = _jobAttachments, StartedUtc = _jobStarted,
                     IsGoal = _jobIsGoal,
-                    ActiveLane = ActiveLane, ActiveModel = ActiveModel, QueuePaused = _queuePaused, Queue = _queue.ToArray(),
+                    ActiveLane = _chatLane, ActiveModel = _chatModel, QueuePaused = _queuePaused, Queue = _queue.ToArray(),
                     Elapsed = _elapsed, CompletedToolCalls = _completedToolCalls, ReportedTokens = _reportedTokens,
                     ReportedCostUsd = _reportedCost, Acceptance = _acceptance,
                     // With a presentation journal the job file stays small: entries are appended there
@@ -1679,6 +2029,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     Entries = _journal is null ? _entries.Select(SavedTranscriptEntry.From).OfType<SavedTranscriptEntry>().ToArray() : [],
                 };
             await Task.Run(() => _jobs.Save(ConversationId, snapshot)).ConfigureAwait(false);
+            if (planChange is { } enabled) lock (_gate) ChangePlanMode(enabled, planOperation);
         }
         finally { _journalGate.Release(); }
     }
@@ -1697,43 +2048,94 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
 
     public void Dispose()
     {
-        bool first;
         lock (_gate)
         {
-            first = !_disposed;
+            if (_disposed) return;
             _disposed = true;
             if (!_completionCommitted) _turnCts?.Cancel();
         }
+        _commands?.Close();
         _brokerSubscription?.Dispose();
         _questionSubscription?.Dispose();
         DeclinePendingQuestions();
         if (_plans is not null) _plans.Changed -= OnPlanChanged;
         _runAdmission.Available -= OnRunAdmissionAvailable;
-        // SessionEnd ("closed") is best effort and never holds disposal: it runs on the pool and DisposeAsync waits a few seconds at most.
-        if (first) _sessionEnd = Task.Run(() => SwarmCodeTurnHooks.SessionEndAsync(_services, ConversationId, "closed"));
+        // A non-file host has no shared task generation to drain.
+        if (_taskOwner is null && !RequireOpenedHookSession && !_replacingEditorRuntime)
+            _sessionEnd = Task.Run(() => SwarmCodeTurnHooks.SessionEndAsync(_services, ConversationId, "closed"));
+        _ = DrainAndReleaseAsync();
+    }
+
+    private async Task DrainAndReleaseAsync()
+    {
+        try
+        {
+            var endpoint = Interlocked.Exchange(ref _desktopEndpoint, null);
+            try { if (endpoint is not null) await endpoint.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex) { _logger.LogWarning(ex, "The task endpoint could not be withdrawn."); }
+            try { if (_desktopControl is { } control) await control.StopAndDrainAsync().ConfigureAwait(false); }
+            catch (Exception ex) { _logger.LogWarning(ex, "A closing control receipt requires recovery."); }
+            Task? turn, plan, commandStarts;
+            lock (_gate) { turn = _turnTask; plan = _planSave; commandStarts = _commandsAdmitted?.Task; }
+            if (commandStarts is not null) await commandStarts.ConfigureAwait(false);
+            _commands?.AdmissionsDrained();
+            try { if (plan is not null) await plan.ConfigureAwait(false); }
+            catch (Exception ex) { _logger.LogWarning(ex, "A pending plan setting could not be saved."); }
+            try { if (turn is not null) await turn.ConfigureAwait(false); }
+            finally
+            {
+                try { await DrainJournalAsync().ConfigureAwait(false); }
+                finally
+                {
+                    if (_sessionEnd is { } end) await end.ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Task shutdown for {Conversation} failed.", ConversationId); }
+        finally
+        {
+            // A failed journal, endpoint or final hook must never skip the owned process join.
+            // The manager keeps unverified sessions registered. The lease remains held while
+            // a retry is pending, including when a caller stops waiting for DisposeAsync.
+            if (_ownedShells is { } shells)
+            {
+                while (true)
+                {
+                    try { await Task.Run(() => shells.StopAllForTask(ConversationId)).ConfigureAwait(false); break; }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Task {Conversation} still owns processes awaiting cleanup.", ConversationId);
+                        await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                    }
+                }
+            }
+            try
+            {
+                if (_taskOwner is not null && _taskReady && !_replacingEditorRuntime && (!RequireOpenedHookSession || _hookSessionOpened))
+                    await Task.Run(() => SwarmCodeTurnHooks.SessionEndAsync(_services, ConversationId, "closed")).ConfigureAwait(false);
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Task shutdown hook for {Conversation} failed.", ConversationId); }
+            finally
+            {
+                lock (_gate) { _turnCts?.Dispose(); _turnCts = null; }
+                _taskOwner?.Dispose();
+                _closed.TrySetResult();
+            }
+        }
     }
 
     /// <summary>Stops and drains the turn before its workspace service provider is disposed.</summary>
     public async ValueTask DisposeAsync()
     {
         Dispose();
-        Task? turn;
-        lock (_gate) turn = _turnTask;
-        if (turn is not null) await turn.ConfigureAwait(false);
-        lock (_gate) { _turnCts?.Dispose(); _turnCts = null; }
-        try { await DrainJournalAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); }
-        catch (Exception ex) { _logger.LogWarning(ex, "Presentation-journal writes for {Conversation} did not finish before disposal.", ConversationId); }
-        if (_sessionEnd is { } sessionEnd)
-        {
-            try { await sessionEnd.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); }
-            catch (Exception) { /* a slow SessionEnd hook keeps running on the pool; disposal does not wait */ }
-        }
+        await _closed.Task.ConfigureAwait(false);
     }
 }
 
 /// <summary>Outcome summary of one turn, including hand-offs.</summary>
 public sealed class TurnResult
 {
+    internal bool RuntimeYielded { get; set; }
     /// <summary>Immutable host evidence for this completed attempt; null is insufficient evidence.</summary>
     public CodingCompletionEvidence? CompletionEvidence { get; internal set; }
     public bool Completed { get; set; }

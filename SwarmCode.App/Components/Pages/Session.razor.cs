@@ -8,6 +8,7 @@ using SwarmCore.Chat.Components;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.Goals;
+using SwarmCore.Agent.Runtime;
 
 namespace SwarmCode.App.Components.Pages;
 
@@ -96,12 +97,20 @@ public partial class Session
     private readonly List<Note> _notes = [];
     private readonly HashSet<string> _expanded = [];
     private readonly object _renderGate = new();
+    private readonly Dictionary<string, bool> _destinationDeliveryBlocks = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _activeComparisons = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _routePreferenceSaves = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _routeSwitchSubmissions = new(StringComparer.Ordinal);
+    private (ConversationRunner Runner, RouteSwitchReceipt Receipt)? _routeSwitchFeedback;
 
     private ConversationRunner? _runner;
     private WorkspaceSessionInfo? _session;
     private string? _parentTitle;
     private string? _attachedSessionId;
     private string? _attachedRoot;
+    private Guid? _attachedRuntimeScope;
+    private int _composerGeneration;
+    private long _draftRevision;
     private string _lane = "";
     private string _draft = "";
     private IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> _attachments = [];
@@ -111,15 +120,23 @@ public partial class Session
     private IReadOnlyDictionary<string, IReadOnlyList<string>> _catalogEfforts = new Dictionary<string, IReadOnlyList<string>>();
     private bool _modelsLoading, _showArtifacts;
     private string? _modelError, _artifactPath;
+    private string? _workingRoot;
+    private WorkspaceChangesSource? _changesSource;
+    private Func<CancellationToken, Task>? _validateWorkingRoot;
     private int _modelGeneration;
     private string? _openError;
+    private TaskObservation? _observation;
+    private string? _observationReason;
+    private string? _attachFailure;
     private bool _loading = true;
     private bool _attaching;
+    private bool _appChangedDuringAttach;
     private bool _showChanges;
     private bool _forceScroll;
     private bool _disposed;
     private int _changeCount;
     private int _refreshToken;
+    private int _changesReviewRefresh, _reviewBudgetRefresh;
     private int _renderScheduled;
     private long _lastRender;
     private int _attachGeneration;
@@ -133,27 +150,88 @@ public partial class Session
 
     [Parameter] public string SessionId { get; set; } = "";
 
+    private bool DestinationDeliveryBlocked => _destinationDeliveryBlocks.ContainsKey(SessionId);
+    private bool ComparisonInProgress => _activeComparisons.Contains(SessionId);
+    private WorkspaceSessionInfo? DisplayedTaskSession => _runner?.ConversationId == SessionId && _session?.Id == SessionId
+        ? _session : null;
+
+    private Action<bool>? BeginDestinationSave(string sessionId)
+    {
+        if (_disposed || DisplayedTaskSession?.Id != sessionId || _runner is not { IsRunning: false }
+            || _activeComparisons.Contains(sessionId)
+            || !_destinationDeliveryBlocks.TryAdd(sessionId, true)) return null;
+        StateHasChanged();
+        return confirmed =>
+        {
+            if (confirmed) _destinationDeliveryBlocks.Remove(sessionId);
+            else _destinationDeliveryBlocks[sessionId] = false;
+            if (!_disposed && SessionId == sessionId) StateHasChanged();
+        };
+    }
+
+    private bool CanDeliverTo(ConversationRunner? runner) => !_disposed && !DestinationDeliveryBlocked && !_routePreferenceSaves.Contains(SessionId)
+        && runner is not null && ReferenceEquals(runner, _runner) && runner.ConversationId == SessionId;
+
+    private bool CanUseRoutePicker(ConversationRunner runner, int generation)
+        => generation == _attachGeneration && CanDeliverTo(runner);
+
+    private async Task ChangeStartingRouteAsync(ConversationRunner runner, int generation, Func<Task> change)
+    {
+        if (!CanUseRoutePicker(runner, generation) || !_routePreferenceSaves.Add(runner.ConversationId)) return;
+        try { await change(); }
+        finally { _routePreferenceSaves.Remove(runner.ConversationId); }
+    }
+
+    private IReadOnlyList<RouteSwitchReceipt> ReadRouteSwitches(ConversationRunner runner)
+    {
+        var receipts = runner.RouteSwitches;
+        return _routeSwitchFeedback is { } feedback && ReferenceEquals(feedback.Runner, runner)
+            && feedback.Receipt.TurnId == runner.LastRouteSwitchTurnId
+            && !receipts.Any(receipt => receipt.RequestId == feedback.Receipt.RequestId)
+            ? [.. receipts, feedback.Receipt] : receipts;
+    }
+
+    private bool CanRequestRouteSwitch(ConversationRunner runner, int generation, string turnId, CodingLane lane, string model)
+        => CanUseRoutePicker(runner, generation) && runner.ActiveRouteSwitchTurnId == turnId
+        && !_routePreferenceSaves.Contains(runner.ConversationId) && !_modelsLoading && !_favoriteBusy
+        && lane.Name == _lane && !string.IsNullOrWhiteSpace(model) && model == _model
+        && !_routeSwitchSubmissions.Contains(turnId)
+        && !runner.RouteSwitches.Any(receipt => receipt.TurnId == turnId && receipt.LaneName == lane.Name
+            && receipt.Provider == lane.Provider && receipt.Model == model && receipt.Status is RouteSwitchStatus.Queued or RouteSwitchStatus.Applying);
+
+    private async Task SwitchCurrentRouteAsync(ConversationRunner runner, int generation, string turnId, CodingLane lane, string model)
+    {
+        if (!CanRequestRouteSwitch(runner, generation, turnId, lane, model)) return;
+        _routeSwitchSubmissions.Add(turnId);
+        _routeSwitchFeedback = null;
+        var requestId = Guid.NewGuid().ToString("N");
+        RouteSwitchReceipt receipt;
+        try { receipt = await Task.Run(() => runner.RequestRouteSwitchAsync(turnId, requestId, lane.Name, lane.Provider, model)); }
+        catch (Exception)
+        {
+            receipt = new(turnId, requestId, lane.Name, lane.Provider, model, RouteSwitchStatus.Held, "The switch could not be saved.");
+        }
+        finally { _routeSwitchSubmissions.Remove(turnId); }
+
+        RecordTransientRouteSwitchFeedback(runner, generation, receipt);
+    }
+
+    private void RecordTransientRouteSwitchFeedback(ConversationRunner runner, int generation, RouteSwitchReceipt receipt)
+    {
+        if (!CanUseRoutePicker(runner, generation) || runner.LastRouteSwitchTurnId != receipt.TurnId) return;
+        if (!runner.RouteSwitches.Any(saved => saved.RequestId == receipt.RequestId))
+            _routeSwitchFeedback = (runner, receipt);
+    }
+
     private IReadOnlyList<CodingLane> Lanes => App.Workspace?.Lanes ?? [];
 
-    private WorkspaceChangesSource? _changesSource;
-
-    /// <summary>The shared Changes panel's source for the open repository; a new workspace host gets a new source (and a reset panel).</summary>
-    private WorkspaceChangesSource? ChangesSource
-    {
-        get
-        {
-            var host = App.Workspace;
-            if (host is null) return null;
-            if (_changesSource?.Host != host) _changesSource = new WorkspaceChangesSource(host);
-            return _changesSource;
-        }
-    }
     private IEnumerable<string> ModelChoices => _models.Prepend(_model).Where(m => m.Length > 0).Distinct(StringComparer.Ordinal);
     private IReadOnlyList<SwarmCore.Abstractions.LlmRouting.LlmCatalogModel> _modelDetails = [];
 
     protected override void OnInitialized()
     {
         App.Changed += OnAppChanged;
+        App.ComposerDrafts.Store.Changed += OnComposerDraftChanged;
         AttachIde();
     }
 
@@ -165,42 +243,70 @@ public partial class Session
 
     // ---- runner attachment -------------------------------------------------
 
-    private async Task AttachAsync()
+    private async Task AttachAsync(bool preserveComposer = false)
     {
         var generation = ++_attachGeneration;
+        var sessionId = SessionId;
+        var attachedRunner = false;
         _attaching = true;
-        _loading = true;
+        // Keep the existing composer mounted while only the runtime is replaced.
+        _loading = !preserveComposer;
         try
         {
-            Detach();
-            _attachedSessionId = SessionId;
+            Detach(preserveComposer);
+            if (_attachedSessionId != sessionId)
+            {
+                _showChanges = false;
+                _showArtifacts = false;
+                _artifactPath = null;
+                _editorTargets.Clear();
+                _undoPrompt = null;
+            }
+            _attachedSessionId = sessionId;
             _notes.Clear();
+            _routeSwitchFeedback = null;
             _localRuntimeStatus = null;
             _expanded.Clear();
-            _draft = GoalDraft.SourceText;
             _openError = null;
+            _observation = null;
+            _observationReason = null;
+            _attachFailure = null;
             _changeCount = 0;
 
-            _session = await App.Sessions.GetAsync(SessionId);
-            _parentTitle = _session?.ParentSessionId is { } parentId ? (await App.Sessions.GetAsync(parentId))?.Title : null;
+            var session = await App.Sessions.ObserveAsync(sessionId);
+            var parentTitle = session?.ParentSessionId is { } parentId ? (await App.Sessions.ObserveAsync(parentId))?.Title : null;
+            if (generation != _attachGeneration) return;
+            _session = session;
+            if (session is not null && _destinationDeliveryBlocks.TryGetValue(sessionId, out var saving) && !saving)
+                _destinationDeliveryBlocks.Remove(sessionId);
+            _parentTitle = parentTitle;
             if (_session is not null && App.Paths.IsChatWorkspace(_session.RepositoryRoot) && !App.HasProject && App.Workspace is null)
                 await App.OpenWorkspaceAsync(_session.RepositoryRoot);
+            if (generation != _attachGeneration) return;
             var workspace = App.Workspace;
             _attachedRoot = workspace?.RepositoryRoot;
-            if (generation != _attachGeneration) return;
+            _attachedRuntimeScope = workspace?.RuntimeReloadScope;
 
-            // A background run's session (a scheduled run or a self-improvement cycle in another repository or worktree) is
-            // served by its own runner while the run lives, so it opens live whichever repository the window has open.
-            var background = App.ScheduledRuns.TryGetRunner(SessionId);
-            if (background is not null || (workspace is not null && _session is not null && SameRepository(_session.RepositoryRoot, workspace.RepositoryRoot)))
+            // An editor or scheduled run can own the selected session in a different repository.
+            var externalOwner = App.EditorOwners.Find(sessionId) ?? App.ScheduledRuns.TryGetRunner(sessionId);
+            if (externalOwner is not null || (workspace is not null && _session is not null && SameRepository(_session.RepositoryRoot, workspace.RepositoryRoot)))
             {
-                var runner = background ?? await App.GetRunnerAsync(SessionId);
+                var runner = externalOwner ?? await App.GetRunnerAsync(sessionId);
                 // Opening the runner can recover a legacy conversation's model from its saved job.
-                _session = await App.Sessions.GetAsync(SessionId);
+                session = await App.Sessions.GetAsync(sessionId);
                 if (generation != _attachGeneration) return;
-                if (runner is not null && _session is not null)
+                _session = session;
+                if (runner is not null && session is not null)
                 {
+                    var (workingWorkspace, changesReader) = await Task.Run(() => runner.ResolveWorkspaceFilesAsync());
+                    if (generation != _attachGeneration || _disposed) return;
+                    _workingRoot = workingWorkspace?.FullRoot;
+                    _validateWorkingRoot = workingWorkspace?.TaskWorktree is { } boundWorktree
+                        ? ct => runner.ValidateTaskWorkspaceAsync(boundWorktree, ct) : null;
+                    _changesSource = new WorkspaceChangesSource(changesReader, _workingRoot, _validateWorkingRoot);
                     _runner = runner;
+                    attachedRunner = true;
+                    if (!preserveComposer || _draftEditor is null) BindComposerDraft();
                     if (workspace is not null) AttachCards(workspace);
                     runner.Changed += OnRunnerChanged;
                     runner.TurnFinished += OnTurnFinished;
@@ -212,32 +318,63 @@ public partial class Session
                 }
             }
         }
+        catch (Exception ex) when (ex is TaskOwnedElsewhereException or TaskRecoveryRequiredException)
+        {
+            try
+            {
+                var view = await Task.Run(() => TaskObservation.Read(App.Paths, sessionId));
+                if (generation == _attachGeneration && !_disposed)
+                {
+                    _observation = view;
+                    _observationReason = ex.Message;
+                }
+            }
+            catch (Exception readFailure) when (readFailure is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+            { if (generation == _attachGeneration && !_disposed) _attachFailure = "The saved task could not be read."; }
+        }
         catch (Exception ex)
         {
-            _notes.Add(new Note("error", "Could not open this session.", ex.Message));
+            if (generation == _attachGeneration && !_disposed)
+                _attachFailure = ex.Message;
         }
         finally
         {
             if (generation == _attachGeneration)
             {
+                if (!attachedRunner) _runner = null;
                 _loading = false;
                 _attaching = false;
+                if (_appChangedDuringAttach)
+                {
+                    _appChangedDuringAttach = false;
+                    OnAppChanged();
+                }
             }
         }
     }
 
-    private void Detach()
+    private void Detach(bool preserveComposer = false)
     {
         ++_modelGeneration;
-        _attachments = [];
-        _attachmentsBusy = false;
+        if (!preserveComposer)
+        {
+            _draftEditor?.Dispose();
+            _draftEditor = null;
+            ++_composerGeneration;
+            _draft = "";
+            _attachments = [];
+            _attachmentsBusy = false;
+        }
         if (_runner is { } runner)
         {
             runner.Changed -= OnRunnerChanged;
             runner.TurnFinished -= OnTurnFinished;
         }
         DetachCards();
-        _runner = null;
+        _changesSource = null;
+        _workingRoot = null;
+        _validateWorkingRoot = null;
+        if (!preserveComposer) _runner = null;
     }
 
     private static bool SameRepository(string a, string b)
@@ -273,17 +410,25 @@ public partial class Session
         if (_disposed) return;
         _ = InvokeAsync(async () =>
         {
-            if (_disposed || _attaching || App.IsOpeningWorkspace) { RequestRender(); return; }
+            if (_disposed) return;
+            if (_attaching)
+            {
+                // A scheduled runner can appear or disappear while the selected runner resolves its folder.
+                _appChangedDuringAttach = true;
+                return;
+            }
+            if (App.IsOpeningWorkspace) { RequestRender(); return; }
             var root = App.Workspace?.RepositoryRoot;
             // Stale when the open repository changed, the session's runner was swapped, or a background run's runner
             // appeared for a session this page could not attach yet (its workspace was still being created).
             var stale = !string.Equals(root, _attachedRoot, StringComparison.OrdinalIgnoreCase)
                 || (_runner is not null && !ReferenceEquals(App.TryGetRunner(SessionId), _runner))
-                || (_runner is null && App.ScheduledRuns.TryGetRunner(SessionId) is not null);
+                || (_runner is null && (App.EditorOwners.Find(SessionId) is not null || App.ScheduledRuns.TryGetRunner(SessionId) is not null));
             if (stale && _attachedSessionId == SessionId)
             {
-                _attachedSessionId = null;
-                await AttachAsync();
+                var preserveComposer = App.Workspace is { } workspace
+                    && workspace.RuntimeReloadScope == _attachedRuntimeScope;
+                await AttachAsync(preserveComposer);
                 StateHasChanged();
                 return;
             }
@@ -310,7 +455,7 @@ public partial class Session
                 await InvokeAsync(async () =>
                 {
                     if (_disposed) return;
-                    try { _session = await App.Sessions.GetAsync(SessionId) ?? _session; } catch { }
+                    try { await RefreshSessionRecordAsync(SessionId); } catch { }
                     StateHasChanged();
                 });
             }
@@ -334,20 +479,41 @@ public partial class Session
         if (_disposed) return;
         _ = InvokeAsync(async () =>
         {
-            if (_disposed) return;
+            if (_disposed || _runner?.ConversationId != SessionId) return;
             if (result.WorkspaceChanged) _refreshToken++;
-            _session = await App.Sessions.GetAsync(SessionId) ?? _session;
+            if (!await RefreshSessionRecordAsync(SessionId)) return;
             _lane = ResolveLane(_session?.LaneName);
             await LoadModelsAsync();
             StateHasChanged();
         });
     }
 
+    private async Task<bool> RefreshSessionRecordAsync(string sessionId)
+    {
+        var generation = _attachGeneration;
+        var session = await Task.Run(() => App.Sessions.GetAsync(sessionId));
+        if (_disposed || SessionId != sessionId || generation != _attachGeneration) return false;
+        if (session is null) return false;
+        if (_session is { } shown && shown.Id == sessionId && (session.DestinationRevision < shown.DestinationRevision
+            || (session.Selection?.Revision ?? 0) < (shown.Selection?.Revision ?? 0))) return false;
+        var externalChoice = session.LastStartingCommand is { } operation && _session?.LastStartingCommand != operation;
+        _session = session;
+        if (externalChoice)
+        {
+            _lane = ResolveLane(session.Selection?.Route ?? session.LaneName);
+            _model = session.Selection?.Model ?? Lanes.FirstOrDefault(l => l.Name == _lane)?.Model ?? "";
+            _models = [_model];
+            ++_modelGeneration; _modelsLoading = false;
+        }
+        return true;
+    }
+
     // ---- sending -----------------------------------------------------------
 
     private Task OnDraftChanged(string value)
     {
-        _draft = value;
+        if (_disposed || (_draftEditor is not null && _draftEditor.Read() is null)) return Task.CompletedTask;
+        SetComposerText(value);
         if (GoalDraft.Pending is not null) GoalDraft.SourceText = value;
         return Task.CompletedTask;
     }
@@ -356,14 +522,24 @@ public partial class Session
     {
         var runner = _runner;
         var text = (raw ?? "").Trim();
-        if (_attachmentsBusy || (text.Length == 0 && _attachments.Count == 0)) return;
+        if (DestinationDeliveryBlocked || _attachmentsBusy || (text.Length == 0 && _attachments.Count == 0)) return;
+        if (NextMessageContext is { } choice)
+        {
+            if (_draft.Length == 0 && raw == choice.Text.Trim()) SetComposerText(choice.Text, userEdit: false);
+            AddNote("warn", "Open Context and review the source choices before sending.");
+            return;
+        }
         var attachments = _attachments.ToArray();
+        var composerGeneration = _composerGeneration;
+        var draftRevision = _draftRevision;
+        using var draftSend = _draftEditor?.CaptureSend(raw ?? text, attachments);
 
         // /bug is explicit local intake, not a coding turn. It therefore works before a session runner is available.
         if (UserBugIntake.IsCommand(text))
         {
             if (attachments.Length > 0)
             {
+                draftSend?.Complete(false);
                 AddNote("warn", "Remove attachments before filing a bug report. Your draft was kept.");
                 return;
             }
@@ -374,36 +550,46 @@ public partial class Session
             {
                 // A user may have started a newer draft while the durable save was in flight.
                 // Keep that newer text, but always acknowledge the report that was successfully saved.
-                if (UserBugIntake.ShouldClearDraft(draftAtAdmission, _draft))
-                    _draft = "";
+                draftSend?.Complete(true);
+                if (_disposed || composerGeneration != _composerGeneration) return;
+                if (draftSend is not null) ReadComposerDraft();
+                else if (draftRevision == _draftRevision && UserBugIntake.ShouldClearDraft(draftAtAdmission, _draft)) SetComposerText("");
 
                 AddNote("info", "Bug report saved: " + result.Item!.Id,
                     "Current stage: " + result.Item.Stage + ". It was saved locally without starting a model turn.");
             }
             else if (result.Outcome != UserBugIntakeOutcome.NotHandled)
             {
+                draftSend?.Complete(false);
+                if (_disposed || composerGeneration != _composerGeneration) return;
                 AddNote("warn", result.Message ?? "Bug report was not saved. Your draft was kept.");
             }
             return;
         }
 
-        if (runner is null) return;
+        if (runner is null || !CanDeliverTo(runner)) { draftSend?.Complete(false); return; }
         if (text.Length == 0) text = "Inspect the attached files.";
-        if (!text.StartsWith('/') && await TrySendGoalMessageAsync(text, attachments)) return;
-        _draft = "";
+        var leadingFile = false;
+        if (!text.StartsWith('/') && await TrySendGoalMessageAsync(text, attachments, draftSend, async () =>
+            leadingFile = HasContextCheckout && await IsLeadingFileMentionAsync(runner, text))) return;
+        if (!CanDeliverTo(runner) || composerGeneration != _composerGeneration || leadingFile && !HasContextCheckout)
+        { draftSend?.Complete(false); return; }
+        if (draftSend is not null) { draftSend.TryClearText(); ReadComposerDraft(); }
+        else if (draftRevision == _draftRevision) SetComposerText("", userEdit: false);
 
         if (text.StartsWith('/') && ExpandCustomCommand(text) is { Length: > 0 } expanded) text = expanded;
         // Vault commands always run here, attachments or not: sent as prose, "/secret name value" would carry the
         // typed credential to the lane, the journal and the transcript.
         else if (text.StartsWith('/') && (attachments.Length == 0 || CodingGoalCommand.IsInvocation(text) || IsVaultCommand(text))
-            && await TryRunCommandAsync(text, attachments))
+            && await TryRunCommandAsync(text, attachments, draftSend))
         {
+            draftSend?.Complete(true, retireFiles: false); // local commands do not consume attached files
             if (attachments.Length > 0 && IsVaultCommand(text)) AddNote("info", "The attached files were not sent with the command; they stay attached for your next message.");
             return;
         }
 
         var lane = string.IsNullOrEmpty(_lane) ? null : _lane;
-        if (text.StartsWith('@'))
+        if (!leadingFile && text.StartsWith('@'))
         {
             var split = text.IndexOfAny([' ', '\t', '\n']);
             if (split > 1)
@@ -414,7 +600,7 @@ public partial class Session
                 if (match is not null && rest.Length > 0)
                 {
                     lane = match.Name;
-                    await App.Sessions.SetUserLaneAsync(SessionId, match.Name, match.Model);
+                    if (!await SaveStartingChoiceAsync(SessionId, match.Name, match.Model)) return;
                     text = rest;
                 }
                 else if (match is null)
@@ -425,6 +611,11 @@ public partial class Session
             }
         }
 
+        if (!CanDeliverTo(runner))
+        {
+            CompleteComposerSend(false, raw ?? text, attachments, composerGeneration, draftRevision, draftSend);
+            return;
+        }
         if (runner.IsRunning)
         {
             var prefs = App.Preferences.Current;
@@ -432,41 +623,78 @@ public partial class Session
             var accepted = _sendMode == "steer"
                 ? await runner.SteerAsync(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments)
                 : await runner.EnqueueAsync(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments);
-            if (accepted) _attachments = [];
-            if (!accepted) { _draft = raw ?? text; AddNote("warn", "The message was not submitted. It remains in the composer; try again after the current turn settles."); }
+            CompleteComposerSend(accepted, raw ?? text, attachments, composerGeneration, draftRevision, draftSend);
             return;
         }
-        await StartTurnAsync(text, lane, attachments);
+        await StartTurnAsync(runner, text, lane, attachments, composerGeneration, draftRevision, raw ?? text, draftSend);
     }
 
-    private void TogglePlanMode() => _runner?.SetPlanMode(!_runner.PlanMode);
-
-    private async Task ApprovePlanAsync()
+    private async Task TogglePlanMode()
     {
         if (_runner is not { } runner) return;
+        try { await runner.SetPlanModeAsync(!runner.PlanMode); }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        { if (ReferenceEquals(_runner, runner)) AddNote("warn", "The plan setting could not be saved. Refresh the task and try again."); }
+    }
+
+    private async Task ApprovePlanAsync(string? proposalId)
+    {
+        if (proposalId is null || _runner is not { } runner || !CanDeliverTo(runner)) return;
         var prefs = App.Preferences.Current;
         var lane = string.IsNullOrEmpty(_lane) ? null : _lane;
-        if (!await runner.ApprovePlanAsync(lane, prefs.Mode, prefs.HandOffOnRefusal, _model.Length > 0 ? _model : null))
-            AddNote("warn", "The approval was not sent. Plan first is off; ask the agent to implement the plan.");
+        if (!await runner.ApprovePlanAsync(lane, prefs.Mode, prefs.HandOffOnRefusal, _model.Length > 0 ? _model : null, proposalId))
+            AddNote("warn", "The plan changed or the task is busy. Review the current proposal before approving.");
         _forceScroll = true;
     }
 
     private async Task StartTurnAsync(string text, string? lane, IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments)
     {
-        var runner = _runner;
-        if (runner is null) return;
+        using var draftSend = _draftEditor?.CaptureSend(text, attachments);
+        await StartTurnAsync(_runner, text, lane, attachments, _composerGeneration, _draftRevision, text, draftSend);
+    }
+
+    private async Task StartTurnAsync(ConversationRunner? runner, string text, string? lane,
+        IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments, int composerGeneration, long draftRevision, string restoreText, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend = null)
+    {
+        if (runner is null || !CanDeliverTo(runner)) return;
         var prefs = App.Preferences.Current;
         var model = string.Equals(lane, _lane, StringComparison.OrdinalIgnoreCase) ? _model : Lanes.FirstOrDefault(l => l.Name == lane)?.Model;
         if (!runner.TrySend(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments: attachments))
         {
-            if (!await runner.EnqueueAsync(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments)) _draft = text;
-            else _attachments = [];
+            var accepted = await runner.EnqueueAsync(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments);
+            CompleteComposerSend(accepted, restoreText, attachments, composerGeneration, draftRevision, draftSend);
             return;
         }
+        CompleteComposerSend(true, restoreText, attachments, composerGeneration, draftRevision, draftSend);
+        if (_disposed || composerGeneration != _composerGeneration) return;
         _notes.Clear();
-        _attachments = [];
         _forceScroll = true;
         StateHasChanged();
+    }
+
+    private void CompleteComposerSend(bool accepted, string restoreText,
+        IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> submitted, int generation, long draftRevision, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend = null)
+    {
+        draftSend?.Complete(accepted);
+        // Runtime-only rebinds keep this generation. Navigation/disposal invalidate an
+        // in-flight completion, so it cannot restore old text into another conversation.
+        if (_disposed || generation != _composerGeneration) return;
+        if (draftSend is not null)
+        {
+            ReadComposerDraft();
+            if (!accepted) AddNote("warn", "The message was not submitted. Your composer was kept; try again after the current turn settles.");
+            return;
+        }
+        if (accepted)
+        {
+            var ids = submitted.Select(file => file.Id).ToHashSet(StringComparer.Ordinal);
+            SetComposerFiles(_attachments.Where(file => !ids.Contains(file.Id)).ToArray());
+        }
+        else
+        {
+            if (_draftRevision == draftRevision && _draft.Length == 0) SetComposerText(restoreText);
+            AddNote("warn", "The message was not submitted. Your composer was kept; try again after the current turn settles.");
+        }
     }
 
     private async Task RemoveQueued(string id)
@@ -482,15 +710,16 @@ public partial class Session
     }
     private async Task SteerQueuedAsync(string id)
     {
-        if (_runner is not null && !await _runner.SteerQueuedAsync(id)) AddNote("warn", "The current turn ended or a correction is already pending. The prompt remains queued.");
+        if (_runner is { } runner && CanDeliverTo(runner) && !await runner.SteerQueuedAsync(id)) AddNote("warn", "The current turn ended or a correction is already pending. The prompt remains queued.");
     }
 
-    private Task ResumeQueueAsync() => _runner?.ResumeQueueAsync() ?? Task.CompletedTask;
+    private Task ResumeQueueAsync() => _runner is { } runner && CanDeliverTo(runner) ? runner.ResumeQueueAsync() : Task.CompletedTask;
 
     private void ContinueInterruptedWork()
     {
+        if (_runner is not { } runner || !CanDeliverTo(runner)) return;
         var prefs = App.Preferences.Current;
-        _runner?.ContinueInterruptedWork(string.IsNullOrEmpty(_lane) ? null : _lane, prefs.Mode, prefs.HandOffOnRefusal, _model);
+        runner.ContinueInterruptedWork(string.IsNullOrEmpty(_lane) ? null : _lane, prefs.Mode, prefs.HandOffOnRefusal, _model);
     }
 
     /// <summary>The composer chip: Auto, then Ask risky, then Ask, then Auto again. Applies to the next message (and its agents).</summary>
@@ -517,7 +746,7 @@ public partial class Session
 
     private async Task UseExampleAsync(string text)
     {
-        _draft = text;
+        SetComposerText(text);
         if (_composer is not null)
         {
             try { await _composer.FocusAsync(); } catch { }
@@ -534,7 +763,7 @@ public partial class Session
         return VaultCommands.Contains(space < 0 ? text[1..] : text[1..space]);
     }
 
-    private async Task<bool> TryRunCommandAsync(string text, IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments)
+    private async Task<bool> TryRunCommandAsync(string text, IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend)
     {
         var space = text.IndexOfAny([' ', '\t', '\n']);
         var command = (space < 0 ? text[1..] : text[1..space]).ToLowerInvariant();
@@ -544,7 +773,7 @@ public partial class Session
             // A path such as /usr/bin/env is a message, not a command.
             if (space < 0 && !command.Contains('/'))
             {
-                _draft = text;
+                SetComposerText(text);
                 AddNote("warn", $"Unknown command /{command}. Type /help for the list.");
                 // A command that does not exist (and is not a typo of one) is something the person wanted SwarmCode to have.
                 SwarmCode.Hosting.Improvement.SelfImprovementCapture.UnknownCommand(App.SelfImprovementReporter, text,
@@ -573,8 +802,9 @@ public partial class Session
                     : string.Join("\n", Lanes.Select(l => $"{(l.Name == _lane ? "* " : "  ")}{l.Name} ({l.Route})")));
                 break;
             case "auto":
-                await App.Sessions.RequestReassessmentAsync(SessionId);
-                _session = await App.Sessions.GetAsync(SessionId) ?? _session;
+                var reassessedSession = SessionId;
+                await App.Sessions.RequestReassessmentAsync(reassessedSession);
+                if (!await RefreshSessionRecordAsync(reassessedSession)) return true;
                 AddNote("info", "Automatic selection will reassess your next message when enabled in Settings.");
                 break;
             case "lane":
@@ -594,13 +824,13 @@ public partial class Session
                 _notes.Clear();
                 break;
             case "plan":
-                TogglePlanMode();
+                await TogglePlanMode();
                 AddNote("info", _runner?.PlanMode == true
                     ? "Plan first is on: the next turns investigate read-only and end with a plan to approve."
                     : "Plan first is off.");
                 break;
             case CodingGoalCommand.Name:
-                await RunGoalCommandAsync(arg, attachments);
+                await RunGoalCommandAsync(arg, attachments, draftSend);
                 break;
             case "compare":
             case "review":
@@ -675,26 +905,31 @@ public partial class Session
 
     private void AddNote(string kind, string text, string? details = null) => _notes.Add(new Note(kind, text, details));
 
-    private async Task RunGoalCommandAsync(string arguments, IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments)
+    private async Task RunGoalCommandAsync(string arguments, IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend)
     {
         var command = CodingGoalCommand.Parse(arguments);
         if (command.Kind == CodingGoalCommandKind.Invalid)
         {
             AddNote("warn", command.Error!, CodingGoalCommand.Usage);
-            _draft = "/goal " + arguments;
+            SetComposerText("/goal " + arguments);
             return;
         }
         if (_runner is not { } runner) return;
+        if ((command.Kind is CodingGoalCommandKind.Start or CodingGoalCommandKind.Resume) && !CanDeliverTo(runner))
+        {
+            draftSend?.Complete(false);
+            return;
+        }
         if (attachments.Count > 0 && command.Kind != CodingGoalCommandKind.Start)
         {
             AddNote("warn", "Remove the attachments before sending a goal control command.");
-            _draft = "/goal " + arguments;
+            SetComposerText("/goal " + arguments);
             return;
         }
         if (runner.PlanMode && command.Kind is CodingGoalCommandKind.Start or CodingGoalCommandKind.Resume)
         {
             AddNote("warn", "Turn off Plan first with /plan before starting or resuming a goal.");
-            _draft = "/goal " + arguments;
+            SetComposerText("/goal " + arguments);
             return;
         }
         var prefs = App.Preferences.Current;
@@ -703,15 +938,22 @@ public partial class Session
         switch (command.Kind)
         {
             case CodingGoalCommandKind.Start:
-                if (!await runner.StartGoalAsync(command.Objective!, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments))
                 {
-                    _draft = "/goal " + arguments;
-                    AddNote("warn", "The goal was not started. Your draft was kept.", runner.GoalStatusText);
+                    var generation = _composerGeneration;
+                    var accepted = await runner.StartGoalAsync(command.Objective!, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments);
+                    draftSend?.Complete(accepted);
+                    if (_disposed || generation != _composerGeneration) return;
+                    if (!accepted)
+                    {
+                        // A later editor or edit owns any changed draft. The captured receipt
+                        // already restored the original only when its provisional clear remained.
+                        if (draftSend is null) SetComposerText("/goal " + arguments);
+                        AddNote("warn", "The goal was not started. Your draft was kept.", runner.GoalStatusText);
+                        return;
+                    }
+                    if (!_disposed) { _notes.Clear(); ReadComposerDraft(); }
                     return;
                 }
-                _notes.Clear();
-                _attachments = [];
-                return;
             case CodingGoalCommandKind.Resume:
                 if (!runner.ResumeGoal(lane, prefs.Mode, prefs.HandOffOnRefusal, model))
                 {
@@ -753,90 +995,111 @@ public partial class Session
         catch (Exception ex) { AddNote("warn", "Usage", session + $"\nUsage history is unavailable: {ex.Message}"); }
     }
 
-    /// <summary>/export [file]: the durable transcript as Markdown, under the data folder's exports/ unless a path is given (relative to the repository).</summary>
+    /// <summary>/export [file]: the selected session's durable transcript as Markdown.</summary>
     private async Task ExportTranscriptAsync(string path)
     {
-        var store = App.Workspace?.Services.GetService<SwarmCore.Agent.ToolUseEngine.IAgentSessionStore>();
-        if (store is null) { AddNote("warn", "Export is unavailable without an open workspace."); return; }
+        if (_runner is not { } runner) { AddNote("warn", "Open the session to export its transcript."); return; }
+        var generation = _attachGeneration;
+        bool IsCurrent() => !_disposed && generation == _attachGeneration && SessionId == runner.ConversationId && ReferenceEquals(runner, _runner);
         try
         {
-            var title = _session?.Title;
-            var root = App.RepositoryRoot;
-            var target = await Task.Run(async () =>
-            {
-                var messages = await store.LoadAsync(SessionId);
-                if (messages.Count == 0) return null;
-                var markdown = SwarmCore.Coding.Prompting.TranscriptExporter.ToMarkdown(messages, title);
-                var file = !string.IsNullOrWhiteSpace(path) && root is not null
-                    ? Path.GetFullPath(path.Trim().Trim('"'), root)
-                    : Path.Combine(App.Paths.RootDirectory, "exports", SwarmCore.Coding.Prompting.TranscriptExporter.SuggestFileName(title));
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-                await File.WriteAllTextAsync(file, markdown);
-                return file;
-            });
-            AddNote("info", target is null ? "Nothing to export yet." : $"Transcript exported to {target}");
+            var target = await runner.ExportTranscriptAsync(path);
+            if (IsCurrent()) AddNote("info", target is null ? "Nothing to export yet." : $"Transcript exported to {target}");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { AddNote("warn", $"Could not write the export: {ex.Message}"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            if (IsCurrent()) AddNote("warn", $"Could not write the export: {ex.Message}");
+        }
     }
 
     private SwarmCode.App.Components.Shared.ModelCompareDialog? _compare;
 
     /// <summary>/compare: the picked models answer and debate off the renderer; the notice is replaced when the verdict arrives.</summary>
-    private async Task RunComparisonAsync(ModelCompareStart start)
+    private async Task RunComparisonAsync(ConversationRunner runner, ModelCompareStart start)
     {
+        if (!CanDeliverTo(runner) || ComparisonInProgress) return;
+        var sessionId = runner.ConversationId;
         var service = App.Workspace?.Services.GetService(typeof(SwarmCore.Coding.Review.ModelPanelReviewService)) as SwarmCore.Coding.Review.ModelPanelReviewService;
         if (service is null) { AddNote("warn", "Comparing models is unavailable in this workspace."); return; }
+        var generation = _attachGeneration;
+        bool IsCurrent() => !_disposed && generation == _attachGeneration && SessionId == sessionId && ReferenceEquals(runner, _runner);
         var lanes = Lanes;
         var models = start.Models.Select(p => ModelCompareChoices.ForRequest(p, lanes)).ToList();
         var judge = ModelCompareChoices.ForRequest(start.Judge, lanes);
         var pending = new Note("info", $"Comparing {models.Count} models: each answers, then they review each other's answers and may concede. "
             + $"{judge} judges only if they still disagree. This can take a few minutes.", "Prompt:\n" + start.Question);
+        _activeComparisons.Add(sessionId);
         _notes.Add(pending);
         _forceScroll = true;
-        StateHasChanged();
-        SwarmCore.Coding.Review.ModelPanelReviewResult result;
         try
         {
-            result = await Task.Run(() => service.ReviewAsync(new SwarmCore.Coding.Review.ModelPanelReviewRequest(start.Question, ConversationId: SessionId,
+            StateHasChanged();
+            var result = await Task.Run(() => service.ReviewAsync(new SwarmCore.Coding.Review.ModelPanelReviewRequest(start.Question, ConversationId: sessionId,
                 Models: models, Judge: judge)));
+            if (!IsCurrent()) return;
+
+            var headline = !result.Success ? "The model comparison did not run."
+                : result.Winner is not { } winner ? "The model comparison finished."
+                : result.Debate?.DecidedBy switch
+                {
+                    "consensus" => $"The models agreed: {winner} gave the best answer.",
+                    "judge" => $"The models disagreed; the judge {result.Debate.Judge} picked {winner}.",
+                    _ => $"Model comparison: {winner} gave the best answer.",
+                };
+            AddNote(result.Success ? "info" : "warn", headline, result.Summary);
         }
         catch (Exception ex)
         {
-            _notes.Remove(pending);
-            AddNote("error", "The model comparison failed.", ex.Message);
-            await InvokeAsync(StateHasChanged);
-            return;
+            if (IsCurrent()) AddNote("error", "The model comparison failed.", ex.Message);
         }
-        _notes.Remove(pending);
-        var headline = !result.Success ? "The model comparison did not run."
-            : result.Winner is not { } winner ? "The model comparison finished."
-            : result.Debate?.DecidedBy switch
+        finally
+        {
+            _activeComparisons.Remove(sessionId);
+            if (IsCurrent())
             {
-                "consensus" => $"The models agreed: {winner} gave the best answer.",
-                "judge" => $"The models disagreed; the judge {result.Debate.Judge} picked {winner}.",
-                _ => $"Model comparison: {winner} gave the best answer.",
-            };
-        AddNote(result.Success ? "info" : "warn", headline, result.Summary);
-        _forceScroll = true;
-        await InvokeAsync(StateHasChanged);
+                _notes.Remove(pending);
+                _forceScroll = true;
+            }
+            if (!_disposed && SessionId == sessionId) StateHasChanged();
+        }
     }
 
     // ---- header / lane / panel handlers ------------------------------------
 
-    private async Task OnLaneChanged(ChangeEventArgs e)
+    private async Task OnLaneChanged(ChangeEventArgs e, long revision)
     {
-        if (e.Value?.ToString() is { Length: > 0 } name) await SetLaneAsync(name);
+        if (e.Value?.ToString() is { Length: > 0 } name) await SetLaneAsync(name, revision);
     }
 
-    private async Task SetLaneAsync(string name)
+    private async Task<bool> SaveStartingChoiceAsync(string sessionId, string lane, string model, long? observedRevision = null)
     {
+        if (_session?.Id != sessionId) return false;
+        var revision = observedRevision ?? _session.StartingPreferenceRevision;
+        try
+        {
+            await Task.Run(() => App.Sessions.SetStartingChoiceAsync(sessionId, revision, lane, model));
+            return await RefreshSessionRecordAsync(sessionId);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        {
+            if (await RefreshSessionRecordAsync(sessionId))
+            {
+                _lane = ResolveLane(_session?.LaneName);
+                _model = _session?.Selection?.Model ?? Lanes.FirstOrDefault(l => l.Name == _lane)?.Model ?? "";
+                AddNote("warn","The starting route could not be saved. Review the current choice and try again.");
+            }
+            return false;
+        }
+    }
+
+    private async Task SetLaneAsync(string name, long? revision = null)
+    {
+        var sessionId = SessionId;
+        var model = _session?.ModelChoices.GetValueOrDefault(name) ?? Lanes.First(l => l.Name == name).Model;
         _lane = name;
         // Replace the old provider's choices before the first persistence await renders.
         var loadModels = LoadModelsAsync();
-        var sessionId = SessionId;
-        await App.Sessions.SetUserLaneAsync(sessionId, name,
-            _session?.ModelChoices.GetValueOrDefault(name) ?? Lanes.First(l => l.Name == name).Model);
-        _session = await App.Sessions.GetAsync(sessionId) ?? _session;
+        await SaveStartingChoiceAsync(sessionId, name, model, revision);
         await loadModels;
     }
 
@@ -863,33 +1126,47 @@ public partial class Session
                 using var scope = host.Services.CreateScope();
                 return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetCatalogAsync(lane);
             });
-            if (!_disposed && generation == _modelGeneration) { _models = models.Models; _catalogEfforts = models.ReasoningEfforts; _modelDetails = models.Details; _modelSource = models.Source; }
+            if (!_disposed && generation == _modelGeneration)
+            {
+                _models = models.Models;
+                _catalogEfforts = models.ReasoningEfforts;
+                _modelDetails = models.Details;
+                _modelSource = models.Source;
+                _modelError = models.UnavailableReason;
+            }
         }
         catch (Exception ex) { if (!_disposed && generation == _modelGeneration) _modelError = ex is OperationCanceledException ? "Model lookup timed out. Refresh to retry or enter a custom model ID." : ex.Message; }
         finally { if (!_disposed && generation == _modelGeneration) _modelsLoading = false; }
     }
-    private async Task SaveModelAsync(string model)
+    private async Task SaveModelAsync(string laneName, string model, long observedRevision)
     {
+        if (laneName != _lane) return;
         _model = model;
-        try { await App.Sessions.SetModelAsync(SessionId, _lane, model); _session = await App.Sessions.GetAsync(SessionId) ?? _session; }
-        catch (Exception) { AddNote("warn", "This model will be used for the next message, but the choice could not be saved for future sessions."); }
+        var sessionId = SessionId;
+        await SaveStartingChoiceAsync(sessionId, laneName, model, observedRevision);
     }
     private void ToggleArtifacts() { _showArtifacts = !_showArtifacts; if (_showArtifacts) _showChanges = false; }
     private void OpenArtifact(string path) { _artifactPath = path; _showArtifacts = true; _showChanges = false; }
 
     private async Task RenameAsync(string title)
     {
-        try { await Task.Run(() => App.Sessions.RenameAsync(SessionId, title)); }
+        var sessionId = SessionId;
+        try { await Task.Run(() => App.Sessions.RenameAsync(sessionId, title)); }
         catch (Exception ex)
         {
             DesktopHost.LogToFile($"Could not rename the session: {ex.Message}");
             AddNote("warn", "The session could not be renamed; it keeps its previous title. Try again.");
         }
-        try { _session = await App.Sessions.GetAsync(SessionId) ?? _session; } catch { /* keep the shown title */ }
+        try { await RefreshSessionRecordAsync(sessionId); } catch { /* keep the shown title */ }
     }
 
     private async Task NewSessionAsync()
     {
+        if (App.HasProject)
+        {
+            Nav.NavigateTo("/new-task");
+            return;
+        }
         try
         {
             var created = await App.NewSessionAsync();
@@ -926,7 +1203,14 @@ public partial class Session
     private void OnChangeCount(int count)
     {
         _changeCount = count;
+        _changesReviewRefresh++;
         RequestRender();
+    }
+
+    private void ChangeReviewers(ConversationRunner runner, string taskId, ReviewReviewerChoices expected, ReviewReviewerChoices choices)
+    {
+        if (!_disposed && ReferenceEquals(_runner, runner) && SessionId == taskId)
+            App.Reviewers.Change(taskId, expected, choices);
     }
 
     private void ToggleExpanded(string id)
@@ -972,6 +1256,7 @@ public partial class Session
     {
         _disposed = true;
         App.Changed -= OnAppChanged;
+        App.ComposerDrafts.Store.Changed -= OnComposerDraftChanged;
         DetachIde();
         Detach();
     }
@@ -980,10 +1265,11 @@ public partial class Session
     private async Task ToggleTemporaryAsync(ChangeEventArgs e)
     {
         var temporary = e.Value is true || string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        var sessionId = SessionId;
         try
         {
-            await Task.Run(() => App.Sessions.SetTemporaryAsync(SessionId, temporary));
-            _session = await App.Sessions.GetAsync(SessionId) ?? _session;
+            await Task.Run(() => App.Sessions.SetTemporaryAsync(sessionId, temporary));
+            await RefreshSessionRecordAsync(sessionId);
         }
         catch (Exception ex)
         {

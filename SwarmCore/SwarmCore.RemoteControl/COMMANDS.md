@@ -237,13 +237,25 @@ try click the Dismiss button ; click the Save button ; wait until a text called 
   count and modifiers. If the control has no on-screen bounds, fall back to the Invoke/Toggle/Select pattern and
   say which method was used. The result reports the control, the point clicked, and the method.
 - **Set value.** Prefer the platform `SetValue` action; verify by re-reading the control; if the
-  value did not take (or the control has no value pattern) fall back to: focus window, click the
-  control, select all (`primary+a`), type the text (only for the `edit` family and comboboxes; anything else,
-  such as a pane or a button, fails with `unsupported` naming its type and supported actions); re-read and
-  report the value now shown. A value the app reformats (`5` shown as `5.00`) is success, not a reason to
+value did not take (or the control has no value pattern), retain the originally observed native control
+instance and focus the expected window. Value/focus accessibility actions also pass that expected lifetime
+into native action admission; an adapter lookup that rebinds to a replacement must refuse before acting.
+Adapters without bound-action support fail closed. A replaced instance invalidates its old alias; a fresh observation
+assigns a new alias. Before clicking, require current foreground window identity and geometry. Before
+select-all (`primary+a`) and again before typing/deleting, require fresh keyboard focus on that same editable
+instance, or an editable child proven by the native parent chain. Unknown identity/focus fails closed;
+matching names, bounds and lookup-key prefixes are insufficient. Keyboard replacement is only for the `edit` family and comboboxes; anything else,
+such as a pane or a button, fails with `unsupported` naming its type and supported actions. After input,
+re-read and report the value now shown. A value the app reformats (`5` shown as `5.00`) is success, not a reason to
   retype: the outcome is `set; control shows "5.00"` with a note. Passwords are
   set the same way; the session never echoes a value into logs beyond the result text the user
-  asked for. Read-only controls fail with a clear message.
+asked for. Read-only controls fail with a clear message. Failed set results preserve the attempted/completed
+native stages and sanitized notes; an earlier AX/focus/click/key attempt remains potentially effective even
+when a later guard refuses input. A replacement control's value never verifies the original action, and
+changed-instance readback stops further fallback. No failed input is automatically repeated. The settling budget limits
+additional reads and rejects late proof; it does not interrupt an in-flight synchronous native call.
+macOS retains its per-AX-call timeout; Windows UIA reads and worker disposal can still block. Hard native
+completion/cancellation bounds remain unverified. OS delivery can race a focus change after the last check.
 - **Screenshots** are written as PNG to `RemoteControlSessionOptions.CaptureDirectory` with a name
   like `screen2-20261024-153012-345.png` / `w3-chrome-....png`, and the result text gives the full
   path, pixel size, and the screen rectangle it covers. The directory is bounded with

@@ -249,6 +249,9 @@ public sealed class ModelScoutRecommendationRequest
     public bool PersistAudit { get; init; } = true;
     public string? AuditSessionId { get; init; }
     public string? AuditTurnId { get; init; }
+    /// <summary>Live model-check stages for this caller. Carries no candidate or user data.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Action<ModelScoutProgress, int?>? Progress { get; init; }
 
     /// <summary>
     /// When true, only a current exact-function measurement or applicable global
@@ -276,8 +279,9 @@ public sealed class ModelScoutRecommendationRequest
     /// </summary>
     public bool AllowLiveInventoryRefresh { get; init; }
 
-    /// <summary>Keep serving evidence warm without waiting for physical inventory
-    /// in the requesting call. Passive maintenance/UI reads leave this false.</summary>
+    /// <summary>Keep serving evidence warm. Passive maintenance/UI reads leave this false.
+    /// An interactive request for an exact local route with strict proof can wait for
+    /// a bounded identity snapshot refresh when no current snapshot exists.</summary>
     public bool MaintainServingInventory { get; init; }
 }
 
@@ -814,7 +818,31 @@ public sealed class ModelScoutRecommendationDecision
     public ModelScoutRankedCandidate? Selected { get; init; }
     public IReadOnlyList<ModelScoutRankedCandidate> Candidates { get; init; } = [];
     public required string Reason { get; init; }
+    public ModelScoutRecommendationFailure Failure { get; init; }
     public DateTime GeneratedAtUtc { get; init; } = DateTime.UtcNow;
+}
+
+public enum ModelScoutRecommendationFailure
+{
+    None,
+    CandidateEvidenceStalled,
+    CandidateEvidenceStalledCanRetry,
+}
+
+public enum ModelScoutProgress
+{
+    CheckingModelAvailability,
+    ReadingModelEvidence,
+    CheckingModelQualifications,
+    RankingModels,
+    RetryingModelCheck,
+    Finished,
+}
+
+public static class ModelScoutProgressPolicy
+{
+    /// <summary>Maximum silence between completed work units in an owned Scout operation.</summary>
+    public static readonly TimeSpan InactivityTolerance = TimeSpan.FromMinutes(3);
 }
 
 /// <summary>

@@ -102,7 +102,9 @@ public abstract class LlmProviderOptionsBase
     public string? DefaultEmbeddingModel { get; set; }
 
     /// <summary>
-    /// Maximum retries for failed requests
+    /// Maximum retries for failed requests. OpenAI-compatible chat-completions
+    /// shares this allowance across transient failures and affordability recovery.
+    /// Zero sends once; negative values are treated as zero by that adapter.
     /// </summary>
     public int MaxRetries { get; set; } = 3;
 

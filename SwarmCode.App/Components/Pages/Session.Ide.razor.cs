@@ -55,7 +55,7 @@ public partial class Session
     private bool TakeIdeSelection()
     {
         if (_runner is null || Ide.TakePending(SessionId) is not { } block) return false;
-        _draft = IdeReferenceFormatter.AppendToDraft(_draft, block);
+        SetComposerText(IdeReferenceFormatter.AppendToDraft(_draft, block));
         return true;
     }
 

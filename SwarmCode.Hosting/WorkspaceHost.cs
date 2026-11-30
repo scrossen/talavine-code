@@ -19,6 +19,8 @@ namespace SwarmCode.Hosting;
 public sealed class WorkspaceHost : IAsyncDisposable
 {
     private readonly ServiceProvider _provider;
+    private readonly CodingCatalogLifetime _catalogLifetime;
+    private readonly Lazy<Task> _shutdown;
     private readonly List<IHostedService> _started = [];
     private readonly SemaphoreSlim _discoveryGate = new(1, 1);
 
@@ -26,11 +28,19 @@ public sealed class WorkspaceHost : IAsyncDisposable
     {
         RepositoryRoot = repositoryRoot;
         _provider = provider;
+        _catalogLifetime = provider.GetRequiredService<CodingCatalogLifetime>();
+        _shutdown = new(DisposeCoreAsync);
     }
 
     public string RepositoryRoot { get; }
 
     public IServiceProvider Services => _provider;
+
+    /// <summary>The options of this runtime, bound from the same configuration as its services.</summary>
+    public SwarmCore.PersonalMemory.PersonalMemoryOptions MemoryOptions { get; private set; } = null!;
+
+    /// <summary>Retained across idle settings reloads; an explicit Open starts a new binding scope.</summary>
+    public Guid RuntimeReloadScope { get; internal set; } = Guid.NewGuid();
 
     public IReadOnlyList<CodingLane> Lanes => _provider.GetRequiredService<ICodingTurnOrchestrator>().Lanes;
 
@@ -39,6 +49,16 @@ public sealed class WorkspaceHost : IAsyncDisposable
     public CodingOptions CodingOptions => _provider.GetRequiredService<IOptions<CodingOptions>>().Value;
 
     public static async Task<WorkspaceHost> CreateAsync(SwarmCodeHostOptions options, Action<ILoggingBuilder>? configureLogging = null, CancellationToken ct = default)
+    {
+        var host = await PrepareAsync(options, configureLogging, ct).ConfigureAwait(false);
+        try { await host.StartAsync(ct).ConfigureAwait(false); return host; }
+        catch { await host.DisposeAsync().ConfigureAwait(false); throw; }
+    }
+
+    // Preparation must not attach the replacement's agents or start its runtime services
+    // while work can still enter the current workspace.
+    internal static async Task<WorkspaceHost> PrepareAsync(SwarmCodeHostOptions options, Action<ILoggingBuilder>? configureLogging, CancellationToken ct,
+        bool discoverModels = true, bool registrationsOnly = false)
     {
         var repoRoot = Path.GetFullPath(options.RepositoryRoot);
         if (!Directory.Exists(repoRoot)) throw new DirectoryNotFoundException($"Repository path does not exist: {repoRoot}");
@@ -50,16 +70,16 @@ public sealed class WorkspaceHost : IAsyncDisposable
             configureLogging?.Invoke(b);
         });
         services.AddSwarmCodeHost(options);
+        if (registrationsOnly)
+            foreach (var descriptor in services.Where(d => d.ServiceType == typeof(IHostedService)
+                && !typeof(SwarmCore.Abstractions.IRuntimeCapabilityRegistration).IsAssignableFrom(d.ImplementationType)).ToArray())
+                services.Remove(descriptor);
         var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
         var host = new WorkspaceHost(repoRoot, provider);
         try
         {
-            await host.DiscoverLocalModelsAsync(ct).ConfigureAwait(false);
-            foreach (var hosted in provider.GetServices<IHostedService>())
-            {
-                await hosted.StartAsync(ct).ConfigureAwait(false);
-                host._started.Add(hosted);
-            }
+            host.MemoryOptions = provider.GetRequiredService<SwarmCore.PersonalMemory.PersonalMemoryOptions>();
+            if (discoverModels) await host.DiscoverLocalModelsAsync(ct).ConfigureAwait(false);
         }
         catch
         {
@@ -69,12 +89,23 @@ public sealed class WorkspaceHost : IAsyncDisposable
         return host;
     }
 
+    internal async Task StartAsync(CancellationToken ct)
+    {
+        foreach (var hosted in _provider.GetServices<IHostedService>())
+        {
+            // Include a service that starts partially and then fails in rollback.
+            _started.Add(hosted);
+            await hosted.StartAsync(ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task DiscoverLocalModelsAsync(CancellationToken ct = default)
     {
-        await _discoveryGate.WaitAsync(ct).ConfigureAwait(false);
+        using var read = _catalogLifetime.Enter(ct);
+        await _discoveryGate.WaitAsync(read.Token).ConfigureAwait(false);
         try
         {
-            await LocalCodingModelDiscovery.RefreshAsync(_provider, ct).ConfigureAwait(false);
+            await LocalCodingModelDiscovery.RefreshAsync(_provider, read.Token).ConfigureAwait(false);
         }
         finally { _discoveryGate.Release(); }
     }
@@ -82,14 +113,26 @@ public sealed class WorkspaceHost : IAsyncDisposable
     /// <summary>Creates a runner for a session in this workspace. Dispose it when the session closes.</summary>
     public ConversationRunner OpenSession(string conversationId) => new(_provider, conversationId);
 
-    public async ValueTask DisposeAsync()
+    internal ConversationRunner OpenControlledSession(string conversationId) => new(_provider, conversationId, allowInstalledRepair: false)
+        { RequireOpenedHookSession = true };
+
+    public ValueTask DisposeAsync() => new(_shutdown.Value);
+
+    private async Task DisposeCoreAsync()
     {
-        foreach (var hosted in Enumerable.Reverse(_started))
+        try { await _catalogLifetime.StopAndDrainAsync().ConfigureAwait(false); }
+        finally
         {
-            try { await hosted.StopAsync(CancellationToken.None).ConfigureAwait(false); } catch { /* best effort */ }
+            foreach (var hosted in Enumerable.Reverse(_started))
+            {
+                try { await hosted.StopAsync(CancellationToken.None).ConfigureAwait(false); } catch { /* best effort */ }
+            }
+            _started.Clear();
+            // Runners finish using workspace services; drain them while the provider is still available.
+            if (_provider.GetService<Agents.IConversationRunnerSource>() is Agents.ConversationRunnerPool pool)
+                await pool.DisposeAsync().ConfigureAwait(false);
+            await _provider.DisposeAsync().ConfigureAwait(false);
         }
-        _started.Clear();
-        await _provider.DisposeAsync().ConfigureAwait(false);
     }
 }
 
@@ -120,6 +163,56 @@ public sealed class WorkspaceHostManager(SwarmCodeDataPaths paths, Func<string, 
         {
             _gate.Release();
             Changed?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// Prepares without disturbing the current runtime. The host admits retirement only after
+    /// preparation, under its workspace/work admission gates. Explicit Open/Close keep their
+    /// existing cancellation semantics and do not use this idle-only path.
+    /// </summary>
+    public async Task<bool> ReloadWhenIdleAsync(Func<RuntimeWorkAdmission.ChangeLease?> tryAdmit,
+        Func<Task> retireRunners, Action restorePreviousHost, Action<WorkspaceHost> publishCommitted, CancellationToken ct = default,
+        Func<bool>? hasOtherOwners = null)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        WorkspaceHost? next = null;
+        RuntimeWorkAdmission.ChangeLease? admission = null;
+        try
+        {
+            if (Current is not { } previous)
+            {
+                if (hasOtherOwners?.Invoke() != true) return false;
+                admission = tryAdmit();
+                if (admission is null || !admission.TryCommit()) return false;
+                await retireRunners().ConfigureAwait(false);
+                return true;
+            }
+            next = await WorkspaceHost.PrepareAsync(optionsFactory(previous.RepositoryRoot), configureLogging, ct).ConfigureAwait(false);
+            admission = tryAdmit();
+            if (admission is null) return false;
+            await next.StartAsync(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!admission.TryCommit()) return false;
+            await retireRunners().ConfigureAwait(false);
+            next.RuntimeReloadScope = previous.RuntimeReloadScope;
+            Current = next;
+            next = null;
+            // Host state must describe Current before old-provider cleanup can fail or admission
+            // reopens. This callback only publishes already prepared state; it must not do IO.
+            publishCommitted(Current);
+            await previous.DisposeAsync().ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                if (next is not null)
+                    try { await next.DisposeAsync().ConfigureAwait(false); }
+                    finally { restorePreviousHost(); }
+            }
+            finally { admission?.Dispose(); _gate.Release(); Changed?.Invoke(); }
         }
     }
 

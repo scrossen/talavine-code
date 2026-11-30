@@ -89,6 +89,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<RepeatedToolCallGuard>();
         services.TryAddSingleton<LaneHealthTracker>();
         services.TryAddSingleton<ActiveCodingWorkspaces>();
+        services.TryAddSingleton<IToolWorkspaceObserver>(CodingToolWorkspaceObserver.Shared);
         // A request's permission policy (CodingTurnRequest.Permissions) applies through this guard; a host lists it in its guard chain.
         services.TryAddSingleton<Permissions.ActiveCodingPermissions>();
         services.TryAddSingleton<Permissions.CodingPermissionGuard>();
@@ -124,6 +125,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<Extensions.ICodingHookSource, Extensions.CodingHookSource>();
         services.TryAddSingleton<Extensions.CodingHooks>();
         services.TryAddSingleton<ICodingTurnOrchestrator, CodingTurnOrchestrator>();
+        services.TryAddSingleton<CodingCatalogLifetime>();
         services.TryAddScoped<CodingModelCatalog>();
         services.TryAddScoped<ICodingAcceptanceVerifier, CodingCommandAcceptanceVerifier>();
         // CompatibilityAttempt coding tasks (SwarmCore.Agent.CodingTasks) run their CLI through the native lanes.
@@ -154,6 +156,12 @@ public static class ServiceCollectionExtensions
         Action<CodingOptions>? configureCoding = null,
         Action<CodingLaneOptions>? configureLanes = null)
     {
+        // Embedded harnesses keep their host's router. Standalone Code replaces only the
+        // shared no-op default if another module already registered the agent runtime.
+        var router = services.LastOrDefault(d => d.ServiceType == typeof(IAgentToolRouter));
+        if (router?.ImplementationType == typeof(NoopAgentToolRouter)) services.Remove(router);
+        services.TryAddSingleton<IAgentToolRouter, CodingInitialToolRouter>();
+        services.TryAddSingleton<CallableToolDiscovery>();
         services.AddSwarmCoreCodingHarness(configureCoding, configureLanes);
 
         // One repository per SwarmCode process: it is the configured sandbox root for work outside a
@@ -192,7 +200,7 @@ public static class AgentTeamServiceCollectionExtensions
         services.TryAddSingleton<Agents.IAgentDefinitionSource, Agents.CodingAgentDefinitionSource>();
         services.TryAddSingleton(sp => new Agents.AgentTeam(sp.GetRequiredService<Agents.IAgentTeamStore>(),
             sp.GetRequiredService<IOptionsMonitor<Agents.AgentTeamOptions>>(), sp.GetService<Microsoft.Extensions.Logging.ILogger<Agents.AgentTeam>>(),
-            definitions: sp.GetService<Agents.IAgentDefinitionSource>()));
+            definitions: sp.GetService<Agents.IAgentDefinitionSource>(), work: sp.GetService<RuntimeWorkAdmission>()));
         if (!services.Any(d => d.ImplementationType == typeof(Agents.AgentTeamToolRegistration)))
             services.AddHostedService<Agents.AgentTeamToolRegistration>();
         return services;

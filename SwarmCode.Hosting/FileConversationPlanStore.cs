@@ -66,7 +66,7 @@ public sealed class FileConversationPlanStore(SwarmCodeDataPaths paths) : IConve
         lock (_gate)
         {
             existed = _cache.TryRemove(conversationId, out var removed) && removed.Total > 0 || File.Exists(path);
-            File.Delete(path);
+            if (File.Exists(path)) File.Delete(path);
         }
         if (existed) Changed?.Invoke(conversationId, ConversationPlan.Empty);
         return ValueTask.CompletedTask;

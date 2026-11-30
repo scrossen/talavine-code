@@ -18,16 +18,19 @@ public sealed record AgentView(
     string AgentId, string Title, string State, int Depth, string? Lane, int Turns, int ToolCalls,
     string? Activity, int? ElapsedSeconds, string? Result, string? Error,
     string? Branch = null, string? WorktreePath = null, bool? UncommittedChanges = null, int? BranchCommits = null, string? Agent = null,
-    bool Independent = false, string? Model = null, string? RoutingNote = null)
+    bool Independent = false, string? Model = null, string? RoutingNote = null,
+    AgentRuntimeStatus? RuntimeStatus = null, AgentHandoff? Handoff = null)
 {
     public static AgentView From(AgentRecord r, DateTime now)
     {
         var end = r.FinishedUtc ?? now;
+        var runtime = r.RuntimeStatus ?? AgentRuntimeStatus.From(r.RuntimeObservation, now, TimeSpan.FromSeconds(45));
         return new(r.Id, r.Title, r.State.ToString().ToLowerInvariant(), r.Depth, r.Lane, r.Turns, r.ToolCalls,
-            r.Activity, r.StartedUtc is { } s ? (int)Math.Max(0, (end - s).TotalSeconds) : null,
+            runtime.NeedsInputCount > 0 ? runtime.NeedsInputReason : runtime.Activity == AgentActivity.Working ? r.Activity : null,
+            r.StartedUtc is { } s ? (int)Math.Max(0, (end - s).TotalSeconds) : null,
             r.IsTerminal ? r.Result : null, r.Error,
             r.Worktree?.Branch, r.Worktree?.Path, r.Worktree?.HasUncommittedChanges, r.Worktree?.CommitsAhead, r.Agent, r.Independent,
-            r.Model, r.RoutingNote);
+            r.Model, r.RoutingNote, runtime, r.Handoff);
     }
 }
 
@@ -85,7 +88,7 @@ public static class AgentTeamTools
             }),
             keywords: ["agent", "wait", "join", "collect", "result"]),
         ToolDescriptor.Create<AgentsIdInput, AgentsResult>(StatusToolId, OwnerAgentId,
-            "Check one agent you started: state (queued, running, idle = finished, failed, cancelled, interrupted), what it is doing, and its report once finished.",
+            "Check one agent you started: lifecycle state, fresh runtime activity and requests for input, report delivery receipt, and its report once finished. Running is not proof of progress; unknown activity is not permission to restart or repeat work. Uncertain handoffs require inspection or explicit report collection.",
             ToolCostClass.Trivial, ToolSideEffect.ReadOnly,
             (input, ct) => Run(owner, id => Task.FromResult(AgentsResult.Ok(null, team.Status(id, input.AgentId)))),
             keywords: ["agent", "status", "progress"]),
@@ -115,7 +118,7 @@ public static class AgentTeamTools
 }
 
 /// <summary>Publishes the <c>agents.*</c> tools for engine lanes; the owner is the current turn's conversation.</summary>
-public sealed class AgentTeamToolRegistration(IServiceProvider services) : IHostedService
+public sealed class AgentTeamToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

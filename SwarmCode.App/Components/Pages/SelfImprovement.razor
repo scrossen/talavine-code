@@ -14,10 +14,10 @@
         @if (State.SelfImprovement is { } loopActions)
         {
             <div class="sc-topbar__actions">
-                <label class="sc-toggle" title="@(Paused ? "Resume the loop" : "Pause the loop (items stay queued)")">
-                    <input type="checkbox" checked="@(!Paused)" @onchange="e => SetPaused(e.Value is not true)" aria-label="Loop enabled" />
+                <label class="sc-toggle" title="@(Paused ? "Allow the loop when enabled in Settings" : "Pause the loop (items stay queued)")">
+                    <input type="checkbox" checked="@(!Paused)" @onchange="e => SetPaused(e.Value is not true)" aria-label="Allow loop when enabled in Settings" />
                     <span class="sc-toggle__track"></span>
-                    <span>@(Paused ? "Paused" : "Running")</span>
+                    <span>@(Paused ? "Paused" : "Not paused")</span>
                 </label>
                 <button type="button" class="sc-btn" @onclick="CheckNow">Check now</button>
                 <button type="button" class="sc-btn @(_showClosed ? "sc-btn--primary" : "")" @onclick="() => { _showClosed = !_showClosed; _ = RefreshAsync(); }">@(_showClosed ? "Showing all" : "Open only")</button>
@@ -119,11 +119,12 @@
                                     @if (i.SessionId is { } session) { <a href="@AppNavigation.SessionUrl(session)">Open session</a> }
                                     @if (i.Branch is { } branch) { <span class="sc-input--mono" title="@i.Commit">@branch</span> }
                                 </div>
+                                <RepairTimeline Progress="@SwarmCore.Coding.Observability.RepairProgressView.From(i)" />
                                 @if (!string.IsNullOrEmpty(i.Note)) { <div class="sc-muted sc-note">@i.Note</div> }
                                 @if (_expandedId == i.Id)
                                 {
-                                    <pre class="sc-muted sc-note" style="white-space:pre-wrap">@i.Details</pre>
-                                    @if (!string.IsNullOrEmpty(i.Evidence)) { <pre class="sc-muted sc-note" style="white-space:pre-wrap">@i.Evidence</pre> }
+                                    <pre class="sc-muted sc-note" style="white-space:pre-wrap;overflow-wrap:anywhere">@i.Details</pre>
+                                    @if (!string.IsNullOrEmpty(i.Evidence)) { <pre class="sc-muted sc-note" style="white-space:pre-wrap;overflow-wrap:anywhere">@i.Evidence</pre> }
                                 }
                             </div>
                             <button type="button" class="sc-btn sc-btn--sm" @onclick="() => _expandedId = _expandedId == i.Id ? null : i.Id">@(_expandedId == i.Id ? "Less" : "Details")</button>

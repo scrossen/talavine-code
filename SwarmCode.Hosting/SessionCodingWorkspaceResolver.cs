@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using SwarmCore.Coding;
+using SwarmCore.Coding.Agents;
 
 namespace SwarmCode.Hosting;
 
@@ -14,7 +15,15 @@ public sealed class SessionCodingWorkspaceResolver(WorkspaceSessionCatalog sessi
     public async Task<CodingWorkspace?> ResolveAsync(string conversationId, CancellationToken ct = default)
     {
         if (overrides?.TryGet(conversationId) is { } overridden) return overridden;
-        var session = await sessions.GetAsync(conversationId, ct).ConfigureAwait(false);
-        return new CodingWorkspace { RepositoryRoot = session?.WorkingRoot ?? options.Value.RepositoryRoot };
+        var session = await sessions.ObserveAsync(conversationId, ct).ConfigureAwait(false);
+        if (session?.TaskWorktree is { } binding) await TaskWorktrees.ValidateBindingAsync(binding, ct).ConfigureAwait(false);
+        var workingRoot = session?.TaskWorktree?.Worktree.WorkingRoot ?? session?.WorkingRoot ?? session?.RepositoryRoot ?? options.Value.RepositoryRoot;
+        if (await sessions.ObservePendingIntegrationAsync(workingRoot, ct).ConfigureAwait(false))
+            throw new TaskWorktreeUnavailableException("This checkout has an interrupted worktree integration. Review the destination before continuing.");
+        return new CodingWorkspace
+        {
+            RepositoryRoot = workingRoot,
+            TaskWorktree = session?.TaskWorktree,
+        };
     }
 }

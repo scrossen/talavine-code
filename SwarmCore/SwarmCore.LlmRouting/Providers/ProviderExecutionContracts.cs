@@ -265,6 +265,10 @@ public sealed class OpenAICompatibleExecutionContract(OpenAICompatibleContractFl
         LlmGenerationParameters parameters,
         LlmRequestControl control,
         IReadOnlyDictionary<string, object>? experimental)
+        => Translate(model, parameters, control, experimental, metersPhysicalSends: false);
+
+    internal LlmProviderExecutionTranslation Translate(string model, LlmGenerationParameters parameters,
+        LlmRequestControl control, IReadOnlyDictionary<string, object>? experimental, bool metersPhysicalSends)
     {
         var wire = CopyExperimental(experimental);
         var diagnostics = new List<LlmExecutionParameterDiagnostic>();
@@ -380,7 +384,7 @@ public sealed class OpenAICompatibleExecutionContract(OpenAICompatibleContractFl
         if (parameters.KeepAlive is not null)
             Omit(diagnostics, "keep_alive", "OpenAI-compatible chat completions do not define portable keep-alive semantics.");
 
-        LlmProviderWireControls.Apply(wire, control);
+        LlmProviderWireControls.Apply(wire, control, supportsPhysicalRequestBudget: metersPhysicalSends);
         return Finish(wire, diagnostics, Descriptor);
     }
 

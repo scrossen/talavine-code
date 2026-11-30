@@ -9,6 +9,8 @@ public interface IContinualObjectiveStore
 {
     /// <summary>Explicit host opt-in; the legacy default checkpoint remains unsupported.</summary>
     bool SupportsRetainedVerificationCandidates => false;
+    /// <summary>Store implements checked settled-work checkpoint retirement while retaining effect history.</summary>
+    bool SupportsRemainingWorkContinuation => false;
     /// <summary>Lease-bound checkpoint before independent verification; retain the lease while the audit runs.</summary>
     Task<bool> SaveVerificationCandidateAsync(Guid id, string leaseToken, string output, DateTimeOffset atUtc, CancellationToken ct = default)
         => Task.FromResult(false);

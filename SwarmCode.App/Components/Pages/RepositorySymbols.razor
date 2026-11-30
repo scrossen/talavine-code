@@ -1,0 +1,169 @@
+@implements IDisposable
+@using SwarmCode.Hosting
+@using SwarmCore.Coding.Ide
+@using SwarmCore.Coding.RepositorySearch
+@inject IdeIntegration Ide
+
+<section class="sc-card" aria-label="C# symbol search">
+    <p class="sc-muted">Search saved C# files in one project with its installed .NET reference pack.</p>
+    <form class="sc-history__controls" @onsubmit="SearchAsync" @onsubmit:preventDefault="true">
+        <select class="sc-select" aria-label="C# project" value="@_project" @onchange="SelectProject">
+            <option value="">Choose a C# project</option>
+            @foreach (var path in _projects.Paths)
+            {
+                <option value="@path">@path</option>
+            }
+        </select>
+        <input type="search" class="sc-input" aria-label="C# symbol name" placeholder="C# symbol name"
+               @bind="_query" @bind:event="oninput" maxlength="@RepositoryFileIndex.MaxQueryLength" />
+        <button type="submit" class="sc-btn sc-btn--primary">Search symbols</button>
+        <button type="button" class="sc-btn" @onclick="LoadProjectsAsync">Refresh projects</button>
+        @if (_operation is not null)
+        {
+            <button type="button" class="sc-btn" @onclick="Cancel">Cancel</button>
+        }
+    </form>
+    @if (_operation is not null) { <p class="sc-muted" role="status">@_progress</p> }
+    @if (_error is not null) { <p class="sc-notice sc-notice--error" role="alert">@_error</p> }
+    @if (_projects.More) { <p class="sc-muted">Showing the first @_projects.Paths.Count C# projects.</p> }
+    @if (_loaded && _projects.Paths.Count == 0) { <p>No C# projects found in this working folder.</p> }
+    @if (_result is { } result)
+    {
+        <div class="sc-row" aria-label="C# source and freshness">
+            <span class="sc-muted" title="@result.Revision.Source.WorkingRoot">@(result.Revision.Source.Branch?.Replace("refs/heads/", "", StringComparison.Ordinal) ?? "Detached HEAD")</span>
+            <code title="@result.Revision.ProjectPath">@result.Revision.ProjectPath</code>
+            <span class="sc-muted">Checked @result.CheckedAt.ToLocalTime().ToString("T") · @result.SourceFiles saved files</span>
+        </div>
+        @if (result.HasCompilerErrors) { <p class="sc-muted">Fix the project's compiler errors to follow definitions and references.</p> }
+        @if (result.Hits.Count == 0) { <p>No C# matches found in the checked files.</p> }
+        else
+        {
+            <ul class="sc-list" aria-label="C# symbol results">
+                @foreach (var hit in result.Hits)
+                {
+                    <li class="sc-list__row">
+                        <span class="sc-grow">
+                            <strong>@hit.Signature</strong>
+                            <span class="sc-muted sc-popover__path" title="@hit.Location.Path">@($"{hit.Role} · {hit.Location.Path}:{hit.Location.Line}")</span>
+                        </span>
+                        <button type="button" class="sc-btn sc-btn--sm" aria-label="@($"Open {hit.Name} at {hit.Location.Path}:{hit.Location.Line}")"
+                                @onclick="() => OpenAsync(result, hit)">Open</button>
+                        @if (hit.Role == RepositorySymbolRole.Reference)
+                        {
+                            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => NavigateAsync(result, hit, RepositorySymbolAction.Definitions)">Definition</button>
+                        }
+                        else if (hit.CanFindReferences && !result.HasCompilerErrors)
+                        {
+                            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => NavigateAsync(result, hit, RepositorySymbolAction.References)">References</button>
+                        }
+                    </li>
+                }
+            </ul>
+            @if (result.More) { <p class="sc-muted">Showing the first @result.Hits.Count matches.</p> }
+        }
+    }
+</section>
+
+@code {
+    [Parameter, EditorRequired] public RepositoryFileSearch Search { get; set; } = default!;
+    [Parameter, EditorRequired] public RepositorySearchSelection Selection { get; set; } = default!;
+
+    private RepositorySearchSelection? _selected;
+    private RepositoryCSharpProjects _projects = new([], false);
+    private RepositorySymbolResult? _result;
+    private CancellationTokenSource? _operation;
+    private string _project = "", _query = "", _progress = "";
+    private string? _error;
+    private bool _loaded, _disposed;
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (ReferenceEquals(_selected, Selection)) return Task.CompletedTask;
+        _selected = Selection;
+        _projects = new([], false);
+        _project = "";
+        _loaded = false;
+        return LoadProjectsAsync();
+    }
+
+    private Task LoadProjectsAsync() => RunAsync("Finding C# projects…", async ct =>
+    {
+        var projects = await Search.ListCSharpProjectsAsync(Selection, ct);
+        ct.ThrowIfCancellationRequested();
+        _projects = projects;
+        _loaded = true;
+        if (!projects.Paths.Contains(_project, StringComparer.Ordinal))
+            _project = projects.Paths.Count == 1 ? projects.Paths[0] : "";
+    });
+
+    private void SelectProject(ChangeEventArgs change)
+    {
+        Cancel();
+        _project = change.Value as string ?? "";
+        _result = null;
+        _error = null;
+    }
+
+    private Task SearchAsync()
+    {
+        var selection = Selection;
+        var project = _project;
+        var query = _query;
+        return RunAsync("Checking saved C# source…", async ct =>
+        {
+            if (project.Length == 0) throw new InvalidOperationException("Choose a C# project first.");
+            var result = await Search.SearchCSharpSymbolsAsync(selection, project, query, ct);
+            ct.ThrowIfCancellationRequested();
+            _result = result;
+        });
+    }
+
+    private Task NavigateAsync(RepositorySymbolResult current, RepositorySymbolHit hit, RepositorySymbolAction action)
+        => ReferenceEquals(current, _result) ? RunAsync("Checking symbol locations…", async ct =>
+        {
+            var result = await Search.NavigateCSharpSymbolAsync(Selection, current.Revision, hit.Location, action, ct);
+            ct.ThrowIfCancellationRequested();
+            _result = result;
+        }) : Task.CompletedTask;
+
+    private Task OpenAsync(RepositorySymbolResult current, RepositorySymbolHit hit)
+        => ReferenceEquals(current, _result) ? RunAsync("Checking the source location…", async ct =>
+        {
+            var location = hit.Location;
+            var path = await Search.ValidateSymbolOpenAsync(Selection, current.Revision, location, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!await Ide.OpenAsync(new EditorTarget(path, location.Line, location.Column), current.Revision.Source.WorkingRoot, ct)
+                && !ct.IsCancellationRequested) _error = "Could not open this location in your editor.";
+        }, keepResults: true) : Task.CompletedTask;
+
+    private async Task RunAsync(string progress, Func<CancellationToken, Task> action, bool keepResults = false)
+    {
+        if (_disposed) return;
+        Cancel();
+        using var operation = new CancellationTokenSource();
+        _operation = operation;
+        var token = operation.Token;
+        _progress = progress;
+        _error = null;
+        if (!keepResults) _result = null;
+        try { await action(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                _error = ex.Message;
+                _result = null;
+            }
+        }
+        finally { if (ReferenceEquals(_operation, operation)) _operation = null; }
+    }
+
+    private void Cancel() => _operation?.Cancel();
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Cancel();
+    }
+}

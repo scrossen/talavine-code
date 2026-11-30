@@ -17,6 +17,7 @@ public static class AgentThreadEventPolicy
         TurnSteeringAccepted => AgentThreadItemKind.SteeringAccepted, TurnSteeringDeliveryChanged => AgentThreadItemKind.SteeringDeliveryChanged,
         WorkingContextContinuation => AgentThreadItemKind.WorkingContextContinuation, AdaptiveReasoningChanged => AgentThreadItemKind.AdaptiveReasoningChanged,
         TurnUsageReported => AgentThreadItemKind.UsageReported, TurnSteeringApplied => AgentThreadItemKind.SteeringApplied,
+        TurnRouteSwitchChanged => AgentThreadItemKind.RouteSwitchChanged,
         TurnSteeringDeferred => AgentThreadItemKind.SteeringDeferred, WorkingContextCompactionStarted => AgentThreadItemKind.WorkingContextCompactionStarted,
         WorkingContextCompactionCompleted => AgentThreadItemKind.WorkingContextCompactionCompleted, TurnCompleted => AgentThreadItemKind.TurnCompleted,
         TurnErrored => AgentThreadItemKind.TurnErrored, TurnAbandoned => AgentThreadItemKind.TurnAbandoned,
@@ -52,6 +53,7 @@ public static class AgentThreadEventPolicy
         AgentThreadItemKind.UsageReported => Read<TurnUsageReported>(json), AgentThreadItemKind.SteeringApplied => Read<TurnSteeringApplied>(json),
         AgentThreadItemKind.SteeringDeferred => Read<TurnSteeringDeferred>(json), AgentThreadItemKind.WorkingContextCompactionStarted => Read<WorkingContextCompactionStarted>(json),
         AgentThreadItemKind.WorkingContextCompactionCompleted => Read<WorkingContextCompactionCompleted>(json), AgentThreadItemKind.TurnCompleted => Read<TurnCompleted>(json),
+        AgentThreadItemKind.RouteSwitchChanged => Read<TurnRouteSwitchChanged>(json),
         AgentThreadItemKind.TurnErrored => Read<TurnErrored>(json), AgentThreadItemKind.TurnAbandoned => Read<TurnAbandoned>(json),
         _ => throw new InvalidOperationException($"Unknown durable agent-thread item kind '{kind}'."),
     };

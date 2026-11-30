@@ -32,6 +32,7 @@ public sealed class SwarmCodeAgentHost(
 {
     private readonly ConcurrentDictionary<ConversationRunner, RunnerObservation> _observed = new(ReferenceEqualityComparer.Instance);
     private readonly ConcurrentDictionary<string, int> _external = new(StringComparer.Ordinal);
+    private long _observationSequence;
 
     public AgentTeam Team => team;
 
@@ -160,6 +161,31 @@ public sealed class SwarmCodeAgentHost(
     public bool IsRunningTurn(string conversationId)
         => _external.ContainsKey(conversationId) || runners.TryGetRunner(conversationId)?.IsRunning == true;
 
+    public AgentReportReadiness ReportReadiness(string conversationId)
+    {
+        if (_external.ContainsKey(conversationId)) return AgentReportReadiness.CollectOnly;
+        var runner = runners.TryGetRunner(conversationId);
+        return runner is null || !runner.CanAcceptAgentReport ? AgentReportReadiness.Deferred : AgentReportReadiness.Ready;
+    }
+
+    public AgentRuntimeObservation ObserveRuntime(string conversationId)
+    {
+        var runner = runners.TryGetRunner(conversationId);
+        var external = _external.ContainsKey(conversationId);
+        var entries = runner?.Entries ?? [];
+        var approvals = entries.OfType<PermissionEntry>().Count(e => e.IsPending);
+        var questions = entries.OfType<QuestionEntry>().Count(e => e.IsPending);
+        var now = DateTime.UtcNow;
+        var activityAt = runner is not null && _observed.TryGetValue(runner, out var observation) ? observation.LastActivityUtc : DateTime.MinValue;
+        return new(Interlocked.Increment(ref _observationSequence), now,
+            runner is not null || external ? AgentPresence.Present : AgentPresence.Unknown,
+            runner is not null ? (runner.IsRunning ? AgentActivity.Working : AgentActivity.Idle) : AgentActivity.Unknown,
+            runner is not null || external ? AgentResumability.Live : AgentResumability.Unknown,
+            approvals + questions, approvals > 0 ? "Waiting for your approval" : questions > 0 ? "Waiting for your answer" : null,
+            ActivityObservedUtc: runner?.IsRunning == true ? activityAt : now)
+            { ModelRoutes = runner?.ObservedModelRoutes ?? [] };
+    }
+
     public async Task<bool> DeliverAsync(string conversationId, string message, CancellationToken ct)
     {
         // Only to a session this host runs: a console conversation collects results with agents.wait / agents.list.
@@ -169,8 +195,8 @@ public sealed class SwarmCodeAgentHost(
         var prefs = preferences.Current;
         var lane = session?.LaneName;
         var model = lane is null ? null : session?.ModelChoices.GetValueOrDefault(lane);
-        return runner.TrySendAgentReport(message, lane, SwarmCodePermissions.ForSession(prefs.Mode, session), prefs.HandOffOnRefusal,
-            model, origin: AgentOrigin(conversationId));
+        return await runner.SendAgentReportAsync(message, lane, SwarmCodePermissions.ForSession(prefs.Mode, session), prefs.HandOffOnRefusal,
+            model, AgentOrigin(conversationId), ct).ConfigureAwait(false);
     }
 
     /// <summary>Plain-language label for what an agent's runner is doing now.</summary>
@@ -223,13 +249,18 @@ public sealed class SwarmCodeAgentHost(
     private sealed class RunnerObservation(SwarmCodeAgentHost host, ConversationRunner runner)
     {
         private int _wasRunning = -1;
+        private long _lastActivityTicks;
+        public DateTime LastActivityUtc => new(Interlocked.Read(ref _lastActivityTicks), DateTimeKind.Utc);
 
         public void OnChanged()
         {
+            Interlocked.Exchange(ref _lastActivityTicks, DateTime.UtcNow.Ticks);
             var running = runner.IsRunning ? 1 : 0;
             if (Interlocked.Exchange(ref _wasRunning, running) != running && running == 1) host.Team.ReportTurnStarted(runner.ConversationId);
             if (running == 1 && host.Team.IsAgent(runner.ConversationId))
                 host.Team.ReportActivity(runner.ConversationId, DescribeActivity(runner), runner.CompletedToolCalls);
+            if (host.Team.IsAgent(runner.ConversationId))
+                host.Team.ReportRuntime(runner.ConversationId, host.ObserveRuntime(runner.ConversationId));
         }
 
         public void OnFinished(TurnResult result)
@@ -278,25 +309,33 @@ public sealed class SwarmCodeAgentHost(
 /// <summary>Runner pool for hosts without their own (the console): one runner per conversation over a workspace's services.</summary>
 public sealed class ConversationRunnerPool(IServiceProvider services) : IConversationRunnerSource, IAsyncDisposable, IDisposable
 {
-    public void Dispose()
-    {
-        foreach (var lazy in _runners.Values)
-            if (lazy.IsValueCreated && lazy.Value.IsCompletedSuccessfully)
-                lazy.Value.Result.Dispose();
-        _runners.Clear();
-    }
+    private readonly object _lifetime = new();
+    private Task? _shutdown;
+    public void Dispose() => _ = DisposeAsync();
 
     private readonly ConcurrentDictionary<string, Lazy<Task<ConversationRunner>>> _runners = new(StringComparer.Ordinal);
 
     public async Task<ConversationRunner?> GetRunnerAsync(string conversationId, CancellationToken ct = default)
     {
-        var lazy = _runners.GetOrAdd(conversationId, id => new Lazy<Task<ConversationRunner>>(async () =>
+        Lazy<Task<ConversationRunner>> lazy;
+        Task<ConversationRunner> loading;
+        lock (_lifetime)
         {
-            var runner = new ConversationRunner(services, id);
-            await runner.LoadHistoryAsync(CancellationToken.None).ConfigureAwait(false);
+            ObjectDisposedException.ThrowIf(_shutdown is not null, this);
+            lazy = _runners.GetOrAdd(conversationId, id => new(() => Task.Run(async () =>
+            {
+                var runner = new ConversationRunner(services, id);
+                try { await runner.LoadHistoryAsync(CancellationToken.None).ConfigureAwait(false); return runner; }
+                catch { await runner.DisposeAsync().ConfigureAwait(false); throw; }
+            })));
+            loading = lazy.Value;
+        }
+        try
+        {
+            var runner = await loading.WaitAsync(ct).ConfigureAwait(false);
+            lock (_lifetime) ObjectDisposedException.ThrowIf(_shutdown is not null, this);
             return runner;
-        }));
-        try { return await lazy.Value.WaitAsync(ct).ConfigureAwait(false); }
+        }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             _runners.TryRemove(new KeyValuePair<string, Lazy<Task<ConversationRunner>>>(conversationId, lazy));
@@ -307,11 +346,20 @@ public sealed class ConversationRunnerPool(IServiceProvider services) : IConvers
     public ConversationRunner? TryGetRunner(string conversationId)
         => _runners.TryGetValue(conversationId, out var lazy) && lazy.IsValueCreated && lazy.Value.IsCompletedSuccessfully ? lazy.Value.Result : null;
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        foreach (var lazy in _runners.Values)
-            if (lazy.IsValueCreated && lazy.Value.IsCompletedSuccessfully)
-                await lazy.Value.Result.DisposeAsync().ConfigureAwait(false);
-        _runners.Clear();
+        lock (_lifetime)
+        {
+            _shutdown ??= Task.WhenAll(_runners.Values.Select(lazy => DrainAsync(lazy.Value)));
+            _runners.Clear();
+            return new(_shutdown);
+        }
+        static async Task DrainAsync(Task<ConversationRunner> pending)
+        {
+            ConversationRunner runner;
+            try { runner = await pending.ConfigureAwait(false); }
+            catch { return; } // The loader disposed the failed runner.
+            await runner.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }

@@ -1,0 +1,14 @@
+.review-reviewer {
+    display: grid;
+    gap: .25rem;
+    min-inline-size: 0;
+}
+
+.review-reviewer > select,
+.review-reviewer > input {
+    box-sizing: border-box;
+    inline-size: 100%;
+    min-inline-size: 0;
+}
+
+.review-reviewer > button { justify-self: start; }

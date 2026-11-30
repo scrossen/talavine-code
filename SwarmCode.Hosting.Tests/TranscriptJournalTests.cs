@@ -15,6 +15,17 @@ namespace SwarmCode.Hosting.Tests;
 /// </summary>
 public class TranscriptJournalTests : TempDirTest
 {
+    [Fact]
+    public void Chat_history_can_be_read_while_the_runner_has_the_journal_open_for_append()
+    {
+        var journal = new FileTranscriptJournal(Paths);
+        journal.Append("shared", new UserEntry { Text = "Saved work" });
+        var path = Path.Combine(Paths.SessionsDirectory, "presentation", "shared.jsonl");
+        using var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        var history = new FileTranscriptJournal(Paths).Load("shared");
+        Assert.Equal("Saved work", Assert.Single(history.Entries.OfType<UserEntry>()).Text);
+    }
+
     private static readonly CodingLane Lane = new("claude", "ClaudeCode", "claude-code:default");
 
     private sealed class FakeOrchestrator(Func<CodingTurnRequest, CancellationToken, IAsyncEnumerable<TurnEvent>> script) : ICodingTurnOrchestrator
@@ -127,7 +138,8 @@ public class TranscriptJournalTests : TempDirTest
             new ChatMessage(ChatRole.Tool, [new ToolResultPart("tc1", "files")]),
             ChatMessage.Text(ChatRole.Assistant, "listed"),
         ]);
-        var runner = h.Open("conv");
+        await using var runner = h.Open("conv");
+        await runner.LoadHistoryAsync();
         var finished = NextFinish(runner);
         Assert.True(runner.TrySend("list files", "claude"));
         await finished;
@@ -135,7 +147,8 @@ public class TranscriptJournalTests : TempDirTest
         await runner.FlushJournalAsync();
         Assert.Empty(runner.Entries);
 
-        var again = h.Open("conv");
+        await runner.DisposeAsync();
+        await using var again = h.Open("conv");
         await again.LoadHistoryAsync();
         Assert.Empty(again.Entries);
     }
@@ -157,7 +170,7 @@ public class TranscriptJournalTests : TempDirTest
             ChatMessage.Text(ChatRole.Assistant, "done"),
         ]);
 
-        var runner = h.Open("legacy");
+        await using var runner = h.Open("legacy");
         await runner.LoadHistoryAsync();
         Assert.Collection(runner.Entries,
             e => Assert.Equal("first ask", Assert.IsType<UserEntry>(e).Text),
@@ -176,14 +189,14 @@ public class TranscriptJournalTests : TempDirTest
             new ToolCallCompleted("t", "tc1", "code.edit_file", "edited", false, TimeSpan.FromMilliseconds(42)),
             new CodingLaneHandOff("t", Lane, new CodingLane("codex", "CodexCli", "codex-cli:default"), "stopped early"),
             new TurnCompleted("t", "All done", TimeSpan.FromSeconds(1))));
-        var runner = h.Open("conv");
+        await using var runner = h.Open("conv");
         var finished = NextFinish(runner);
         Assert.True(runner.TrySend("do it", "claude"));
         await finished;
         await runner.FlushJournalAsync();
-        runner.Dispose();
+        await runner.DisposeAsync();
 
-        var reopened = h.Open("conv");
+        await using var reopened = h.Open("conv");
         await reopened.LoadHistoryAsync();
         var entries = reopened.Entries;
         Assert.Equal("do it", Assert.IsType<UserEntry>(entries[0]).Text);
@@ -217,7 +230,7 @@ public class TranscriptJournalTests : TempDirTest
         ]);
         Assert.False(h.Journal.Exists("legacy"));
 
-        var runner = h.Open("legacy");
+        await using var runner = h.Open("legacy");
         await runner.LoadHistoryAsync();
         var entries = runner.Entries;
         Assert.Collection(entries,
@@ -235,7 +248,8 @@ public class TranscriptJournalTests : TempDirTest
             });
         // Migrated: the journal now exists and a second open replays it identically.
         Assert.True(h.Journal.Exists("legacy"));
-        var again = h.Open("legacy");
+        await runner.DisposeAsync();
+        await using var again = h.Open("legacy");
         await again.LoadHistoryAsync();
         Assert.Equal(entries.Select(e => e.Id), again.Entries.Select(e => e.Id));
     }
@@ -253,7 +267,7 @@ public class TranscriptJournalTests : TempDirTest
             new ChatMessage(ChatRole.Assistant, [new ToolUsePart("c9", "shell.exec", new JsonObject { ["command"] = "deploy.ps1" })]),
         ]);
 
-        var runner = h.Open("crashed");
+        await using var runner = h.Open("crashed");
         await runner.LoadHistoryAsync();
         Assert.Collection(runner.Entries,
             e => Assert.IsType<UserEntry>(e),
@@ -264,7 +278,8 @@ public class TranscriptJournalTests : TempDirTest
             },
             e => Assert.Equal(NoticeKind.Info, Assert.IsType<NoticeEntry>(e).Kind));
         // The reconciliation is journalled, so a second open does not duplicate it.
-        var again = h.Open("crashed");
+        await runner.DisposeAsync();
+        await using var again = h.Open("crashed");
         await again.LoadHistoryAsync();
         Assert.Equal(3, again.Entries.Count);
     }
@@ -284,7 +299,7 @@ public class TranscriptJournalTests : TempDirTest
             yield return new TurnCompleted("t", "listed", TimeSpan.Zero);
         }
         using var h = Build(Script);
-        var runner = h.Open("conv");
+        await using var runner = h.Open("conv");
         var finished = NextFinish(runner);
         Assert.True(runner.TrySend("list files", "claude"));
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -299,7 +314,8 @@ public class TranscriptJournalTests : TempDirTest
         var after = runner.Entries;
         var answer = Assert.IsType<AssistantEntry>(Assert.Single(after));
         Assert.Equal("listed", answer.Text);
-        var again = h.Open("conv");
+        await runner.DisposeAsync();
+        await using var again = h.Open("conv");
         await again.LoadHistoryAsync();
         Assert.Equal(after.Select(e => e.Id), again.Entries.Select(e => e.Id));
     }
@@ -308,7 +324,7 @@ public class TranscriptJournalTests : TempDirTest
     public async Task The_clear_marker_is_written_even_when_the_transcript_store_fails()
     {
         using var h = Build((_, _) => Yield(new TurnCompleted("t", "ok", TimeSpan.Zero)), new ThrowingSessionStore());
-        var runner = h.Open("conv");
+        await using var runner = h.Open("conv");
         var finished = NextFinish(runner);
         Assert.True(runner.TrySend("hello", "claude"));
         await finished;
@@ -327,17 +343,42 @@ public class TranscriptJournalTests : TempDirTest
     }
 
     [Fact]
+    public async Task A_tool_result_too_large_for_the_json_writer_does_not_fail_the_turn()
+    {
+        // System.Text.Json's Utf8JsonWriter refuses a string value whose length exceeds its
+        // internal limit (observed in production as "The JSON value of length 212081487 is
+        // too large and not supported."). A journalled tool result that size must not crash
+        // the turn; the entry is simply dropped from the presentation journal.
+        var oversized = new string('a', 166_666_667);
+        using var h = Build((_, _) => Yield(
+            new ToolCallStarted("t", "tc1", "shell.exec", new JsonObject { ["command"] = "cat big.txt" }),
+            new ToolCallCompleted("t", "tc1", "shell.exec", oversized, false, TimeSpan.FromMilliseconds(3)),
+            new TurnCompleted("t", "done", TimeSpan.Zero)));
+        await using var runner = h.Open("conv");
+        var finished = NextFinish(runner);
+        Assert.True(runner.TrySend("cat it", "claude"));
+        var result = await finished;
+        await runner.FlushJournalAsync();
+
+        Assert.Null(result.Error);
+        Assert.False(result.Cancelled);
+        var card = Assert.IsType<ToolCallEntry>(runner.Entries[1]);
+        Assert.Equal(ToolCallState.Completed, card.State);
+    }
+
+    [Fact]
     public async Task Clearing_the_transcript_survives_a_reopen()
     {
         using var h = Build((_, _) => Yield(new TurnCompleted("t", "ok", TimeSpan.Zero)));
-        var runner = h.Open("conv");
+        await using var runner = h.Open("conv");
         var finished = NextFinish(runner);
         Assert.True(runner.TrySend("hello", "claude"));
         await finished;
         runner.ClearTranscript();
         await runner.FlushJournalAsync();
         Assert.Empty(runner.Entries);
-        var again = h.Open("conv");
+        await runner.DisposeAsync();
+        await using var again = h.Open("conv");
         await again.LoadHistoryAsync();
         Assert.Empty(again.Entries);
     }

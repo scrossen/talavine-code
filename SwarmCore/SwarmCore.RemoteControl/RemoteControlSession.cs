@@ -26,6 +26,7 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
     private readonly Dictionary<long, (DateTimeOffset At, IReadOnlyList<ControlInfo> Controls)> controlCache = [];
     private int nextWindowAlias = 1;
     private int nextControlAlias = 1;
+    private long nativeReadGeneration;
 
     private int walkCount;
     private int refreshCount;
@@ -98,7 +99,7 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
     /// <summary>The idle time the guard currently requires (zero when off).</summary>
     public TimeSpan UserIdleRequired => guardRequired;
 
-    private sealed record ControlRef(string RuntimeKey, long WindowHandle, string Description);
+    private sealed record ControlRef(string RuntimeKey, long WindowHandle, string Description, string? InstanceId);
 
     /// <summary>What an alias was given to: native handles are reused by the OS, so the process id is part of the identity.</summary>
     private sealed record WindowIdentity(long Handle, int ProcessId, string ProcessName, bool Gone);
@@ -167,6 +168,10 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
 
     public CommandResult Execute(string text) => Execute(RemoteCommandParser.Parse(text));
 
+    /// <summary>Propagates caller cancellation to owned native reads without cancelling a dispatched native action.</summary>
+    public IDisposable? BeginNativeReadScope(TimeSpan timeout, CancellationToken cancellationToken = default)
+        => (automation as INativeDesktopReadScope)?.BeginReadScope(timeout, cancellationToken);
+
     /// <summary>
     /// Runs several commands in order: one per line, or separated by <c>" ; "</c> (never inside quotes). Stops at
     /// the first failure unless that step starts with <c>try </c>, and after <c>quit</c>. Returns one result per
@@ -209,15 +214,34 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
         return results;
     }
 
-    public CommandResult Execute(RemoteCommand command)
+    public CommandResult Execute(RemoteCommand command) => Execute(command, default);
+
+    public CommandResult Execute(RemoteCommand command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
         lock (gate)
         {
             (walkCount, refreshCount, walkElapsed) = (0, 0, TimeSpan.Zero);
+            IDisposable? nativeReads = null;
             try
             {
-                return Dispatch(command);
+                if (automation is INativeDesktopReadScope owned)
+                {
+                    var status = owned.NativeReadStatus;
+                    if (nativeReadGeneration != status.Generation || status.NeedsFreshObservation)
+                    {
+                        controlCache.Clear();
+                        controlAliasByKey.Clear(); // Old aliases retain their old instance; they cannot silently rebind.
+                        nativeReadGeneration = status.Generation;
+                    }
+                    nativeReads = owned.BeginReadScope(Timeout.InfiniteTimeSpan,
+                        cancellationToken, observation: command.Kind is CommandKind.ListControls or CommandKind.FindControl or CommandKind.Inspect);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                var result = Dispatch(command);
+                if (result.Succeeded && command.Kind is CommandKind.ListControls or CommandKind.FindControl or CommandKind.Inspect)
+                    (automation as INativeDesktopReadScope)?.CompleteObservation();
+                return result;
             }
             catch (SessionException ex)
             {
@@ -237,6 +261,7 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
             }
             finally
             {
+                nativeReads?.Dispose();
                 LastExecutionStats = new ExecutionStats(walkCount, walkElapsed, refreshCount);
             }
         }
@@ -326,6 +351,11 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
     /// </summary>
     private string ControlAlias(ControlInfo c, long windowHandle)
     {
+        if (controlAliasByKey.TryGetValue(c.RuntimeKey, out var observedAlias)
+            && controlByAlias.TryGetValue(observedAlias, out var observed)
+            && windowHandle != 0 && (observed.WindowHandle != windowHandle
+                || !string.Equals(observed.InstanceId, c.InstanceId, StringComparison.Ordinal)))
+            controlAliasByKey.Remove(c.RuntimeKey); // a new observation gets a new alias; the old binding stays stale
         if (!controlAliasByKey.TryGetValue(c.RuntimeKey, out var alias))
         {
             if (windowHandle == 0) return "";
@@ -333,7 +363,7 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
             controlAliasByKey[c.RuntimeKey] = alias;
         }
         if (windowHandle != 0 && (!controlByAlias.TryGetValue(alias, out var existing) || existing.WindowHandle == windowHandle))
-            controlByAlias[alias] = new ControlRef(c.RuntimeKey, windowHandle, $"{c.ControlType} '{c.Name}'");
+            controlByAlias[alias] = new ControlRef(c.RuntimeKey, windowHandle, $"{c.ControlType} '{c.Name}'", c.InstanceId);
         return alias;
     }
 
@@ -642,6 +672,8 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
         }
         var c = ReadControl(r.WindowHandle, r.RuntimeKey) ?? throw new SessionException(
             $"{alias} ({r.Description}) no longer exists. List controls again.", FailureCategories.ControlGone);
+        if (!string.Equals(r.InstanceId, c.InstanceId, StringComparison.Ordinal))
+            throw new SessionException($"{alias} refers to an earlier native control instance. Observe controls again before a new request.", FailureCategories.ControlGone);
         return new ControlResolution(window, c, []);
     }
 
@@ -1010,12 +1042,19 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
         var r = ResolveControl(cmd.Control, cmd.Window, acting: true);
         var notes = r.Notes.ToList();
         EnsureUserIdle();
-        FocusOrFail(r.Window);
+        try { FocusOrFail(r.Window); }
+        catch (SessionException ex)
+        {
+            return Failure(cmd.Kind, ex.Message, ex.Category) with
+            { Data = new CommandFailure(cmd.Kind, ex.Message, ex.Category) { Dispatched = false } };
+        }
         CurrentWindowHandle = r.Window.Handle;
         var c = Refresh(r.Window.Handle, r.Control);
+        var scrolledIntoView = false;
         if (c.IsOffscreen && c.SupportedActions.Contains(ControlAction.ScrollIntoView))
         {
             automation.PerformAction(r.Window.Handle, c.RuntimeKey, ControlAction.ScrollIntoView);
+            scrolledIntoView = true;
             c = Refresh(r.Window.Handle, c);
         }
 
@@ -1029,7 +1068,11 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
             var cover = $"{covering!.ControlType}{(string.IsNullOrEmpty(covering.Name) ? "" : $" '{covering.Name}'")}";
             var plain = cmd.Button == MouseButton.Left && cmd.Clicks == 1 && cmd.Modifiers is null;
             if (!plain || !c.SupportedActions.Contains(ControlAction.Invoke))
-                throw new SessionException($"{Describe(c, r.Window.Handle)} is covered by {cover} at {c.Bounds.Center}; the click was not sent.", FailureCategories.OsRefused);
+            {
+                var message = $"{Describe(c, r.Window.Handle)} is covered by {cover} at {c.Bounds.Center}; the click was not sent.";
+                return Failure(cmd.Kind, message, FailureCategories.OsRefused) with
+                { Data = new CommandFailure(cmd.Kind, message, FailureCategories.OsRefused) { Dispatched = scrolledIntoView } };
+            }
             var invoked = Perform(r.Window.Handle, c, ControlAction.Invoke);
             method = invoked.Method;
             notes.Add($"{cover} covers the control's center, so it was activated with {invoked.Method} instead of a mouse click.");
@@ -1072,6 +1115,11 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
         guard = 0;
         for (var k = target.ParentRuntimeKey; k is not null && guard++ < 200; k = parents.GetValueOrDefault(k))
             if (k == hit.RuntimeKey) return true;
+        // A filtered inspection need not include the intermediate containers. Ask the
+        // adapter for live, window-bound ancestry before treating a browser editor's
+        // containing group as an overlay. Bounds alone do not establish this relation.
+        if (automation.IsControlDescendant(windowHandle, hit.RuntimeKey, target.RuntimeKey)
+            || automation.IsControlDescendant(windowHandle, target.RuntimeKey, hit.RuntimeKey)) return true;
         if (!hit.Bounds.IsEmpty && Inside(hit.Bounds, target.Bounds)) return true;
         return known.Any(x => x.RuntimeKey == hit.RuntimeKey) && Inside(target.Bounds, hit.Bounds);
     }
@@ -1152,11 +1200,14 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
     /// <summary>Re-reads the control until <paramref name="expected"/> holds or <see cref="SettleTimeout"/> passes.</summary>
     private (ControlInfo? Control, TimeSpan Elapsed, bool Reached) Settle(long windowHandle, string runtimeKey, Func<ControlInfo?, bool> expected)
     {
+        using var nativeReads = BeginNativeReadScope(SettleTimeout);
         var start = Now();
+        var wall = System.Diagnostics.Stopwatch.GetTimestamp();
         var c = ReadControl(windowHandle, runtimeKey);
-        while (!expected(c) && Now() - start < SettleTimeout)
+        while (!expected(c) && Now() - start < SettleTimeout && System.Diagnostics.Stopwatch.GetElapsedTime(wall) < SettleTimeout)
         {
             Sleep(SettlePollInterval);
+            if (Now() - start >= SettleTimeout || System.Diagnostics.Stopwatch.GetElapsedTime(wall) >= SettleTimeout) break;
             c = ReadControl(windowHandle, runtimeKey);
         }
         return (c, Now() - start, expected(c));
@@ -1248,9 +1299,10 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
         "toggle" => "Toggled", "select" => "Selected", "expand" => "Expanded", "collapse" => "Collapsed", "focus" => "Focused", _ => "Invoked",
     };
 
-    private ControlActionResult Perform(long windowHandle, ControlInfo c, ControlAction action, string? value = null)
+    private ControlActionResult Perform(long windowHandle, ControlInfo c, ControlAction action, string? value = null, string? expectedInstanceId = null)
     {
-        var result = automation.PerformAction(windowHandle, c.RuntimeKey, action, value);
+        var result = expectedInstanceId is null ? automation.PerformAction(windowHandle, c.RuntimeKey, action, value)
+            : automation.PerformActionOnInstance(windowHandle, c.RuntimeKey, expectedInstanceId, action, value);
         if (result.Succeeded) return result;
         var supported = c.SupportedActions.Contains(action);
         var list = c.SupportedActions.Count == 0 ? "none" : string.Join(", ", c.SupportedActions.Select(a => a.ToString().ToLowerInvariant()));
@@ -1263,12 +1315,65 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
 
     private CommandResult SetValue(RemoteCommand cmd)
     {
+        var progress = new SetValueProgress();
+        CommandResult result;
+        try { result = SetValueCore(cmd, progress); }
+        catch (SessionException ex) { result = Failure(cmd.Kind, ex.Message, ex.Category); }
+        catch (DesktopAutomationException ex) { result = Failure(cmd.Kind, ex.Message, ex.Category ?? FailureCategories.OsRefused); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            result = Failure(cmd.Kind, $"SetValue failed: {ex.Message}", FailureCategories.OsRefused);
+        }
+        if (result.Data is CommandFailure failure)
+        {
+            progress.Notes.Add("Keyboard delivery is not atomic; previously attempted native stages may have effects.");
+            result = result with
+            {
+                Text = result.Text + Lines(progress.Notes),
+                Data = failure with
+                {
+                    Dispatched = progress.Attempted.Count > 0,
+                    AttemptedStages = progress.Attempted.ToArray(), CompletedStages = progress.Completed.ToArray(),
+                    Notes = progress.Notes.ToArray(),
+                },
+            };
+        }
+        return result;
+    }
+
+    private sealed class SetValueProgress
+    {
+        public List<string> Attempted { get; } = [];
+        public List<string> Completed { get; } = [];
+        public List<string> Notes { get; } = [];
+        public void Send(string stage, Action action)
+        {
+            Attempted.Add(stage);
+            try { action(); Completed.Add(stage); }
+            catch (Exception ex)
+            {
+                Notes.Add($"{stage} failed ({ex.GetType().Name}); its native effect is not confirmed.");
+                throw;
+            }
+        }
+    }
+
+    private CommandResult SetValueCore(RemoteCommand cmd, SetValueProgress progress)
+    {
         var value = cmd.Value ?? "";
-        var r = ResolveControl(cmd.Control, cmd.Window, acting: true);
+        ControlResolution r;
+        ControlInfo c;
+        using (BeginNativeReadScope(SettleTimeout))
+        {
+            r = ResolveControl(cmd.Control, cmd.Window, acting: true);
+            c = Refresh(r.Window.Handle, r.Control);
+        }
         var h = r.Window.Handle;
         CurrentWindowHandle = h;
-        var c = Refresh(h, r.Control);
-        var notes = r.Notes.ToList();
+        if (!string.Equals(r.Control.InstanceId, c.InstanceId, StringComparison.Ordinal))
+            throw new SessionException("The originally resolved control instance changed before the action. Observe controls again before a new request.", FailureCategories.ControlGone);
+        var notes = progress.Notes;
+        notes.AddRange(r.Notes);
         var shown = c.IsPassword ? "(hidden)" : $"\"{value}\"";
 
         if (c.IsReadOnly)
@@ -1281,16 +1386,25 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
             };
         }
 
-        bool Took(ControlInfo? x) => x is not null && !x.IsPassword && string.Equals(x.Value ?? "", value, StringComparison.Ordinal);
+        bool Took(ControlInfo? x) => SameInstance(c, x) && !x!.IsPassword && string.Equals(x.Value ?? "", value, StringComparison.Ordinal);
         // The app may reformat what it was given ("5" shown as "5.00"): a changed value counts as taken.
-        bool Changed(ControlInfo? x) => x is { IsPassword: false, Value: { } v } && !string.Equals(v, c.Value ?? "", StringComparison.Ordinal);
+        bool Changed(ControlInfo? x) => SameInstance(c, x) && x is { IsPassword: false, Value: { } v } && !string.Equals(v, c.Value ?? "", StringComparison.Ordinal);
 
         if (c.SupportedActions.Contains(ControlAction.SetValue))
         {
-            var result = automation.PerformAction(h, c.RuntimeKey, ControlAction.SetValue, value);
+            if (string.IsNullOrEmpty(c.InstanceId))
+                throw new SessionException("The originally observed native control identity is unavailable; no value action was attempted.", FailureCategories.Unsupported);
+            ControlActionResult result = null!;
+            progress.Send("value-pattern", () => result = automation.PerformActionOnInstance(h, c.RuntimeKey, c.InstanceId, ControlAction.SetValue, value));
+            using var nativeReadback = BeginNativeReadScope(SettleTimeout);
             var (after, elapsed, reached) = result.Succeeded
-                ? Settle(h, c.RuntimeKey, x => Took(x) || x?.IsPassword == true || Changed(x))
+                ? Settle(h, c.RuntimeKey, x => !SameInstance(c, x) || Took(x) || x?.IsPassword == true || Changed(x))
                 : (ReadControl(h, c.RuntimeKey), TimeSpan.Zero, false);
+            if (!SameInstance(c, after))
+            {
+                notes.Add($"Native instance changed during value readback after {(long)elapsed.TotalMilliseconds} ms.");
+                throw new SessionException("The original native control instance changed after the value action; its effect is not verified and no fallback was attempted.", FailureCategories.ControlGone);
+            }
             if (result.Succeeded) notes.Add(SettleNote(elapsed, reached));
             if (result.Succeeded && (Took(after) || after?.IsPassword == true))
             {
@@ -1304,8 +1418,8 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
                 return Reformatted(r.Window, after!, value, result.Method, notes);
             }
             notes.Add(result.Succeeded
-                ? $"The value pattern reported success but the control shows {(after is null ? "nothing" : ShowValue(after))}; typing instead."
-                : $"The value pattern failed ({result.Message ?? result.Method}); typing instead.");
+                ? "The value pattern reported success without the expected readback; typing instead only after verified focus."
+                : "The value pattern did not succeed; typing instead only after verified focus.");
         }
 
         // Keyboard fallback: focus the window, click the control, select all, type. Only for controls that take
@@ -1318,35 +1432,139 @@ public sealed partial class RemoteControlSession(IDesktopAutomation automation, 
                 $"{Describe(c, h)} is a {c.ControlType}, which has no value to set and does not take typed text (supported actions: {actions}). Name the text field inside it instead; list its controls to find it.",
                 FailureCategories.Unsupported);
         }
-        EnsureUserIdle();
-        FocusOrFail(r.Window);
-        var cur = Refresh(h, c);
+        using (BeginNativeReadScope(SettleTimeout))
+        {
+            EnsureUserIdle();
+            if (!SameInstance(c, ReadControl(h, c.RuntimeKey)))
+                throw new SessionException("The original editable control's native identity is unavailable or changed; keyboard fallback was not started.", FailureCategories.OsRefused);
+        }
+        progress.Send("window-focus", () => FocusOrFail(r.Window));
+        ControlInfo cur;
+        using (BeginNativeReadScope(SettleTimeout))
+        {
+        var focusStart = Now();
+        var focusWallStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (!SetValueWindowMatches(r.Window))
+        {
+            if (Now() - focusStart >= SettleTimeout || System.Diagnostics.Stopwatch.GetElapsedTime(focusWallStart) >= SettleTimeout)
+                throw new SessionException("The intended window's foreground identity could not be verified; no target click or keyboard stage was attempted.", FailureCategories.OsRefused);
+            Sleep(SettlePollInterval);
+        }
+        if (Now() - focusStart > SettleTimeout || System.Diagnostics.Stopwatch.GetElapsedTime(focusWallStart) > SettleTimeout)
+            throw new SessionException("The foreground window read exceeded its settling deadline; no target click or keyboard stage was attempted.", FailureCategories.OsRefused);
+        cur = Refresh(h, c);
+        if (!SameInstance(c, cur))
+            throw new SessionException("The editable control changed while focusing its window; no target click was attempted.", FailureCategories.ControlGone);
+        }
         if (cur.IsClickable)
         {
-            automation.MoveMouse(cur.Bounds.Center);
-            automation.Click(cur.Bounds.Center);
+            progress.Send("pointer-move", () => automation.MoveMouse(cur.Bounds.Center));
+            progress.Send("target-click", () => automation.Click(cur.Bounds.Center));
         }
         else if (cur.SupportedActions.Contains(ControlAction.Focus))
         {
-            Perform(h, cur, ControlAction.Focus);
+            progress.Send("control-focus", () => Perform(h, cur, ControlAction.Focus, expectedInstanceId: c.InstanceId));
         }
         else
         {
             throw new SessionException($"{Describe(cur, h)} supports no value pattern and has no on-screen position to click and type into.", FailureCategories.Unsupported);
         }
-        automation.PressKeys("primary+a");
-        if (value.Length == 0) automation.PressKeys("delete");
-        else automation.TypeText(value);
+        RequireSetValueFocus(r.Window, c, notes, settle: true);
+        progress.Send("select-all", () => automation.PressKeys("primary+a"));
+        RequireSetValueFocus(r.Window, c, notes, settle: false);
+        if (value.Length == 0) progress.Send("delete", () => automation.PressKeys("delete"));
+        else progress.Send("type-text", () => automation.TypeText(value));
         Invalidate(h);
-        var (final, typedElapsed, typedReached) = Settle(h, c.RuntimeKey, x => x is null || x.IsPassword || x.Value is null || Took(x));
+        var (final, typedElapsed, typedReached) = Settle(h, c.RuntimeKey, x => !SameInstance(c, x) || x!.IsPassword || x.Value is null || Took(x));
+        if (!SameInstance(c, final))
+        {
+            notes.Add($"Native instance changed during keyboard readback after {(long)typedElapsed.TotalMilliseconds} ms.");
+            throw new SessionException("The original native control instance changed after keyboard input; its effect is not verified and no input was repeated.", FailureCategories.ControlGone);
+        }
         notes.Add(SettleNote(typedElapsed, typedReached));
-        if (final is null || final.IsPassword || final.Value is null)
-            return SetResult(r.Window, final ?? cur, value, "keyboard-replace", "issued, not verified", notes);
+        if (final!.IsPassword || final.Value is null)
+            return SetResult(r.Window, final, value, "keyboard-replace", "issued, not verified", notes);
         if (!Took(final) && Changed(final))
             return Reformatted(r.Window, final, value, "keyboard-replace", notes);
         if (!Took(final))
             return Failure(cmd.Kind, $"Typed {shown} into {Describe(final, h)} but it still shows {ShowValue(final)} after {(long)typedElapsed.TotalMilliseconds} ms.", FailureCategories.OsRefused);
         return SetResult(r.Window, final, value, "keyboard-replace", "verified", notes);
+    }
+
+    private static bool Editable(ControlInfo c) => c.IsEnabled && !c.IsReadOnly
+        && (ControlTypes.IsTextInput(c.ControlType) || c.ControlType.Equals("combobox", StringComparison.OrdinalIgnoreCase));
+
+    private static bool SameInstance(ControlInfo expected, ControlInfo? current) => current is not null
+        && !string.IsNullOrEmpty(expected.InstanceId) && expected.RuntimeKey == current.RuntimeKey
+        && string.Equals(expected.InstanceId, current.InstanceId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Only reads while settling; never repeats focus, click or input. The budget bounds admission/polling and
+    /// rejects late success. Production owned adapters propagate the remaining monotonic command budget to every
+    /// native read. Expiry retains/quarantines the original work; it does not terminate native calls or input.
+    /// </summary>
+    private void RequireSetValueFocus(WindowInfo expectedWindow, ControlInfo target, List<string> notes, bool settle)
+    {
+        using var nativeReads = BeginNativeReadScope(SettleTimeout);
+        var start = Now();
+        var wallStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        string reason;
+        try
+        {
+            while (true)
+            {
+                if (TryReadSetValueFocus(expectedWindow, target, out reason))
+                {
+                    if (Now() - start > SettleTimeout || System.Diagnostics.Stopwatch.GetElapsedTime(wallStart) > SettleTimeout)
+                    {
+                        reason = "focus proof read exceeded its settling deadline";
+                        break;
+                    }
+                    notes.Add($"Editable target focus verified before {(settle ? "select-all" : "replacement input")}.");
+                    return;
+                }
+                if (!settle || Now() - start >= SettleTimeout
+                    || System.Diagnostics.Stopwatch.GetElapsedTime(wallStart) >= SettleTimeout) break;
+                Sleep(SettlePollInterval);
+            }
+        }
+        catch (Exception ex)
+        {
+            notes.Add($"Focus proof read failed ({ex.GetType().Name}); no remaining keyboard stage was attempted.");
+            throw;
+        }
+        notes.Add($"Focus proof refused: {reason}; no remaining keyboard stage was attempted.");
+        throw new SessionException("The intended editable control's keyboard focus could not be verified. Observe the target again before a new request.", FailureCategories.OsRefused);
+    }
+
+    private bool TryReadSetValueFocus(WindowInfo expectedWindow, ControlInfo target, out string reason)
+    {
+        reason = "expected window is no longer current";
+        if (!SetValueWindowMatches(expectedWindow)) return false;
+        var currentTarget = ReadControl(expectedWindow.Handle, target.RuntimeKey);
+        reason = "original editable control identity is unavailable or changed";
+        if (!SameInstance(target, currentTarget) || !Editable(currentTarget!)) return false;
+        var focused = automation.GetFocusedControl();
+        reason = "focused editable control is unavailable";
+        if (focused is not { HasKeyboardFocus: true } || !Editable(focused) || string.IsNullOrEmpty(focused.InstanceId)) return false;
+        // Resolve the focused element inside this window rather than trusting its label, rectangle or key spelling.
+        if (!SameInstance(focused, ReadControl(expectedWindow.Handle, focused.RuntimeKey))) return false;
+        reason = "keyboard focus belongs to another control";
+        if (!SameInstance(target, focused)
+            && !automation.IsControlDescendant(expectedWindow.Handle, target.RuntimeKey, focused.RuntimeKey)) return false;
+        // A native focus lookup can itself refresh/rebind path caches. Recheck both bindings and the window.
+        var finalFocus = automation.GetFocusedControl();
+        reason = "focus or target changed during verification";
+        return SameInstance(focused, finalFocus) && finalFocus!.HasKeyboardFocus && Editable(finalFocus)
+            && SameInstance(target, ReadControl(expectedWindow.Handle, target.RuntimeKey)) && SetValueWindowMatches(expectedWindow);
+    }
+
+    private bool SetValueWindowMatches(WindowInfo expected)
+    {
+        var current = automation.GetWindow(expected.Handle);
+        return current is { IsForeground: true, IsMinimized: false }
+            && current.ProcessId == expected.ProcessId && current.ProcessName == expected.ProcessName
+            && current.Bounds == expected.Bounds;
     }
 
     /// <summary>The control took the value but shows it in its own format; that is success, not a reason to retype.</summary>

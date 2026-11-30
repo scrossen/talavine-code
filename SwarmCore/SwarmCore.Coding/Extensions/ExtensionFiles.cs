@@ -13,6 +13,9 @@ public enum ExtensionSource
 
     /// <summary><c>&lt;repo&gt;/.claude/...</c>, read for compatibility; same trust as <see cref="Repository"/>.</summary>
     RepositoryClaude = 2,
+
+    /// <summary><c>&lt;repo&gt;/.agents/skills/...</c>, at the same trust as <see cref="Repository"/>.</summary>
+    RepositoryAgents = 3,
 }
 
 /// <summary>Shared discovery helpers for file-based extensions: bounded reads, folder roots, frontmatter.</summary>
@@ -24,19 +27,23 @@ public static class ExtensionFiles
     /// <summary>Claude Code's repository folder, read for compatibility.</summary>
     public const string ClaudeFolder = ".claude";
 
+    /// <summary>The standard repository folder for Agent Skills.</summary>
+    public const string AgentsFolder = ".agents";
+
     public static bool IsRepository(this ExtensionSource source) => source != ExtensionSource.User;
 
     public static string Label(this ExtensionSource source) => source switch
     {
         ExtensionSource.User => "user",
         ExtensionSource.Repository => "repository",
+        ExtensionSource.RepositoryAgents => "repository (.agents)",
         _ => "repository (.claude)",
     };
 
     /// <summary>
-    /// The directories that hold <paramref name="kind"/> (<c>commands</c> or <c>skills</c>) in precedence order: the
+    /// The directories that hold <paramref name="kind"/> in precedence order: the
     /// person's own folder first (a repository cannot shadow a person's definition), then <c>.swarmcode</c>, then
-    /// <c>.claude</c>. Missing roots are skipped.
+    /// <c>.claude</c>. Skills also read <c>.agents/skills</c> as the last root.
     /// </summary>
     public static IReadOnlyList<(string Directory, ExtensionSource Source)> Roots(string? repositoryRoot, string? userDirectory, string kind)
     {
@@ -47,6 +54,8 @@ public static class ExtensionFiles
             var repo = Path.GetFullPath(repositoryRoot);
             roots.Add((Path.Combine(repo, RepositoryFolder, kind), ExtensionSource.Repository));
             roots.Add((Path.Combine(repo, ClaudeFolder, kind), ExtensionSource.RepositoryClaude));
+            if (kind == CodingSkillCatalog.FolderName)
+                roots.Add((Path.Combine(repo, AgentsFolder, kind), ExtensionSource.RepositoryAgents));
         }
         return roots;
     }

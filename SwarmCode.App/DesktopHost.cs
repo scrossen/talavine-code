@@ -7,6 +7,25 @@ using SwarmCore.Secrets;
 
 namespace SwarmCode.App;
 
+/// <summary>Application-owned identity and composition over the shared desktop runtime.</summary>
+public sealed class DesktopHostOptions
+{
+    public Action<object>? WindowCreated { get; init; }
+    public string ApplicationTitle { get; init; } = "Talavine Code";
+    public SwarmCode.Hosting.Improvement.NativeRebuildProduct NativeRebuild { get; init; } = SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code;
+    public SwarmCodeDataPaths? DataPaths { get; init; }
+    public string? KeychainServiceName { get; init; }
+    public Func<System.Net.Sockets.Socket, bool>? VaultHelperPeerPolicy { get; init; }
+    public bool EnableEditorBridge { get; init; } = true;
+    public bool EnableUpdates { get; init; } = true;
+    public bool EnableCommunityInvitations { get; init; } = true;
+    /// <summary>Windows browser state belongs to this host's selected profile rather than its executable folder.</summary>
+    public bool UseProfileWebViewData { get; init; }
+    public Func<IServiceProvider, SwarmCore.Coding.Scheduling.IScheduledRunHost, SwarmCode.Hosting.Scheduling.IScheduledRunWorkspaces,
+        SwarmCore.Coding.Scheduling.IScheduledRunHost>? ScheduledRunHostFactory { get; init; }
+    public Action<IServiceCollection, SwarmCodeDataPaths>? ConfigureServices { get; init; }
+}
+
 public static class DesktopHost
 {
     /// <summary>
@@ -20,15 +39,19 @@ public static class DesktopHost
     private static readonly ConcurrentQueue<string> _pendingLog = new();
 
     public static string? LogPath => _logPath;
+    public static string ApplicationTitle { get; private set; } = "Talavine Code";
+    public static bool CommunityInvitationsEnabled { get; private set; } = true;
+    public static string? WebViewUserDataFolder { get; private set; }
+    public static Action<object>? WindowCreated { get; private set; }
 
     public static IServiceProvider? GetServiceProvider() => _services;
 
 #if MACOS
-    public static ServiceProvider CreateNativeServices()
+    public static ServiceProvider CreateNativeServices(DesktopHostOptions? options = null)
     {
         var builder = new NativeServicesBuilder();
 #else
-    public static MauiApp CreateMauiApp()
+    public static MauiApp CreateMauiApp(DesktopHostOptions? options = null)
     {
 #if WINDOWS
         // Standalone installers can carry Microsoft's fixed WebView2 runtime.
@@ -43,7 +66,13 @@ public static class DesktopHost
 #endif
 
         // Shared data directory with the console (SWARMCODE_HOME overrides it).
-        var paths = new SwarmCodeDataPaths();
+        ApplicationTitle = options?.ApplicationTitle ?? "Talavine Code";
+        WindowCreated = options?.WindowCreated;
+        CommunityInvitationsEnabled = options?.EnableCommunityInvitations ?? true;
+        var paths = options?.DataPaths ?? new SwarmCodeDataPaths();
+        WebViewUserDataFolder = options?.UseProfileWebViewData == true
+            ? Path.Combine(paths.RootDirectory, "WebView2") : null;
+        if (options?.VaultHelperPeerPolicy is { } peerPolicy) builder.Services.AddSingleton(peerPolicy);
         _logPath = Path.Combine(paths.LogsDirectory, "swarmcode-app.log");
 
         // Diagnostics: SWARMCODE_CDP_PORT opens WebView2's remote-debugging port. The runtime reads this environment
@@ -67,6 +96,9 @@ public static class DesktopHost
 
 #if MACOS
         builder.Services.AddBlazorWebView();
+        builder.Services.AddSingleton<SwarmCore.RemoteControl.IDesktopUiDispatcher, Platforms.macOS.Services.MacDesktopUiDispatcher>();
+        builder.Services.AddSingleton<SwarmCore.RemoteControl.Agent.IDesktopAuthorizationTestHost, Platforms.macOS.Services.MacAuthorizationTestHost>();
+        builder.Services.AddSingleton<SwarmCore.RemoteControl.Agent.IDesktopAuthorizationTest, SwarmCore.RemoteControl.Agent.DesktopAuthorizationTest>();
 #else
         builder.Services.AddMauiBlazorWebView();
 #if DEBUG
@@ -83,10 +115,22 @@ public static class DesktopHost
         builder.Services.AddSingleton<WorkspaceSessionCatalog>();
         builder.Services.AddSingleton<UserSettingsFile>();
         builder.Services.AddHttpClient();
+        SwarmCore.LlmRouting.LocalRuntime.OllamaSetupClient.ConfigureHttpClient(builder.Services);
         builder.Services.AddSingleton<SwarmCore.LlmRouting.LocalRuntime.OllamaSetupClient>();
         builder.Services.AddSingleton<SwarmCore.LlmRouting.LocalRuntime.OpenModelDiscovery>();
-        builder.Services.AddSingleton<AppState>();
-        builder.Services.AddSingleton<SwarmCodeUpdates>();
+        builder.Services.AddSingleton<ModelSourcesStore>();
+        builder.Services.AddSingleton<OllamaDownloadCoordinator>();
+        builder.Services.AddSingleton(sp =>
+        {
+            var state = ActivatorUtilities.CreateInstance<AppState>(sp);
+            if (options?.EnableEditorBridge != false) sp.GetRequiredService<IdeIntegration>().AttachSessionOwner(state);
+            return state;
+        });
+        builder.Services.AddSingleton(options?.NativeRebuild ?? SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code);
+        if (options?.ScheduledRunHostFactory is { } scheduledHostFactory)
+            builder.Services.AddSingleton<Func<SwarmCore.Coding.Scheduling.IScheduledRunHost, SwarmCode.Hosting.Scheduling.IScheduledRunWorkspaces,
+                SwarmCore.Coding.Scheduling.IScheduledRunHost>>(sp => (normal, workspaces) => scheduledHostFactory(sp, normal, workspaces));
+        builder.Services.AddSingleton(_ => new SwarmCodeUpdates(options?.EnableUpdates ?? true));
         builder.Services.AddSingleton<UserBugIntake>(_ => new(
             new SwarmCore.Coding.SelfImprovement.JsonFileSelfImprovementBacklog(paths.SelfImprovementDirectory),
             () => SwarmCode.Hosting.Improvement.SwarmCodeSelfImprovement.BindOptions(SwarmCodeHostComposer.BuildConfiguration(paths))));
@@ -99,6 +143,13 @@ public static class DesktopHost
             return new SwarmCore.Coding.Projects.CodingAppRuntime(store, paths.RootDirectory, store.AcquireRunLease);
         });
         builder.Services.AddSingleton<MyAppsService>();
+        builder.Services.AddSingleton<SwarmCode.Hosting.Projects.ITaskPreviewService>(sp => new SwarmCode.Hosting.Projects.TaskPreviewService(
+            sp.GetRequiredService<SwarmCore.Coding.Projects.CodingAppRuntime>(), sp.GetRequiredService<WorkspaceSessionCatalog>(), paths,
+            () => sp.GetRequiredService<UserSettingsFile>().ReadCodingSection<SwarmCore.Coding.Computer.CodingComputerOptions>("Computer").Enabled));
+        builder.Services.AddSingleton<SwarmCode.Hosting.Projects.ITaskPreviewControl>(sp =>
+            (SwarmCode.Hosting.Projects.ITaskPreviewControl)sp.GetRequiredService<SwarmCode.Hosting.Projects.ITaskPreviewService>());
+        builder.Services.AddSingleton<SwarmCore.Coding.Projects.ITaskPreviewAgent>(sp =>
+            (SwarmCore.Coding.Projects.ITaskPreviewAgent)sp.GetRequiredService<SwarmCode.Hosting.Projects.ITaskPreviewService>());
         // Editor integration: "Open in VS Code" and the loopback endpoint the SwarmCode VS Code extension posts to.
         builder.Services.AddSingleton<IdeIntegration>();
 
@@ -107,7 +158,7 @@ public static class DesktopHost
         // Mac vault storage requires encryption and fails closed without usable Keychain access.
 #if MACOS
         builder.Services.AddSingleton<IOsKeyStore>(sp => new SwarmCore.Secrets.Apple.MacKeychainKeyStore(
-            sp.GetRequiredService<ILogger<SwarmCore.Secrets.Apple.MacKeychainKeyStore>>(), MacKeychainServiceName));
+            sp.GetRequiredService<ILogger<SwarmCore.Secrets.Apple.MacKeychainKeyStore>>(), options?.KeychainServiceName ?? MacKeychainServiceName));
         builder.Services.AddSingleton<SwarmCore.Coding.Computer.IMacDesktopDriver, Platforms.macOS.Services.MacDesktopDriver>();
 #else
         builder.Services.AddSingleton<IOsKeyStore>(sp => KeyStoreFactory.Create(sp.GetRequiredService<ILoggerFactory>(), SwarmCodeHostComposer.KeyStoreApplicationScope));
@@ -121,6 +172,8 @@ public static class DesktopHost
         builder.Services.AddSingleton<IFolderPickerService, NoOpFolderPickerService>();
 #endif
 
+        options?.ConfigureServices?.Invoke(builder.Services, paths);
+
 #if MACOS
         var services = builder.Services.BuildServiceProvider();
 #else
@@ -129,9 +182,12 @@ public static class DesktopHost
 #endif
         _services = services;
         FlushPendingLog();
-        var ide = services.GetRequiredService<IdeIntegration>(); // AppState is resolved lazily, not here
-        _ = Task.Run(ide.Start);
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ide.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { } };
+        if (options?.EnableEditorBridge != false)
+        {
+            var ide = services.GetRequiredService<IdeIntegration>(); // AppState is resolved lazily, not here
+            _ = Task.Run(ide.StartAsync);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => { try { ide.DisposeAsync().AsTask().Wait(TimeSpan.FromSeconds(2)); } catch { } };
+        }
         // Exceptions nothing caught are SwarmCode's own defects: they go to the self-improvement backlog (never constructing
         // AppState here; a crash during startup has nothing to report into).
         TaskScheduler.UnobservedTaskException += (_, e) => ReportUnhandled(e.Exception, "An unobserved task failed.");

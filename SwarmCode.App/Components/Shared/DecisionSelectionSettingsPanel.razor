@@ -1,4 +1,5 @@
 @inject AppState App
+@using SwarmCore.Abstractions.LlmRouting
 @using SwarmCore.Abstractions.LlmRouting.Decisions
 
 <section class="sc-card">
@@ -45,12 +46,16 @@
             <input class="sc-input" aria-label="When to choose this model" @bind="row.Description" placeholder="When this model should be chosen" />
             <button type="button" class="sc-btn sc-btn--sm" @onclick="() => _rows.Remove(row)">Remove</button>
         </div>
+        @if (row.CatalogWarning is { } warning)
+        {
+            <p class="sc-muted sc-note" role="status">@warning</p>
+        }
     }
     <div class="sc-row">
         <button type="button" class="sc-btn" @onclick="SuggestAsync">Suggest choices from my models</button>
         <button type="button" class="sc-btn" @onclick="() => _rows.Add(new Row())">Add model choice</button>
         <button type="button" class="sc-btn sc-btn--primary" @onclick="SaveAsync">Save automatic selection</button>
-        <button type="button" class="sc-btn" @onclick="LoadAsync">Reload</button>
+        <button type="button" class="sc-btn sc-btn--ghost sc-btn--sm" @onclick="LoadAsync">Reload</button>
     </div>
     @if (_status is not null) { <p class="sc-muted" role="status">@_status</p> }
 </section>
@@ -81,17 +86,37 @@
     private async Task ChangeRouteAsync(Row row, string route)
     {
         row.Route = route;
+        var revision = ++row.CatalogRevision;
+        row.CatalogWarning = null;
         var host = App.Workspace;
         var lane = host?.Lanes.FirstOrDefault(l => l.Name == route);
-        if (lane is null) return;
-        row.Model = lane.Model;
-        try { row.Models = await Task.Run(async () =>
+        row.Model = lane?.Model ?? "";
+        row.Models = string.IsNullOrWhiteSpace(row.Model) ? [] : [row.Model];
+        if (host is null || lane is null) return;
+        try
         {
-            using var scope = host!.Services.CreateScope();
-            return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetModelsAsync(lane);
-        }); }
-        catch { _status = "Could not load the catalog. You can enter a supported model ID."; }
+            var catalog = await ReadCatalogAsync(host, lane);
+            if (!IsCurrentCatalogRead(row, revision, host)) return;
+            row.Models = catalog.Models;
+            if (catalog.UnavailableReason is { } reason)
+                row.CatalogWarning = $"{reason} You can enter a supported model ID.";
+        }
+        catch
+        {
+            if (IsCurrentCatalogRead(row, revision, host))
+                row.CatalogWarning = "Could not load the catalog. You can enter a supported model ID.";
+        }
     }
+
+    protected virtual Task<LlmModelCatalog> ReadCatalogAsync(WorkspaceHost host, CodingLane lane) => Task.Run(async () =>
+    {
+        using var scope = host.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetCatalogAsync(lane);
+    });
+
+    private bool IsCurrentCatalogRead(Row row, long revision, WorkspaceHost host)
+        => revision == row.CatalogRevision && ReferenceEquals(host, App.Workspace) && _rows.Contains(row);
+
     private async Task SaveAsync()
     {
         try
@@ -142,5 +167,7 @@
         public string Model { get; set; } = "";
         public string Description { get; set; } = "";
         public IReadOnlyList<string> Models { get; set; } = [];
+        public long CatalogRevision { get; set; }
+        public string? CatalogWarning { get; set; }
     }
 }

@@ -1,0 +1,5 @@
+<linker>
+  <!-- The binary Word reader discovers Office record types by reflection. -->
+  <assembly fullname="b2xtranslator.doc" preserve="all" />
+  <assembly fullname="b2xtranslator" preserve="all" />
+</linker>

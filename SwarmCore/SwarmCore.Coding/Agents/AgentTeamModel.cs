@@ -24,6 +24,12 @@ public sealed class AgentTeamOptions
 
     /// <summary>Longest one <c>agents.wait</c> call blocks before returning what has finished.</summary>
     public int MaxWaitSeconds { get; set; } = 300;
+
+    public int ObservationMaxAgeSeconds { get; set; } = 45;
+    public int RecoveryIntervalSeconds { get; set; } = 15;
+    public int HandoffRetrySeconds { get; set; } = 30;
+    public int HandoffMaxAttempts { get; set; } = 3;
+    public int HandoffDeliveryTimeoutSeconds { get; set; } = 30;
 }
 
 public enum AgentState
@@ -69,6 +75,10 @@ public sealed record AgentRecord
     public string? Error { get; init; }
     /// <summary>The parent has received the latest result (through a tool result or a completion notice).</summary>
     public bool ResultDelivered { get; init; }
+    /// <summary>Receipt for this result only; a new turn cannot inherit its delivery acknowledgement.</summary>
+    public AgentHandoff? Handoff { get; init; }
+    [JsonIgnore] public AgentRuntimeObservation? RuntimeObservation { get; init; }
+    [JsonIgnore] public AgentRuntimeStatus? RuntimeStatus { get; init; }
     /// <summary>Messages waiting for a running slot (the first is the task brief).</summary>
     public IReadOnlyList<string> Pending { get; init; } = [];
     /// <summary>The host instance that owns this record. Only the owner rewrites it; others read it.</summary>
@@ -143,6 +153,12 @@ public interface IAgentTeamHost
 
     /// <summary>Hands a harness notice to an idle conversation as a continuation turn (agents finished).</summary>
     Task<bool> DeliverAsync(string conversationId, string message, CancellationToken ct);
+
+    /// <summary>Fresh host evidence, not an inference from the team's saved Running state.</summary>
+    AgentRuntimeObservation? ObserveRuntime(string conversationId) => null;
+
+    /// <summary>Deferred/collect-only must not consume retries or restart stopped work.</summary>
+    AgentReportReadiness ReportReadiness(string conversationId) => AgentReportReadiness.Ready;
 }
 
 /// <summary>Durable agent records. One record per agent; a host instance rewrites only records it owns.</summary>

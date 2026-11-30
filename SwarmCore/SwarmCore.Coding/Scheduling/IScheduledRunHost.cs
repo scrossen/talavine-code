@@ -27,3 +27,12 @@ public interface IScheduledRunHost
 {
     Task<ScheduledRunHandle> StartRunAsync(ScheduledRunRequest request, CancellationToken ct);
 }
+
+/// <summary>A host may recover saved execution identities once after the shared scheduler is ready.</summary>
+public interface IScheduledRunRecoveryHost
+{
+    Task RecoverAsync(CodingScheduler scheduler, CancellationToken ct);
+}
+
+/// <summary>A host deliberately deferred this occurrence; it did not start an action or prove success.</summary>
+public sealed class ScheduledRunDeferredException(string message) : InvalidOperationException(message);

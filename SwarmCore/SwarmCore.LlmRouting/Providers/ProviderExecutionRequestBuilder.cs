@@ -62,7 +62,9 @@ internal static class ProviderExecutionRequestBuilder
                     : provider is ILlmProviderExecutionContract { ExecutionContract.Capabilities.Reasoning: true }
                         ? LlmReasoningMode.Disabled
                         : LlmReasoningMode.ProviderDefault,
-                Stream = explicitParameters?.Stream ?? false,
+                // JSON controls the output shape, not transport. Preserve the
+                // caller/route choice or provider default so incremental JSON
+                // completion and cancellation remain reachable where supported.
             };
         }
         else if (parameters.Reasoning == LlmReasoningMode.ProviderDefault

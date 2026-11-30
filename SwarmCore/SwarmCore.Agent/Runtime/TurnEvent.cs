@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.Agent.Runtime;
 
@@ -16,7 +17,10 @@ public abstract record TurnEvent(string TurnId);
 
 /// <summary>One provider-reported usage delta. InputTokens includes cached input; cached is a subset. Missing reports mean unknown usage, never zero cost.</summary>
 public sealed record TurnUsageReported(string TurnId, string Provider, string Model, long InputTokens,
-    long OutputTokens, long CachedInputTokens = 0, decimal? CostUsd = null) : TurnEvent(TurnId);
+    long OutputTokens, long CachedInputTokens = 0, decimal? CostUsd = null) : TurnEvent(TurnId)
+{
+    public bool Estimated { get; init; }
+}
 
 /// <summary>
 /// Emitted once at the start of a turn. Carries the resolved profile name
@@ -75,6 +79,10 @@ public sealed record ToolCallCompleted(
 {
     public bool WasDispatched { get; init; } = true;
     public bool LocalProcessCompleted { get; init; }
+    /// <summary>Trusted host-observed workspace delta; never supplied by tool-result text or external MCP JSON.</summary>
+    public bool WorkspaceChangeObserved { get; init; }
+    /// <summary>The permission broker recorded a negative response to this tool invocation.</summary>
+    public bool PermissionDeniedByUser { get; init; }
     public Catalog.ToolSideEffect? SideEffect { get; init; }
 }
 
@@ -83,6 +91,9 @@ public sealed record ToolCallCompleted(
 /// thinking indicator between turns.
 /// </summary>
 public sealed record Thinking(string TurnId, string? Summary = null) : TurnEvent(TurnId);
+
+/// <summary>Current stage of the model check for this turn. Never stored in the transcript.</summary>
+public sealed record ModelCheckProgress(string TurnId, ModelScoutProgress Stage, int? CompletedChecks = null) : TurnEvent(TurnId);
 
 /// <summary>
 /// A skill has requested elevated permission mid-turn. The UI renders a
@@ -116,6 +127,8 @@ public sealed record TurnSteeringAccepted(
 public sealed record TurnSteeringDeliveryChanged(string TurnId, string SteeringId,
     string Status, string? ProviderSteeringId = null, string? ResponseId = null,
     string? Reason = null) : TurnEvent(TurnId);
+
+public sealed record TurnRouteSwitchChanged(string TurnId, RouteSwitchReceipt Receipt) : TurnEvent(TurnId);
 
 /// <summary>The accepted update reached the model at a safe turn boundary.</summary>
 public sealed record TurnSteeringApplied(
@@ -198,6 +211,8 @@ public enum TurnErrorKind
 {
     General,
     CompletionValidation,
+    /// <summary>The saved objective could not be claimed; do not replay the user request.</summary>
+    RecoveryUnavailable,
 }
 
 /// <summary>

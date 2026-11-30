@@ -17,6 +17,18 @@ public interface ICodingGoalOutcomeInspector
         ContinualToolReceipt target, CancellationToken ct = default);
 }
 
+/// <summary>Host reads exact current business state to identify specific remaining work; never a model verdict.</summary>
+public interface ICodingGoalRemainingWorkInspector
+{
+    Task<string?> InspectRemainingWorkAsync(ContinualObjectiveSnapshot goal, CancellationToken ct = default);
+}
+
+/// <summary>Host prerequisite for completion, checked before and after independent acceptance. Null permits evaluation, never proves success.</summary>
+public interface ICodingGoalCompletionGate
+{
+    Task<ContinualAcceptanceVerdict?> CheckCompletionAsync(ContinualObjectiveSnapshot goal, CancellationToken ct);
+}
+
 public sealed record CodingGoalOutcomeInspection(ContinualReceiptResolutionOutcome Outcome, string Evidence);
 
 /// <summary>Actual inspection progress; never a claim that the original action succeeded.</summary>

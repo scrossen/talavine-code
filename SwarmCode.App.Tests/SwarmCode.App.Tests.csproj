@@ -7,6 +7,43 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/AuthorizationTestPanel.razor" Link="Components/Shared/AuthorizationTestPanel.razor" />
+    <!-- Compile the production Session lifecycle, markup and partials in the portable renderer. -->
+    <SessionComponentSource Include="../SwarmCode.App/Components/Pages/Session.razor" Link="Components/Pages/Session.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
+    <Compile Include="../SwarmCode.App/Components/Pages/Session*.razor.cs" Link="Production/%(Filename)%(Extension)" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/ComposerModelPicker.razor" Link="Components/Shared/ComposerModelPicker.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/TaskModelBudgetControl.razor" Link="Components/Shared/TaskModelBudgetControl.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/CodingRouteStatus.razor" Link="Components/Shared/CodingRouteStatus.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/ModelSourcesPanel.razor" Link="Components/Shared/ModelSourcesPanel.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/OllamaSetupPanel.razor" Link="Components/Shared/OllamaSetupPanel.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/DecisionSelectionSettingsPanel.razor" Link="Components/Shared/DecisionSelectionSettingsPanel.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/ModelCompareDialog.razor" Link="Components/Shared/ModelCompareDialog.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/OpenInEditorButton.razor" Link="Components/Shared/OpenInEditorButton.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Shared/Spinner.razor" Link="Components/Shared/Spinner.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/AttachmentIntake.razor" Link="Components/Chat/AttachmentIntake.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/ArtifactPanel.razor" Link="Components/Chat/ArtifactPanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/BackgroundShellStrip.razor" Link="Components/Chat/BackgroundShellStrip.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <Compile Include="../SwarmCode.App/Components/Chat/BackgroundShellStrip.razor.cs" Link="Production/BackgroundShellStrip.razor.cs" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/TaskProjectCommandsPanel.razor" Link="Components/Chat/TaskProjectCommandsPanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <Compile Include="../SwarmCode.App/Components/Chat/TaskProjectCommandsPanel.razor.cs" Link="Production/TaskProjectCommandsPanel.razor.cs" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/TaskTerminalPanel.razor" Link="Components/Chat/TaskTerminalPanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <Compile Include="../SwarmCode.App/Components/Chat/TaskTerminalPanel.razor.cs" Link="Production/TaskTerminalPanel.razor.cs" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/RepoHooksPrompt.razor" Link="Components/Chat/RepoHooksPrompt.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/RepoSettingsPrompt.razor" Link="Components/Chat/RepoSettingsPrompt.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/PlanChecklist.razor" Link="Components/Chat/PlanChecklist.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/QueuedMessages.razor" Link="Components/Chat/QueuedMessages.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/TaskWorktreePanel.razor" Link="Components/Chat/TaskWorktreePanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/TaskPreviewPanel.razor" Link="Components/Chat/TaskPreviewPanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <Compile Include="../SwarmCode.App/Components/Chat/TaskPreviewPanel.Control.razor.cs" Link="Production/TaskPreviewPanel.Control.razor.cs" />
+    <Compile Include="../SwarmCode.App/Components/Chat/TaskPreviewPanel.Diagnostics.razor.cs" Link="Production/TaskPreviewPanel.Diagnostics.razor.cs" />
+    <Compile Include="../SwarmCode.App/Components/Chat/TaskPreviewPanel.Checks.razor.cs" Link="Production/TaskPreviewPanel.Checks.razor.cs" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/LocalChangeReview.razor" Link="Components/Chat/LocalChangeReview.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <Compile Include="../SwarmCode.App/Components/Chat/LocalChangeReview.Findings.razor.cs" Link="Production/LocalChangeReview.Findings.razor.cs" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/CodingVerificationCard.razor" Link="Components/Chat/CodingVerificationCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Pages/NewTask.razor" Link="Components/Pages/NewTask.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Pages/RepositorySearch.razor" Link="Components/Pages/RepositorySearch.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Pages/RepositorySymbols.razor" Link="Components/Pages/RepositorySymbols.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/QuestionCard.razor" Link="Components/Chat/QuestionCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <RazorComponent Include="../SwarmCode.App/Components/Chat/LocalRuntimeQueue.razor" Link="Components/LocalRuntimeQueue.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Chat/SessionWelcome.razor" Link="Components/SessionWelcome.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Chat/SessionTranscript.razor" Link="Components/SessionTranscript.razor" />
@@ -17,8 +54,14 @@
     <RazorComponent Include="../SwarmCode.App/Components/Chat/GoalInboxPanel.razor" Link="Components/GoalInboxPanel.razor" />
     <Compile Include="../SwarmCode.App/Components/Chat/GoalInboxDraft.cs" Link="Components/GoalInboxDraft.cs" />
     <Compile Include="../SwarmCode.App/Components/Chat/GoalInboxSendScope.cs" Link="Components/GoalInboxSendScope.cs" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/TeamMapBranch.razor" Link="Components/TeamMapBranch.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/TeamMap.razor" Link="Components/TeamMap.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/AgentDetailPanel.razor" Link="Components/AgentDetailPanel.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/RepairTimeline.razor" Link="Components/RepairTimeline.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/GoalProgressPanel.razor" Link="Components/GoalProgressPanel.razor" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../SwarmCode.Hosting/SwarmCode.Hosting.csproj" />
+    <Compile Include="../SwarmCode.App/Services/GoalDisplayText.cs" Link="Services/GoalDisplayText.cs" />
     <ProjectReference Include="../SwarmCore/SwarmCore.Chat.Components/SwarmCore.Chat.Components.csproj" />
     <PackageReference Include="bunit" Version="2.5.3" />
     <!-- bUnit permits 1.x; pin the patched parser for GHSA-pgww-w46g-26qg. -->
@@ -29,21 +72,63 @@
     <Using Include="Xunit" />
     <Compile Include="../SwarmCode.App/Services/NativeWebContentPolicy.cs" Link="Services/NativeWebContentPolicy.cs" />
     <Compile Include="../SwarmCode.App/Services/UserBugIntake.cs" Link="Services/UserBugIntake.cs" />
+    <Compile Include="../SwarmCode.App/Services/WorkspaceChangesSource.cs" Link="Services/WorkspaceChangesSource.cs" />
+    <Compile Include="../SwarmCode.App/Services/TaskPreviewDraft.cs" Link="Services/TaskPreviewDraft.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.cs" Link="Services/AppState.cs" />
+    <Compile Include="../SwarmCode.App/Services/AppState.Supervision.cs" Link="Services/AppState.Supervision.cs" />
+    <Compile Include="../SwarmCode.App/Services/AppState.Worktrees.cs" Link="Services/AppState.Worktrees.cs" />
     <Compile Include="../SwarmCode.App/Services/AppNavigation.cs" Link="Services/AppNavigation.cs" />
     <Compile Include="../SwarmCode.Hosting.Tests/EncryptedTestKeyStore.cs" Link="EncryptedTestKeyStore.cs" />
     <Compile Include="../SwarmCore/Testing/OwnedTestScratch.cs" Link="TestSupport/OwnedTestScratch.cs" />
     <Compile Include="../TestSupport/TestTempRoot.cs" Link="TestSupport/TestTempRoot.cs" />
+    <Compile Include="../TestSupport/SqliteTestScratchCleanup.cs" Link="TestSupport/SqliteTestScratchCleanup.cs" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/ReasoningPicker.razor" Link="Components/ReasoningPicker.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/GitHubStarInvitation.razor" Link="Components/GitHubStarInvitation.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/GitHubStarInvitationHost.razor" Link="Components/GitHubStarInvitationHost.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/ProviderPicker.razor" Link="Components/ProviderPicker.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Pages/Supervisor.razor" Link="Components/Supervisor.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Pages/AiOverview.razor" Link="Components/AiOverview.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Pages/MyApps.razor" Link="Components/MyApps.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/SetupCard.razor" Link="Components/SetupCard.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Shared/AskBar.razor" Link="Components/AskBar.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/BuildModelPicker.razor" Link="Components/BuildModelPicker.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/ModelPicker.razor" Link="Components/ModelPicker.razor" />
     <Compile Include="../SwarmCode.App/Services/MyAppsService.cs" Link="Services/MyAppsService.cs" />
     <Compile Include="../SwarmCode.App/Services/IdeIntegration.cs" Link="Services/IdeIntegration.cs" />
     <Compile Include="../SwarmCode.App/Services/IFolderPickerService.cs" Link="Services/IFolderPickerService.cs" />
   </ItemGroup>
+  <UsingTask TaskName="PrepareSessionMarkup" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Sources ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+      <Prepared ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Collections.Generic" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var result = new List<Microsoft.Build.Framework.ITaskItem>();
+        foreach (var source in Sources)
+        {
+            var path = Path.Combine(Destination, source.GetMetadata("Link"));
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var header = "@namespace " + source.GetMetadata("ComponentNamespace") + "\n"
+                + "@using Microsoft.AspNetCore.Components.Forms\n"
+                + "@using SwarmCode.App.Components.Chat\n"
+                + "@using SwarmCode.App.Components.Shared\n"
+                + "@using SwarmCode.App.Tests.Components\n";
+            var text = header + File.ReadAllText(source.ItemSpec);
+            if (!File.Exists(path) || File.ReadAllText(path) != text) File.WriteAllText(path, text);
+            result.Add(new Microsoft.Build.Utilities.TaskItem(path));
+        }
+        Prepared = result.ToArray();
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="PrepareSessionComponentSources" BeforeTargets="ResolveRazorComponentInputs">
+    <!-- Namespace/import adapter only: production markup and partials execute unchanged. -->
+    <PrepareSessionMarkup Sources="@(SessionComponentSource)" Destination="$(IntermediateOutputPath)SessionComponents">
+      <Output TaskParameter="Prepared" ItemName="RazorComponent" />
+    </PrepareSessionMarkup>
+  </Target>
 </Project>

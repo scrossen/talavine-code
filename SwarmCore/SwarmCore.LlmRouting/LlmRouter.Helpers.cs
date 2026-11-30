@@ -1286,7 +1286,11 @@ public partial class LlmRouter
                 : estimatedOutputTokens;
 
             decimal cost;
-            if (response.EstimatedCost > 0)
+            if (response.ProviderReportedCostUsd is >= 0m)
+            {
+                cost = response.ProviderReportedCostUsd.Value;
+            }
+            else if (response.EstimatedCost > 0)
             {
                 cost = response.EstimatedCost;
             }
@@ -1389,7 +1393,8 @@ public partial class LlmRouter
             {
                 _knownGoodTracker?.RecordSuccess(functionType, model.Provider, model.Model);
             }
-            else if (successfulOverride == false && _knownGoodTracker is not null)
+            else if (successfulOverride == false && _knownGoodTracker is not null
+                     && errorMessageOverride != $"quality_gate:{ModelRefusalReason}")
             {
                 ObserveKnownGoodRevert(functionType, model.Provider, model.Model);
             }
@@ -1614,6 +1619,10 @@ public partial class LlmRouter
         bool wasDurablyRecorded,
         bool measurementComplete)
     {
+        // An overlapping paid-task reservation may have observed tokens without a verified tariff.
+        // The mission and completion observer cannot release another allowance on that same reply.
+        if (PhysicalInvocationSlot.Value?.Attempt is { TaskCharge.Quote.CeilingUsd: > 0 } attempt
+            && attempt.Id == record.PhysicalCallId) measurementComplete = attempt.PaidWireUsage?.CostUsd is not null;
         await SettlePhysicalAttemptAsync(record, wasDurablyRecorded, measurementComplete).ConfigureAwait(false);
         var observer = options?.UsageCompletionObserver;
         if (observer is null)
@@ -1633,6 +1642,7 @@ public partial class LlmRouter
                 record.WasSuccessful,
                 wasDurablyRecorded,
                 measurementComplete) { UsageId = record.UsageId, PhysicalCallId = record.PhysicalCallId, RoutingAuditCorrelationId = record.RoutingAuditCorrelationId,
+                    ProviderReportedCostUsd = record.ActualCost,
                     ResponseTimeMs = record.ResponseTimeMs }).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
@@ -1832,9 +1842,9 @@ public partial class LlmRouter
         bool fallbackUsed,
         Dictionary<string, object>? physicalSettings,
         int inputCount = 1,
-        bool embedding = false)
+        bool embedding = false, IToolUseProvider? toolTransport = null)
     {
-        await ReservePhysicalAttemptAsync(model, physicalSettings, inputCount, embedding).ConfigureAwait(false);
+        await ReservePhysicalAttemptAsync(model, physicalSettings, inputCount, embedding, toolTransport, options?.LocalInferenceRoute).ConfigureAwait(false);
         var scoutAdmission = await AdmitScoutExecutionAsync(functionType, model, options).ConfigureAwait(false);
         if (TypedJsonScope.Value is { } typedScope) typedScope.InitialSelection ??= model;
         try
@@ -2098,6 +2108,7 @@ public partial class LlmRouter
         => reason?.Trim().ToLowerInvariant() switch
         {
             "provider_error" => LlmFailureCategory.ProviderError,
+            ModelRefusalReason => LlmFailureCategory.ContentPolicy,
             "rate_limit" => LlmFailureCategory.RateLimit,
             "timeout" => LlmFailureCategory.Timeout,
             "model_not_found" => LlmFailureCategory.ModelNotFound,
@@ -2266,6 +2277,9 @@ public partial class LlmRouter
         normalizedContent = null;
         if (string.IsNullOrWhiteSpace(content))
             return "empty_response";
+
+        if (IsModelRefusalText(content, options))
+            return ModelRefusalReason;
 
         if (options?.ForceJson == true)
         {
@@ -2868,7 +2882,7 @@ public partial class LlmRouter
                 .ConfigureAwait(false);
             var connectionPolicy = _routingPolicyStore is null ? RoutingPolicy.Default
                 : await _routingPolicyStore.GetAsync().ConfigureAwait(false);
-            var decision = await _modelScout.RecommendAsync(new ModelScoutRecommendationRequest
+            var decision = await RecommendForRoutingAsync(new ModelScoutRecommendationRequest
             {
                 ModelRequest = options?.ModelRequest?.Snapshot(),
                 PreferredModelConnection = connectionPolicy.PreferredModelConnection,
@@ -2901,11 +2915,12 @@ public partial class LlmRouter
                 RequireMeasuredCapabilityScore = selectedModel.RequireMeasuredCapabilityScore,
                 AuditSessionId = options?.SessionId,
                 AuditTurnId = options?.TurnId,
+                Progress = GetModelCheckProgress(options),
                 PersistAudit = false,
                 RequireCurrentFunctionEvidence = strictCurrentFunctionEvidence,
                 MaintainCurrentFunctionEvidenceRecovery = !strictCurrentFunctionEvidence,
                 MaintainServingInventory = true,
-            }).ConfigureAwait(false);
+            }, options?.RequestCancellationToken ?? CancellationToken.None).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(decision.AuditCorrelationId))
             {
                 _logger.LogWarning(

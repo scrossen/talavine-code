@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Coding.SelfImprovement;
 
@@ -27,6 +28,7 @@ public sealed record MergeOutcome(SelfImprovementItem Item, bool Merged, string 
 /// <summary>Progress of the last build-and-relaunch, written by the helper script beside the backlog.</summary>
 public sealed record RelaunchStatus(DateTime StartedUtc, IReadOnlyList<string> Merged, string Command, int? BuildExitCode, DateTime? FinishedUtc, string LogPath)
 {
+    [JsonIgnore]
     public bool InProgress => BuildExitCode is null && FinishedUtc is null;
     public IReadOnlyList<InstalledRepairBinding> RepairedItems { get; init; } = [];
     public string? ArtifactRoot { get; init; }
@@ -57,8 +59,10 @@ public sealed record InstalledRepairBinding(string Id, string Commit, string Evi
 /// layout) and starts the new build. The app itself only merges, writes the helper, starts it and quits.
 /// </summary>
 public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovementOptions> options, ISelfImprovementBacklog backlog,
-    ILogger? logger = null, string? executablePath = null, string? baseDirectory = null)
+    ILogger? logger = null, string? executablePath = null, string? baseDirectory = null, NativeRebuildProduct? nativeProduct = null)
 {
+    private readonly NativeRebuildProduct _product = ValidateProduct(nativeProduct ?? NativeRebuildProduct.Code);
+    private static NativeRebuildProduct ValidateProduct(NativeRebuildProduct product) { product.Validate(); return product; }
     public const string ScriptName = "relaunch.ps1";
     public const string MacScriptName = "relaunch.sh";
     public const string StatusName = "relaunch.json";
@@ -86,9 +90,9 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         var baseDir = Path.GetFullPath(BaseDirectory);
         if (!isWindows)
         {
-            var bundle = Path.Combine(repo, "SwarmCode.App", "bin", "Debug", "net11.0-macos", "osx-arm64", "Talavine Code.app");
-            var expected = Path.Combine(bundle, "Contents", "MacOS", "SwarmCode.App");
-            var build = Path.Combine(repo, "scripts", "build-swarmcode-macos.sh");
+            var bundle = Path.Combine(repo, _product.Project, "bin", "Debug", "net11.0-macos", "osx-arm64", _product.BundleName);
+            var expected = Path.Combine(bundle, "Contents", "MacOS", _product.ExecutableName);
+            var build = Path.Combine(repo, "scripts", _product.BuildScript);
             if (!File.Exists(build)) return Impossible("The native macOS build script is missing from this source checkout.");
             if (!string.Equals(Path.GetFullPath(exe), expected, StringComparison.Ordinal)
                 || !IsUnder(baseDir, Path.Combine(bundle, "Contents")))
@@ -97,7 +101,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
                 var contents = macOs is null ? null : Path.GetDirectoryName(macOs);
                 var installed = contents is null ? null : Path.GetDirectoryName(contents);
                 if (string.IsNullOrWhiteSpace(options().RepositoryRoot) || !SwarmCodeSourceRepository.IsSwarmCodeRepository(repo)
-                    || Path.GetFileName(exe) != "SwarmCode.App" || Path.GetFileName(macOs) != "MacOS"
+                    || Path.GetFileName(exe) != _product.ExecutableName || Path.GetFileName(macOs) != "MacOS"
                     || Path.GetFileName(contents) != "Contents" || installed is null || !installed.EndsWith(".app", StringComparison.Ordinal)
                     || !File.Exists(Path.Combine(contents!, "Info.plist")) || !IsUnder(baseDir, contents!)
                     || new DirectoryInfo(installed).LinkTarget is not null)
@@ -116,16 +120,16 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
             return Impossible($"Talavine Code is running from {baseDir}, outside the source checkout {repo}, so a rebuild would not replace this build.");
         var rid = baseDir.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).FirstOrDefault(s => s.StartsWith("win-", StringComparison.OrdinalIgnoreCase)) ?? "win-x64";
 
-        if (IsUnder(baseDir, Path.Combine(repo, "SwarmCode.App", "bin")))
+        if (IsUnder(baseDir, Path.Combine(repo, _product.Project, "bin")))
             return new RebuildPlan(true, "Rebuilds with dotnet build, the same command the VS Code \"Talavine Code App (Windows)\" task uses.", repo, exe, "bin", "dotnet",
             [
-                "build", Path.Combine(repo, "SwarmCode.App", "SwarmCode.App.csproj"), "-f", "net11.0-windows10.0.19041.0", "-c", "Debug",
+                "build", Path.Combine(repo, _product.Project, _product.Project + ".csproj"), "-f", "net11.0-windows10.0.19041.0", "-c", "Debug",
                 "/property:GenerateFullPaths=true", "/property:UseXamlPreCompilation=false", "/property:XamlPreCompilationEnabled=false", "/property:MauiEnableXamlCTask=false",
                 "/consoleloggerparameters:NoSummary",
             ]);
         if (IsUnder(baseDir, Path.Combine(repo, ".build")))
             return new RebuildPlan(true, "Rebuilds with scripts/Build-TalavineWindowsDebug.ps1 (native MSBuild) into the .build folder this build runs from.", repo, exe, "script", "pwsh",
-                ["-NoProfile", "-File", Path.Combine(repo, "scripts", "Build-TalavineWindowsDebug.ps1"), "-App", "SwarmCode", "-RuntimeIdentifier", rid]);
+                ["-NoProfile", "-File", Path.Combine(repo, "scripts", "Build-TalavineWindowsDebug.ps1"), "-App", _product.WindowsApp, "-RuntimeIdentifier", rid]);
         return Impossible($"Talavine Code is running from {baseDir}, which is not a known build output of the checkout (SwarmCode.App/bin or .build).");
 
         static RebuildPlan Impossible(string why) => new(false, why, null, null, "none", "", []);
@@ -199,6 +203,8 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         if (processId < 1) throw new ArgumentOutOfRangeException(nameof(processId));
         if (waitSeconds < 1 || waitSeconds > 180) throw new ArgumentOutOfRangeException(nameof(waitSeconds));
         Directory.CreateDirectory(paths.SelfImprovementDirectory);
+        using var preparation = new FileStream(Path.Combine(paths.SelfImprovementDirectory, "activation-preparation.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (ReadStatus() is { InProgress: true }) throw new InvalidOperationException("An installation already owns this profile. Inspect its result before preparing another.");
         var started = DateTime.UtcNow;
         var artifactRoot = plan.Layout == "macos-appkit"
             ? Path.GetDirectoryName(Path.GetDirectoryName(plan.ExecutablePath))! : Path.GetDirectoryName(plan.ExecutablePath)!;
@@ -274,6 +280,12 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
             WorkingDirectory = Path.GetDirectoryName(scriptPath) ?? paths.RootDirectory,
         };
         foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath }) info.ArgumentList.Add(arg);
+        // This process's own .NET host resolution must not leak into an external tool: a framework-dependent
+        // PowerShell build resolves its runtime through these same variables, so an ambient override meant for
+        // Talavine Code's own host (set by `dotnet test`/`dotnet run`, or a developer's shell) makes PowerShell
+        // look for its runtime in the wrong place and fail before the script it was asked to run gets to start.
+        foreach (var variable in new[] { "DOTNET_ROOT", "DOTNET_ROOT(x86)", "DOTNET_ROOT_X86", "DOTNET_ROOT_X64", "DOTNET_ROOT_ARM64", "DOTNET_MULTILEVEL_LOOKUP" })
+            info.Environment.Remove(variable);
         return Process.Start(info) ?? throw new InvalidOperationException("The relaunch helper could not be started.");
     }
 
@@ -286,7 +298,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         script.AppendLine($"log={ShellQuote(LogPath)}");
         script.AppendLine($"status={ShellQuote(StatusPath)}");
         script.AppendLine("exec >>\"$log\" 2>&1 < /dev/null");
-        script.AppendLine($"export SWARMCODE_HOME={ShellQuote(paths.RootDirectory)}");
+        script.AppendLine($"export {_product.HomeEnvironmentVariable}={ShellQuote(paths.RootDirectory)}");
         script.AppendLine("export CONFIGURATION=Debug");
         script.AppendLine("finish() {");
         script.AppendLine("  python3 - \"$status\" \"$1\" <<'SWARMCODE_STATUS_PY'");
@@ -369,7 +381,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
                 script.AppendLine($"git merge-base --is-ancestor {ShellQuote(binding.Commit)} HEAD || {{ echo 'Repair is absent from source HEAD.'; finish 124; exit 124; }}");
         }
         if (plan.StagingArtifactsPath is { } artifacts)
-            script.AppendLine($"export SWARMCODE_ARTIFACTS_PATH={ShellQuote(artifacts)}");
+            script.AppendLine($"export {_product.ArtifactsEnvironmentVariable}={ShellQuote(artifacts)}");
         if (plan.InstallBundlePath is { } versionedTarget)
         {
             // The source project's development default is not the installed version. Keep
@@ -382,7 +394,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         script.AppendLine($"{ShellQuote(plan.BuildCommand)} {string.Join(' ', plan.BuildArguments.Select(ShellQuote))}");
         script.AppendLine("result=$?");
         if (automaticFallback) script.AppendLine("if [[ $result -ne 0 ]]; then finish \"$result\" || exit 126; fi");
-        else script.AppendLine("finish \"$result\" || exit 126");
+        else script.AppendLine("if [[ $result -ne 0 ]]; then finish \"$result\" || exit 126; fi");
         script.AppendLine("if [[ $result -ne 0 ]]; then echo 'Build failed; app was not relaunched.'; exit \"$result\"; fi");
         if (_mergedBindings.Length > 0)
             script.AppendLine("[[ \"$(git rev-parse --verify HEAD)\" == \"$repair_head\" && -z \"$(git status --porcelain --untracked-files=all)\" ]] || { echo 'Source changed during rebuild; installation postponed.'; finish 124; exit 124; }");
@@ -390,7 +402,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         {
             if (automaticFallback) script.AppendLine("phase=candidate_verification");
             script.AppendLine($"target={ShellQuote(target)}");
-            script.AppendLine($"staged=$(find {ShellQuote(plan.StagingArtifactsPath!)} -type d -name 'Talavine Code.app' -prune -print)");
+            script.AppendLine($"staged=$(find {ShellQuote(plan.StagingArtifactsPath!)} -type d -name {ShellQuote(_product.BundleName)} -prune -print)");
             script.AppendLine("[[ -n \"$staged\" && \"$staged\" != *$'\\n'* ]] || { echo 'Expected one rebuilt app bundle.'; finish 126; exit 126; }");
             script.AppendLine("/usr/bin/codesign --verify --deep --strict \"$target\" && /usr/bin/codesign --verify --deep --strict \"$staged\" || { finish 126; exit 126; }");
             script.AppendLine("old_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' \"$target/Contents/Info.plist\"); new_id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' \"$staged/Contents/Info.plist\")");
@@ -436,6 +448,7 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
         {
             script.AppendLine($"{ShellQuote(plan.ExecutablePath!)} >>\"$log\" 2>&1 < /dev/null &");
             script.AppendLine("echo \"Started native Talavine Code (pid $!).\"");
+            script.AppendLine("finish 0 || exit 126");
         }
         File.WriteAllText(scriptPath, script.ToString());
         return scriptPath;
@@ -472,6 +485,25 @@ public sealed class SwarmCodeRebuild(SwarmCodeDataPaths paths, Func<SelfImprovem
             except subprocess.TimeoutExpired: sys.exit(129)
     sys.exit(128)
     """;
+
+    public async Task<bool> AbortPreparedAsync(string expectedAttempt, CancellationToken ct = default)
+    {
+        Directory.CreateDirectory(paths.SelfImprovementDirectory);
+        using var gate = new FileStream(Path.Combine(paths.SelfImprovementDirectory, "activation-preparation.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var current = ReadStatus();
+        if (current is not { InProgress: true } || current.AttemptId != expectedAttempt || current.ExitedProcessId != Environment.ProcessId
+            || current.ProfileRoot != Path.GetFullPath(paths.RootDirectory)) return false;
+        // Caller has positive knowledge that Process.Start was never invoked. Unknown launches remain held.
+        var temp = StatusPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(current with { BuildExitCode = 125, FinishedUtc = DateTime.UtcNow,
+                FailurePhase = "helper_not_started" }, Json), ct).ConfigureAwait(false);
+            File.Move(temp, StatusPath, true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+        return true;
+    }
 
     public RelaunchStatus? ReadStatus()
     {

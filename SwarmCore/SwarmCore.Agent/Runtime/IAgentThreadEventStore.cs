@@ -146,6 +146,7 @@ public enum AgentThreadItemKind
     WorkingContextContinuation = 17,
     AdaptiveReasoningChanged = 18,
     UsageReported = 19,
+    RouteSwitchChanged = 20,
 }
 
 public readonly record struct AgentThreadCursor(long Sequence)

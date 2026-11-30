@@ -1,17 +1,153 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using SwarmCode.Hosting;
+using SwarmCode.Hosting.Extensions;
 using SwarmCode.Hosting.Secrets;
 using SwarmCore.Agent.Continual;
 using SwarmCore.Coding.Goals;
 using SwarmCore.Coding.Permissions;
 using SwarmCore.Coding;
+using SwarmCore.Coding.Agents;
+using SwarmCore.Coding.Checkpoints;
 using SwarmCore.Coding.Routing;
 
 namespace SwarmCode.Ui;
 
 /// <summary>Runs one user request through the orchestrator and feeds the renderer.</summary>
-public sealed class TurnRunner
+public sealed class TurnRunner : IDisposable
 {
+    private CodingTaskOwner? _taskOwner;
+    private SelectedTask? _selectedTask;
+
+    private sealed record SessionIdentity(DateTime CreatedUtc, string ProjectRoot, string? WorkingRoot, TaskWorktreeBinding? Binding)
+    {
+        public static SessionIdentity? From(WorkspaceSessionInfo? session) => session is null
+            ? null : new(session.CreatedUtc, session.RepositoryRoot, session.WorkingRoot, session.TaskWorktree);
+    }
+
+    private sealed record SelectedTask(string Id, SessionIdentity? Identity, CodingWorkspace? Workspace);
+
+    public async Task SelectTaskAsync(string id, CancellationToken ct = default, Func<Task>? finishPrevious = null,
+        bool requireSaved = false, WorkspaceSessionInfo? expectedSession = null, string? freshWorkspaceRoot = null)
+    {
+        if (_selectedTask?.Id == id)
+        {
+            if ((requireSaved && _selectedTask.Identity is null)
+                || (expectedSession is not null && SessionIdentity.From(expectedSession) != _selectedTask.Identity))
+                throw new TaskRecoveryRequiredException("The saved task changed or was deleted. Select it again.");
+            return;
+        }
+        var owners = Services?.GetService<FileTaskOwnership>();
+        CodingTaskOwner? next = null;
+        SelectedTask candidate;
+        try
+        {
+            next = owners?.Open(id, Services!);
+            using (next is null ? null : owners!.Bind(next))
+            {
+                var session = Sessions is null ? null : await Sessions.GetAsync(id, ct).ConfigureAwait(false);
+                var identity = SessionIdentity.From(session);
+                if (session is null && requireSaved || expectedSession is not null && identity != SessionIdentity.From(expectedSession))
+                    throw new TaskWorktreeUnavailableException("The saved task changed or was deleted. Select it again.");
+                if (next is not null) await TaskOwnerRecovery.CheckAsync(Services!, id, ct).ConfigureAwait(false);
+                var workspace = await ResolveWorkspaceAsync(id, identity, freshWorkspaceRoot, ct).ConfigureAwait(false);
+                candidate = new(id, identity, workspace);
+            }
+            if (finishPrevious is not null) await finishPrevious().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is TaskWorktreeUnavailableException or DirectoryNotFoundException
+            || next is null && ex is InvalidOperationException and not (TaskOwnedElsewhereException or TaskRecoveryRequiredException))
+        { next?.Dispose(); throw new TaskRecoveryRequiredException(ex.Message); }
+        catch { next?.Dispose(); throw; }
+        var old = _taskOwner;
+        _taskOwner = next;
+        _selectedTask = candidate;
+        Release(old);
+    }
+
+    /// <summary>Revalidates the selected task and returns the same workspace captured during admission.</summary>
+    public async Task<CodingWorkspace?> ReadSelectedWorkspaceAsync(string id, CancellationToken ct = default)
+    {
+        var selected = _selectedTask;
+        if (selected is null || selected.Id != id)
+            throw new TaskWorktreeUnavailableException("Open this task before using its workspace.");
+        var current = await ResolveWorkspaceAsync(id, selected.Identity, selected.Workspace?.FullRoot, ct).ConfigureAwait(false);
+        if (!ReferenceEquals(selected, _selectedTask) || !SameWorkspace(current, selected.Workspace))
+            throw new TaskWorktreeUnavailableException("The task's recorded checkout changed. Reopen the task before continuing.");
+        return selected.Workspace;
+    }
+
+    private async Task<CodingWorkspace?> ResolveWorkspaceAsync(string id, SessionIdentity? expected, string? freshWorkspaceRoot, CancellationToken ct)
+    {
+        using var scope = Services?.CreateScope();
+        var resolver = scope?.ServiceProvider.GetService<ICodingWorkspaceResolver>();
+        var root = expected?.Binding?.Worktree.WorkingRoot ?? expected?.WorkingRoot ?? expected?.ProjectRoot ?? freshWorkspaceRoot ?? RepositoryRoot;
+        CodingWorkspace? workspace;
+        if (resolver is null)
+        {
+            if (expected?.Binding is { } binding) await TaskWorktrees.ValidateBindingAsync(binding, ct).ConfigureAwait(false);
+            workspace = root is null ? null : new() { RepositoryRoot = root, TaskWorktree = expected?.Binding };
+        }
+        else
+        {
+            workspace = await resolver.ResolveAsync(id, ct).ConfigureAwait(false)
+                ?? throw new TaskWorktreeUnavailableException("The task's working folder is unavailable.");
+        }
+        if (Sessions is not null && SessionIdentity.From(await Sessions.GetAsync(id, ct).ConfigureAwait(false)) != expected
+            || workspace?.TaskWorktree != expected?.Binding
+            || (root is not null && (workspace is null || !SamePath(workspace.FullRoot, root))))
+            throw new TaskWorktreeUnavailableException("The task's recorded checkout changed or the task was deleted. Reopen it before continuing.");
+        if (workspace is not null && !Directory.Exists(workspace.FullRoot))
+            throw new TaskWorktreeUnavailableException("The task's working folder is unavailable.");
+        return workspace;
+    }
+
+    private static bool SameWorkspace(CodingWorkspace? left, CodingWorkspace? right) => left is null || right is null
+        ? left is null && right is null : left.TaskWorktree == right.TaskWorktree && SamePath(left.FullRoot, right.FullRoot);
+
+    private static bool SamePath(string left, string right) => string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
+    public async Task EnsureSelectedTaskAsync(string id, CancellationToken ct = default)
+    {
+        var workspace = await ReadSelectedWorkspaceAsync(id, ct).ConfigureAwait(false);
+        if (Sessions is null || _selectedTask is not { Identity: null } selected || workspace is null) return;
+        await Sessions.EnsureAsync(id, workspace.FullRoot, ct).ConfigureAwait(false);
+        var session = await Sessions.GetAsync(id, ct).ConfigureAwait(false);
+        if (!ReferenceEquals(selected, _selectedTask) || session is null || session.TaskWorktree is not null
+            || session.WorkingRoot is not null || !SamePath(session.RepositoryRoot, workspace.FullRoot))
+            throw new TaskWorktreeUnavailableException("The task changed while it was created. Reopen it before continuing.");
+        _selectedTask = selected with { Identity = SessionIdentity.From(session) };
+    }
+
+    public async Task<SessionStartHookResult> RunSessionStartHooksAsync(string id, string source, CancellationToken ct = default)
+    {
+        if (Services is null) return SessionStartHookResult.None;
+        using var owner = BindSelectedTask();
+        var workspace = await ReadSelectedWorkspaceAsync(id, ct).ConfigureAwait(false);
+        return await SwarmCodeTurnHooks.SessionStartAsync(Services, id, source, ct, workspace).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<string>> RunSessionEndHooksAsync(string id, string reason, CancellationToken ct = default)
+    {
+        if (Services is null) return [];
+        using var owner = BindSelectedTask();
+        try
+        {
+            var workspace = await ReadSelectedWorkspaceAsync(id, ct).ConfigureAwait(false);
+            return await SwarmCodeTurnHooks.SessionEndAsync(Services, id, reason, ct, workspace).ConfigureAwait(false);
+        }
+        catch (TaskWorktreeUnavailableException ex) { return [ex.Message]; }
+    }
+
+    public IDisposable? BindSelectedTask() => _taskOwner is { } owner ? Services!.GetRequiredService<SwarmCode.Hosting.FileTaskOwnership>().Bind(owner) : null;
+    public void Dispose() => Release(Interlocked.Exchange(ref _taskOwner, null));
+    private void Release(CodingTaskOwner? owner)
+    {
+        if (owner is null) return;
+        try { Services?.GetService<SwarmCore.Coding.Tools.BackgroundShell.BackgroundShellManager>()?.StopAll(owner.TaskId); }
+        finally { owner.Dispose(); }
+    }
     private readonly ICodingTurnOrchestrator _orchestrator;
     private readonly ConsoleRenderer _renderer;
     private readonly bool? _allowHandOff;
@@ -73,6 +209,8 @@ public sealed class TurnRunner
 
     /// <summary>Exact model id for the lane (<c>--model</c>, <c>/model</c>); null uses the lane's configured model.</summary>
     public string? ModelOverride { get; set; }
+    /// <summary>The last attempt saved its explicit selection or prepared a request; early aborts retain pending input.</summary>
+    public bool LastSelectionConsumed { get; private set; }
 
     /// <summary>Set by <c>/compact</c>: the next turn compacts the working context before its first model call.</summary>
     public bool CompactNextTurn { get; set; }
@@ -97,10 +235,28 @@ public sealed class TurnRunner
     /// <summary>Deletes a finished console conversation's checkpoints (its refs serve only this process).</summary>
     public async Task ForgetConversationAsync(string conversationId)
     {
+        var checkpoint = LastUndoable(conversationId);
         _turnChanges.RemoveAll(t => t.Conversation == conversationId);
-        if (Checkpoints is null || RepositoryRoot is null) return;
-        try { await Checkpoints.DeleteConversationAsync(RepositoryRoot, conversationId).ConfigureAwait(false); }
+        if (Checkpoints is null || checkpoint is null) return;
+        try
+        {
+            await ReadSelectedWorkspaceAsync(conversationId).ConfigureAwait(false);
+            await Checkpoints.DeleteConversationAsync(checkpoint.RepositoryRoot, conversationId).ConfigureAwait(false);
+        }
+        catch (TaskWorktreeUnavailableException ex) { Console.Error.WriteLine($"[undo] {ex.Message}"); }
         catch (Exception) { /* best effort: retention bounds what is left */ }
+    }
+
+    public async Task<TurnUndoResult> PreviewUndoAsync(string id, TurnCheckpointRecord record, CancellationToken ct = default)
+    {
+        await ReadSelectedWorkspaceAsync(id, ct).ConfigureAwait(false);
+        return await Checkpoints!.PreviewUndoAsync(record.RepositoryRoot, id, record.CheckpointId, ct).ConfigureAwait(false);
+    }
+
+    public async Task<TurnUndoResult> UndoAsync(string id, TurnCheckpointRecord record, TurnUndoConflictMode mode, CancellationToken ct = default)
+    {
+        await ReadSelectedWorkspaceAsync(id, ct).ConfigureAwait(false);
+        return await Checkpoints!.UndoAsync(record.RepositoryRoot, id, record.CheckpointId, mode, ct).ConfigureAwait(false);
     }
 
     public TurnRunner(ICodingTurnOrchestrator orchestrator, ConsoleRenderer renderer, bool? allowHandOff, SecretIntake? secrets = null)
@@ -114,47 +270,84 @@ public sealed class TurnRunner
     public async Task<TurnOutcome> RunAsync(string conversationId, string message, string? lane, CancellationToken ct, bool explicitLane = true)
         => await RunCoreAsync(conversationId, message, lane, ct, explicitLane).ConfigureAwait(false);
 
-    public async Task RunGoalAsync(CodingGoalCommand command, string conversationId, string? lane,
-        CodingPermissionMode mode, bool? allowHandOff, string? model, CancellationToken ct = default)
+    /// <summary>The provider for an explicit --model choice: named lane, saved session, then configured default.</summary>
+    public async Task<CodingLane?> ResolveModelLaneAsync(string? explicitLane, string? conversationId, CancellationToken ct = default)
     {
+        if (explicitLane is not null) return _orchestrator.ResolveLane(explicitLane);
+        var saved = conversationId is null ? null : Decisions is { } decisions
+            ? await decisions.RestoreSelectionAsync(conversationId, ct).ConfigureAwait(false)
+            : Sessions is { } sessions ? await sessions.GetAsync(conversationId, ct).ConfigureAwait(false) : null;
+        if (conversationId is not null && saved is null) return null;
+        return _orchestrator.ResolveLane(saved?.Selection?.Route ?? saved?.LaneName);
+    }
+
+    public async Task<bool> RunGoalAsync(CodingGoalCommand command, string conversationId, string? lane,
+        CodingPermissionMode mode, bool? allowHandOff, string? model, CancellationToken ct = default, bool explicitLane = false)
+    {
+        await SelectTaskAsync(conversationId, ct).ConfigureAwait(false);
+        using var owner = BindSelectedTask();
         if (Services?.GetService<CodingGoalOrchestrator>() is not { } goals)
         {
             Console.WriteLine("Goals are unavailable in this host.");
-            return;
+            return false;
         }
-        if (command.Kind == CodingGoalCommandKind.Invalid) { Console.WriteLine(command.Error); return; }
+        if (command.Kind == CodingGoalCommandKind.Invalid) { Console.WriteLine(command.Error); return false; }
         if (command.Kind is CodingGoalCommandKind.Pause or CodingGoalCommandKind.Cancel)
         {
             var controlled = await goals.ControlAsync(conversationId, command.Kind == CodingGoalCommandKind.Pause
                 ? CodingGoalControl.Pause : CodingGoalControl.Cancel, ct).ConfigureAwait(false);
             Console.WriteLine(SwarmCode.Hosting.ConversationRunner.FormatGoal(controlled));
-            return;
+            return false;
         }
         var saved = await goals.GetAsync(conversationId, ct).ConfigureAwait(false);
         if (command.Kind == CodingGoalCommandKind.Status)
         {
             Console.WriteLine(SwarmCode.Hosting.ConversationRunner.FormatGoal(saved));
-            return;
+            return false;
         }
-        if (PlanMode) { Console.WriteLine("Turn off plan mode with /plan before starting or resuming a goal."); return; }
+        if (PlanMode) { Console.WriteLine("Turn off plan mode with /plan before starting or resuming a goal."); return false; }
         if (command.Kind == CodingGoalCommandKind.Resume && (saved is null || saved.Status is ContinualObjectiveStatus.Completed or ContinualObjectiveStatus.Cancelled or ContinualObjectiveStatus.Idle))
         {
             Console.WriteLine(SwarmCode.Hosting.ConversationRunner.FormatGoal(saved));
-            return;
+            return false;
         }
         PermissionMode = mode;
         ModelOverride = model;
         await RunCoreAsync(conversationId, command.Objective ?? saved!.ObjectiveText, lane, ct,
-            !string.IsNullOrWhiteSpace(lane), goalStart: command.Kind == CodingGoalCommandKind.Start,
+            explicitLane, goalStart: command.Kind == CodingGoalCommandKind.Start,
             goalId: command.Kind == CodingGoalCommandKind.Resume ? saved!.Id : null, goalHandOff: allowHandOff).ConfigureAwait(false);
+        return LastSelectionConsumed;
     }
 
     private async Task<TurnOutcome> RunCoreAsync(string conversationId, string message, string? lane, CancellationToken ct,
         bool explicitLane, bool goalStart = false, Guid? goalId = null, bool? goalHandOff = null)
     {
+        await SelectTaskAsync(conversationId, ct).ConfigureAwait(false);
+        using var owner = BindSelectedTask();
         // An explicit lane is the starting preference; --no-handoff separately controls retries.
         explicitLane &= !string.IsNullOrWhiteSpace(lane);
+        LastSelectionConsumed = false;
         _renderer.Reset();
+        CodingWorkspace? workspace;
+        try
+        {
+            await EnsureSelectedTaskAsync(conversationId, ct).ConfigureAwait(false);
+            workspace = await ReadSelectedWorkspaceAsync(conversationId, ct).ConfigureAwait(false);
+        }
+        catch (TaskWorktreeUnavailableException ex) { Console.Error.WriteLine(ex.Message); return TurnOutcome.Errored; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return TurnOutcome.Abandoned; }
+        bool localInferenceOnly;
+        try
+        {
+            localInferenceOnly = Sessions is not null && await Sessions.RequiresLocalInferenceAsync(conversationId, ct).ConfigureAwait(false);
+            if (goalId is { } id && Services?.GetService<ICodingGoalStore>() is { } goals
+                && await goals.GetAsync(id, ct).ConfigureAwait(false) is { } goal)
+                localInferenceOnly |= CodingGoalPayload.Read(goal).LocalInferenceOnly;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return TurnOutcome.Abandoned; }
+        catch (Exception) { Console.Error.WriteLine("The task's inference destination could not be loaded. Reopen the task before retrying."); return TurnOutcome.Errored; }
+        using var taskBudget = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(Services?.GetService<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore>(), conversationId);
+        using var inferenceScope = SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Enter(localInferenceOnly);
 
         // Credential values typed into the prompt go to the vault, never to a lane or the transcript.
         if (_secrets is not null)
@@ -184,7 +377,7 @@ public sealed class TurnRunner
         if (Services is not null && goalId is null)
         {
             SwarmCode.Hosting.Extensions.PromptHookResult prompt;
-            try { prompt = await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.BeforePromptAsync(Services, conversationId, message, ct).ConfigureAwait(false); }
+            try { prompt = await SwarmCodeTurnHooks.BeforePromptAsync(Services, conversationId, message, ct, workspace).ConfigureAwait(false); }
             catch (OperationCanceledException) { Console.Error.WriteLine("(cancelled)"); return TurnOutcome.Abandoned; }
             foreach (var warning in prompt.Warnings) Console.Error.WriteLine($"[hooks] {warning}");
             if (prompt.Blocked)
@@ -196,9 +389,13 @@ public sealed class TurnRunner
         }
 
         // @path mentions attach the named files to the lane message; the typed text is what memory and titles see.
-        if (RepositoryRoot is not null && laneMessage.Contains('@'))
+        try { await ReadSelectedWorkspaceAsync(conversationId, ct).ConfigureAwait(false); }
+        catch (TaskWorktreeUnavailableException ex) { Console.Error.WriteLine(ex.Message); return TurnOutcome.Errored; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return TurnOutcome.Abandoned; }
+        var root = workspace?.FullRoot;
+        if (root is not null && laneMessage.Contains('@'))
         {
-            var mentions = SwarmCore.Coding.Prompting.FileMentions.Expand(laneMessage, RepositoryRoot);
+            var mentions = SwarmCore.Coding.Prompting.FileMentions.Expand(laneMessage, root);
             laneMessage = mentions.LaneMessage;
             foreach (var m in mentions.Mentions) Console.Error.WriteLine($"[@] attached {m.RelativePath}{(m.IsDirectory ? "/" : "")}");
             foreach (var note in mentions.Notes) Console.Error.WriteLine($"[@] {note}");
@@ -212,7 +409,7 @@ public sealed class TurnRunner
         // The settings rules plus the repository's own (deny always; allow once approved), under the chosen mode.
         var policy = Services is null
             ? SwarmCore.Coding.Permissions.CodingPermissionPolicy.From(PermissionMode, PermissionRules)
-            : await SwarmCode.Hosting.SwarmCodePermissions.PolicyAsync(PermissionMode, Services, PermissionRules, RepositoryRoot).ConfigureAwait(false);
+            : await SwarmCodePermissions.PolicyAsync(PermissionMode, Services, PermissionRules, root).ConfigureAwait(false);
 
         var planTurn = PlanMode;
         var compactFirst = CompactNextTurn;
@@ -220,7 +417,9 @@ public sealed class TurnRunner
         PlanAwaitingApproval = false;
         var request = SwarmCode.Hosting.SwarmCodeTurnPolicy.Apply(new CodingTurnRequest
         {
+            LocalInferenceOnly = localInferenceOnly,
             ConversationId = conversationId,
+            Workspace = workspace,
             UserMessage = laneMessage,
             // Hook context and @file contents travel with the lane message; the person's authenticated words stay the typed text.
             AuthenticatedOriginalUserMessage = goalId is not null || laneMessage != message ? message : null,
@@ -239,8 +438,8 @@ public sealed class TurnRunner
                 : null,
         }, policy, "swarmcode-cli");
 
-        var memoryTurn = MemoryTurns?.Create(conversationId, temporary, goalId is null ? message : null, Guid.NewGuid().ToString("N"));
-        var checkpoint = await BeginCheckpointAsync(conversationId, ct).ConfigureAwait(false);
+        var memoryTurn = MemoryTurns?.Create(conversationId, temporary || localInferenceOnly, goalId is null ? message : null, Guid.NewGuid().ToString("N"));
+        TurnCheckpoint? checkpoint = null;
         long? revision = null;
         var reassessModel = true;
         var agentTurn = Agents?.BeginExternalTurn(conversationId);
@@ -249,16 +448,23 @@ public sealed class TurnRunner
             ? finalGoal.Status == ContinualObjectiveStatus.Completed : _renderer.Outcome == TurnOutcome.Completed;
         try
         {
-            if (Decisions is not null && Sessions is not null && RepositoryRoot is not null)
+            await ReadSelectedWorkspaceAsync(conversationId, ct).ConfigureAwait(false);
+            checkpoint = await BeginCheckpointAsync(conversationId, root, ct).ConfigureAwait(false);
+            if (Decisions is not null && Sessions is not null && root is not null)
             {
-                await Sessions.EnsureAsync(conversationId, RepositoryRoot, ct).ConfigureAwait(false);
                 if (explicitLane && lane is not null && _orchestrator.ResolveLane(lane) is { } selected)
-                    await Sessions.SetUserLaneAsync(conversationId, selected.Name, selected.Model, ct).ConfigureAwait(false);
+                {
+                    await Sessions.SetUserLaneAsync(conversationId, selected.Name, ModelOverride ?? selected.Model, ct).ConfigureAwait(false);
+                    LastSelectionConsumed = true;
+                }
+                await ReadSelectedWorkspaceAsync(conversationId, ct).ConfigureAwait(false);
                 var selection = await Decisions.PrepareAsync(conversationId, message, lane, ModelOverride, _orchestrator.Lanes, goalId is not null, ct).ConfigureAwait(false);
                 request = request with { LaneName = selection.Lane, ModelOverride = selection.Model };
                 revision = selection.Revision;
                 if (selection.Notice is { } notice) Console.Error.WriteLine(notice);
             }
+            await ReadSelectedWorkspaceAsync(conversationId, ct).ConfigureAwait(false);
+            LastSelectionConsumed = true;
             var stream = _orchestrator.RunAsync(request, ct);
             if (goalStart || goalId is not null)
             {
@@ -301,7 +507,7 @@ public sealed class TurnRunner
         finally
         {
             if (Services is not null)
-                foreach (var warning in await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.AfterTurnAsync(Services, conversationId,
+                foreach (var warning in await RunStopHooksAsync(conversationId, workspace,
                              CompletedSuccessfully(), ct.IsCancellationRequested, _renderer.Outcome == TurnOutcome.Errored ? "turn failed" : null).ConfigureAwait(false))
                     Console.Error.WriteLine($"[hooks] {warning}");
             if (checkpoint is not null) await CompleteCheckpointAsync(conversationId, checkpoint).ConfigureAwait(false);
@@ -325,12 +531,22 @@ public sealed class TurnRunner
         return _renderer.Outcome == TurnOutcome.None ? TurnOutcome.Errored : _renderer.Outcome;
     }
 
-    private async Task<SwarmCore.Coding.Checkpoints.TurnCheckpoint?> BeginCheckpointAsync(string conversationId, CancellationToken ct)
+    private async Task<IReadOnlyList<string>> RunStopHooksAsync(string id, CodingWorkspace? workspace, bool completed, bool cancelled, string? error)
     {
-        if (Checkpoints is null || RepositoryRoot is null) return null;
         try
         {
-            var start = await Checkpoints.BeginAsync(RepositoryRoot, conversationId, ct).ConfigureAwait(false);
+            await ReadSelectedWorkspaceAsync(id).ConfigureAwait(false);
+            return await SwarmCodeTurnHooks.AfterTurnAsync(Services!, id, completed, cancelled, error, workspace).ConfigureAwait(false);
+        }
+        catch (TaskWorktreeUnavailableException ex) { return [ex.Message]; }
+    }
+
+    private async Task<TurnCheckpoint?> BeginCheckpointAsync(string conversationId, string? root, CancellationToken ct)
+    {
+        if (Checkpoints is null || root is null) return null;
+        try
+        {
+            var start = await Checkpoints.BeginAsync(root, conversationId, ct).ConfigureAwait(false);
             if (start.Checkpoint is null && !start.NotARepository && start.UnavailableReason is { } reason && reason != _checkpointNotice)
             {
                 _checkpointNotice = reason;
@@ -341,16 +557,18 @@ public sealed class TurnRunner
         catch (Exception) { return null; } // never blocks the turn
     }
 
-    private async Task CompleteCheckpointAsync(string conversationId, SwarmCore.Coding.Checkpoints.TurnCheckpoint checkpoint)
+    private async Task CompleteCheckpointAsync(string conversationId, TurnCheckpoint checkpoint)
     {
         try
         {
+            await ReadSelectedWorkspaceAsync(conversationId).ConfigureAwait(false);
             var record = await Checkpoints!.CompleteAsync(checkpoint, CancellationToken.None).ConfigureAwait(false);
             if (record.UnavailableReason is { } reason) { Console.Error.WriteLine($"[undo] This turn cannot be undone: {reason}"); return; }
             if (record.Changes.Count == 0) return;
             _turnChanges.Add((conversationId, record));
             Console.Error.WriteLine($"[{(record.Changes.Count == 1 ? "1 file" : $"{record.Changes.Count} files")} changed · /undo reverts them]");
         }
+        catch (TaskWorktreeUnavailableException ex) { Console.Error.WriteLine($"[undo] {ex.Message}"); }
         catch (Exception) { /* the turn's outcome stands; it just has no undo */ }
     }
 }

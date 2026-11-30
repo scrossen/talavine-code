@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using SwarmCore.Agent.Communication;
+using SwarmCore.Coding.Files;
 
 namespace SwarmCode.App.Components.Chat;
 
@@ -25,8 +26,10 @@ public sealed class GoalInboxDraft
     public string? PendingSourceText { get; private set; }
     private string _capturedDraft = "";
     private bool _earlierOutcomeUnconfirmed;
+    private SessionComposerDraftStore.Send? _composerSend;
+    internal bool OwnsComposerSend(SessionComposerDraftStore.Send? send) => send is not null && ReferenceEquals(send, _composerSend);
 
-    public Task<GoalInboxMessage?> SubmitAsync(IGoalMailbox mailbox, Guid goalId)
+    public Task<GoalInboxMessage?> SubmitAsync(IGoalMailbox mailbox, Guid goalId, SessionComposerDraftStore.Send? composerSend = null)
     {
         if (IsSending) return Task.FromResult<GoalInboxMessage?>(null);
         var body = string.IsNullOrWhiteSpace(Text) && Attachments.Count > 0 ? GoalMessaging.AttachmentOnlyText : Text.Trim();
@@ -52,7 +55,10 @@ public sealed class GoalInboxDraft
             PendingGoalId = goalId;
             PendingSourceText = SourceText;
             _capturedDraft = Text;
+            _composerSend = composerSend;
+            _composerSend?.KeepPending();
         }
+        if (!ReferenceEquals(composerSend, _composerSend)) composerSend?.Complete(false);
         return RetryAsync(mailbox);
     }
 
@@ -64,6 +70,8 @@ public sealed class GoalInboxDraft
         {
             var saved = await Task.Run(() => mailbox.SendAsync(target, command));
             Saved = saved;
+            _composerSend?.Complete(true); // retirement belongs to this captured command, not its current page
+            _composerSend = null;
             if (Text == _capturedDraft && Kind == command.Kind && Attachments.SequenceEqual(command.Attachments ?? [])
                 && SourceAttachmentIds.SequenceEqual(PendingSourceAttachmentIds)) Text = "";
             if (Attachments.SequenceEqual(command.Attachments ?? [])) Attachments = [];
@@ -78,6 +86,8 @@ public sealed class GoalInboxDraft
                 Error = "This attempt was rejected, but an earlier delivery is still unconfirmed. The exact pending message is kept; retry it to reconcile its saved receipt before sending changes.";
                 return null;
             }
+            _composerSend?.Complete(false);
+            _composerSend = null;
             Error = "The message was not admitted. Use fewer regular, unchanged files, check Settings → Attachments, then send again. Your text and files were kept.";
             Pending = null; PendingGoalId = null; PendingSourceText = null; PendingSourceAttachmentIds = [];
             return null;
@@ -92,38 +102,3 @@ public sealed class GoalInboxDraft
     }
 }
 
-public sealed record GoalMention(GoalContact? Contact, string Text, string? Error = null);
-
-/// <summary>Resolve trusted contact IDs before the existing provider-prefix parser can change selection.</summary>
-public static class GoalMessageRouting
-{
-    public static GoalMention Resolve(string text, IReadOnlyList<GoalContact> contacts, IEnumerable<string> lanes, bool hasAttachments = false)
-    {
-        if (!text.StartsWith('@')) return new(null, text);
-        string name, rest;
-        var explicitGoal = text.StartsWith("@goal:", StringComparison.OrdinalIgnoreCase);
-        var value = text[(explicitGoal ? 6 : 1)..];
-        if (value.StartsWith('"'))
-        {
-            var close = value.IndexOf('"', 1);
-            if (close < 0) return new(null, text, "Close the quoted goal name before sending.");
-            name = value[1..close]; rest = value[(close + 1)..].Trim();
-        }
-        else
-        {
-            var split = value.IndexOfAny([' ', '\t', '\n', '\r']);
-            name = split < 0 ? value : value[..split]; rest = split < 0 ? "" : value[(split + 1)..].Trim();
-        }
-        var matches = contacts.Where(c => string.Equals(c.Handle, name, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)).DistinctBy(c => c.GoalId).ToArray();
-        var lane = !explicitGoal && lanes.Any(l => string.Equals(l, name, StringComparison.OrdinalIgnoreCase));
-        if (matches.Length > 1 || matches.Length > 0 && lane)
-            return new(null, text, "That name has more than one recipient. Choose the goal in Agent inbox, or use @goal:handle to distinguish it from a provider.");
-        if (matches.Length == 1)
-            return matches[0].IsClosed
-                ? new(null, text, "This goal is closed. Its history remains in Agent inbox. Start another goal to continue; your draft was kept.")
-                : rest.Length == 0 && !hasAttachments ? new(null, text, "Add a message after the goal name.") : new(matches[0], rest.Length == 0 ? GoalMessaging.AttachmentOnlyText : rest);
-        if (lane) return new(null, text); // Existing @lane handling retains its behavior.
-        return new(null, text, "No goal or provider matches that name. Choose a recipient in Agent inbox or use /lanes.");
-    }
-}

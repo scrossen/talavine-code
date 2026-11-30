@@ -7,6 +7,18 @@ namespace SwarmCore.Coding.Tests;
 public sealed class CodingGoalAcceptancePolicyTests
 {
     [Fact]
+    public async Task Repeated_current_bodies_reach_the_auditor_without_losing_any_call()
+    {
+        var body = new string('x', 90_000);
+        var receipts = Enumerable.Range(0, 4).Select(i => Receipt(3, "read-" + i, body)).ToArray();
+        var auditor = new Auditor();
+        var original = Request(receipts);
+        var result = await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, original);
+        Assert.Equal(ContinualAcceptanceOutcome.Delivered, result.Outcome);
+        Assert.Equal(receipts, Assert.Single(auditor.Requests).Receipts);
+        Assert.Same(original.Objective, auditor.Requests[0].Objective);
+    }
+    [Fact]
     public async Task Successful_execution_metadata_preserves_inline_output_without_demanding_physical_resource_readback()
     {
         var metadata = Receipt(3, "reply", "The exact host acknowledgement was saved.", ContinualSideEffectClass.ExecutionMetadata);
@@ -97,6 +109,7 @@ public sealed class CodingGoalAcceptancePolicyTests
         Assert.Same(original.FinalOutput, projected.FinalOutput);
         Assert.True(projected.HasPossibleSideEffects);
         Assert.True(projected.UseHostReceiptResolutions);
+        Assert.True(projected.UseProviderInvocationBudget);
         Assert.InRange(projected.HostPriorOutcomeSummary!.Length, 1, 2_000);
         Assert.Contains("\"PriorReceiptCount\":783", projected.HostPriorOutcomeSummary);
         Assert.Contains("not proof", projected.HostPriorOutcomeSummary);
@@ -252,5 +265,95 @@ public sealed class CodingGoalAcceptancePolicyTests
         Assert.Equal("The complete poem.", projected.FinalOutput);
         Assert.Empty(projected.Receipts);
         Assert.Null(projected.HostPriorOutcomeSummary);
+    }
+
+    private static ContinualAcceptanceRequest PendingCandidate(IReadOnlyList<ContinualToolReceipt>? receipts = null)
+    {
+        var request = Request(receipts ?? [Receipt(1, "old-write", "Already saved", ContinualSideEffectClass.WritesLocal),
+            Receipt(3, "candidate-read", "Complete exact proof of the saved result")]);
+        var objective = request.Objective! with { LastOutput = request.FinalOutput, VerificationCandidatePending = true };
+        var candidate = ContinualVerificationCandidatePolicy.Create(objective, request.FinalOutput, Now.AddSeconds(1));
+        return request with { Objective = objective with { AttemptCount = 5, VerificationCandidate = candidate } };
+    }
+
+    [Fact]
+    public async Task Verification_only_claims_audit_the_exact_saved_execution_attempt_without_replaying_business_work()
+    {
+        var request = PendingCandidate();
+        var before = JsonSerializer.Serialize(request.Objective);
+        var auditor = new Auditor();
+        var result = await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, request);
+        Assert.Equal(ContinualAcceptanceOutcome.Delivered, result.Outcome);
+        var audited = Assert.Single(auditor.Requests);
+        Assert.Equal(3, Assert.Single(audited.Receipts).Attempt);
+        Assert.Equal("candidate-read", audited.Receipts.Single().ToolCallId);
+        Assert.Equal("Complete exact proof of the saved result", audited.Receipts.Single().Result);
+        Assert.Same(request.Objective, audited.Objective);
+        Assert.Equal(5, audited.Objective!.AttemptCount);
+        Assert.True(audited.HasPossibleSideEffects);
+        Assert.Equal(before, JsonSerializer.Serialize(request.Objective));
+    }
+
+    [Theory]
+    [InlineData("output")]
+    [InlineData("authority")]
+    [InlineData("future-attempt")]
+    [InlineData("late-read")]
+    [InlineData("missing-completion")]
+    [InlineData("later-effect")]
+    [InlineData("provenance")]
+    public async Task A_saved_candidate_cannot_borrow_receipts_after_output_authority_or_chronology_drift(string change)
+    {
+        var request = PendingCandidate(); var objective = request.Objective!;
+        if (change == "output") request = request with { FinalOutput = "A different report" };
+        if (change == "authority") objective = objective with { ObjectiveText = "A different task" };
+        if (change == "future-attempt") objective = objective with { VerificationCandidate = objective.VerificationCandidate! with { ExecutionAttempt = 6 } };
+        if (change == "provenance") objective = objective with { VerificationCandidate = objective.VerificationCandidate! with { Provenance = "terminal-recovery" } };
+        if (change is "late-read" or "missing-completion") objective = objective with
+        {
+            Receipts = objective.Receipts.Select(r => r.Attempt != 3 ? r : r with
+            { CompletedAtUtc = change == "missing-completion" ? null : Now.AddMinutes(1) }).ToArray(),
+        };
+        if (change == "later-effect") objective = objective with { Receipts = [.. objective.Receipts,
+            Receipt(4, "later-write", "A newer task-resource mutation", ContinualSideEffectClass.WritesLocal)] };
+        request = request with { Objective = objective, Receipts = objective.Receipts };
+        var auditor = new Auditor();
+        var result = await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, request);
+        Assert.Equal(ContinualAcceptanceOutcome.VerificationUnavailable, result.Outcome);
+        Assert.True(result.EvaluationUnavailable);
+        Assert.Empty(auditor.Requests);
+    }
+
+    [Fact]
+    public async Task Legacy_pending_output_without_a_checkpoint_requests_new_focused_proof_instead_of_selecting_latest_old_receipts()
+    {
+        var request = PendingCandidate();
+        request = request with { Objective = request.Objective! with { VerificationCandidate = null } };
+        var auditor = new Auditor();
+        var result = await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, request);
+        Assert.Equal(ContinualAcceptanceOutcome.Retry, result.Outcome);
+        Assert.Contains("fresh readback", result.Reason);
+        Assert.Empty(auditor.Requests);
+    }
+
+    [Fact]
+    public async Task A_nonpending_checkpoint_does_not_select_an_older_execution_attempt()
+    {
+        var request = PendingCandidate();
+        request = request with { Objective = request.Objective! with { VerificationCandidatePending = false } };
+        var auditor = new Auditor();
+        Assert.Equal(ContinualAcceptanceOutcome.Retry, (await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, request)).Outcome);
+        Assert.Empty(auditor.Requests);
+    }
+
+    [Fact]
+    public async Task Checkpoint_selection_keeps_the_whole_retained_history_uncertainty_fence()
+    {
+        var request = PendingCandidate([Receipt(1, "old-unknown", "Uncertain external outcome", ContinualSideEffectClass.ExternalSend, true),
+            Receipt(3, "candidate-read", "Complete current proof")]);
+        var auditor = new Auditor();
+        var result = await CodingGoalAcceptancePolicy.EvaluateAsync(auditor, request);
+        Assert.Equal(ContinualAcceptanceOutcome.VerificationUnavailable, result.Outcome);
+        Assert.Empty(auditor.Requests);
     }
 }

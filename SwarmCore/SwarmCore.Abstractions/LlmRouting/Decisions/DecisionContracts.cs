@@ -50,7 +50,7 @@ public static class ModelSelectionPolicy
     public static bool ShouldAssess(SessionModelSelection state) => !state.UserSelected && state.Origin != ModelSelectionOrigin.User
         && (!state.InitialAssessmentComplete || state.Reassessment != ModelReassessment.None);
 
-    public static SessionModelSelection UserChoice(SessionModelSelection state, string route, string model)
+    public static SessionModelSelection UserChoice(SessionModelSelection state, string route, string? model)
         => state with { Revision = state.Revision + 1, Origin = ModelSelectionOrigin.User, UserSelected = true, Route = route, Model = model,
             InitialAssessmentComplete = true, Reassessment = ModelReassessment.None, DelegationClass = null };
 

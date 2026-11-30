@@ -57,7 +57,9 @@ public sealed class MyAppsService(AppState state, CodingAppLibraryStore library,
             throw new InvalidOperationException("Finish or stop the current chat and its agents before switching to another app. Your project has been kept.");
     }
 
-    public CodingPermissionDecision RunPermission()
+    public CodingPermissionDecision RunPermission() => RunPermission(state);
+
+    internal static CodingPermissionDecision RunPermission(AppState state)
     {
         var rules = state.UserSettings.ReadPermissionRules();
         var policy = CodingPermissionPolicy.From(state.Preferences.Current.Mode, rules);

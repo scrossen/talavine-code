@@ -89,4 +89,69 @@ public sealed class GeminiCliNativeLaneRunnerTests
         Assert.Contains("401", state.Error);
         Assert.Equal(SwarmCore.Abstractions.LlmRouting.LlmFailureCategory.AuthInvalid, state.FailureCategory);
     }
+
+    [Fact]
+    public void Antigravity_start_info_uses_stream_json_stdin_and_conversation_resume()
+    {
+        var agy = Path.Combine(Path.GetTempPath(), "agy.exe");
+        var freshPsi = GeminiCliNativeLaneRunner.BuildStartInfo(agy, Turn("gemini-cli:gemini-4-neon-high"), null, "ignored", new NativeAgentOptions());
+        var freshArgs = freshPsi.ArgumentList.ToList();
+        Assert.Equal("stream-json", freshArgs[freshArgs.IndexOf("--input-format") + 1]);
+        Assert.Equal("stream-json", freshArgs[freshArgs.IndexOf("--output-format") + 1]);
+        Assert.Contains("--dangerously-skip-permissions", freshArgs);
+        Assert.Contains("--disable-slash-commands", freshArgs);
+        Assert.Equal("gemini-4-neon-high", freshArgs[freshArgs.IndexOf("--model") + 1]);
+        Assert.DoesNotContain("--session-id", freshArgs);
+        Assert.DoesNotContain("--conversation", freshArgs);
+        Assert.False(freshPsi.Environment.ContainsKey(GeminiCliNativeLaneRunner.SystemSettingsVariable));
+
+        var aliasArgs = GeminiCliNativeLaneRunner.BuildStartInfo(agy, Turn("gemini-cli:pro"), "conv-42", null, new NativeAgentOptions()).ArgumentList.ToList();
+        Assert.DoesNotContain("--model", aliasArgs);
+        Assert.Equal("conv-42", aliasArgs[aliasArgs.IndexOf("--conversation") + 1]);
+    }
+
+    [Fact]
+    public void Antigravity_stream_json_events_become_turn_events_and_capture_conversation_id()
+    {
+        string[] lines =
+        [
+            """{"event":"init","conversation_id":"agy-conv-1","init":{"model":"gemini-3.8-flash-low","cwd":"C:\\repo"}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":0,"state":"DONE","step_type":"user_input"}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Checking file."}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"write_to_file","tool_info":{"name":"write_to_file","parameters":{"Path":"a.txt"}}}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_to_file","tool_info":{"name":"write_to_file","parameters":{"Path":"a.txt"},"output":"wrote a.txt"}}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"}}}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"error":{"type":"EXEC","message":"exit 1"}}}}""",
+            """{"event":"step_update","step_update":{"conversation_id":"agy-conv-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"All done."}}""",
+            """{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"All done.","usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":30}}}""",
+        ];
+
+        var channel = Channel.CreateUnbounded<TurnEvent>();
+        var transcript = new List<ChatMessage>();
+        var state = new GeminiCliNativeLaneRunner.ParseState();
+        foreach (var line in lines)
+            GeminiCliNativeLaneRunner.HandleAgyEvent((JsonObject)JsonNode.Parse(line)!, "t", channel.Writer, transcript, state);
+        channel.Writer.Complete();
+
+        var events = new List<TurnEvent>();
+        while (channel.Reader.TryRead(out var e)) events.Add(e);
+
+        Assert.True(state.TurnCompleted);
+        Assert.True(state.SawInit);
+        Assert.True(state.SawUserInput);
+        Assert.Null(state.Error);
+        Assert.Equal("agy-conv-1", state.ConversationId);
+        Assert.Equal("gemini-3.8-flash-low", state.Model);
+        Assert.Equal(["write_to_file", "run_command"], events.OfType<ToolCallStarted>().Select(s => s.ToolName));
+        var completed = events.OfType<ToolCallCompleted>().ToList();
+        Assert.False(completed[0].IsError);
+        Assert.Equal("wrote a.txt", completed[0].Result);
+        Assert.True(completed[1].IsError);
+        Assert.Equal("exit 1", completed[1].Result);
+        var usage = Assert.Single(events.OfType<TurnUsageReported>());
+        Assert.Equal(100, usage.InputTokens);
+        Assert.Equal(20, usage.OutputTokens);
+        Assert.Equal("All done.", NativeLaneSupport.LastAssistantText(transcript));
+        Assert.All(GeminiCliNativeLaneRunner.MutatingToolNames, n => Assert.Contains(n, CodingTurnOrchestrator.MutatingToolIds));
+    }
 }

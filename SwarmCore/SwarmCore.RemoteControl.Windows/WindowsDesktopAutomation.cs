@@ -49,7 +49,7 @@ public sealed partial class WindowsDesktopAutomation : IDesktopAutomation, IDisp
     public TimeSpan? GetUserIdleTime()
     {
         ThrowIfDisposed();
-        EnsureInputMonitor();
+        // An idle read must not launch an independently timed-out hook startup. Admitted input starts the monitor.
         return UserInputMonitor.UserIdleTime() ?? UserActivity.UserIdleTime();
     }
 

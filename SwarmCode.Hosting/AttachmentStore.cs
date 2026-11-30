@@ -4,7 +4,7 @@ using SwarmCore.Coding.Files;
 namespace SwarmCode.Hosting;
 
 /// <summary>Imports immutable copies; never modifies the user's original file.</summary>
-public sealed class AttachmentStore(SwarmCodeDataPaths paths, CodingAttachmentOptions? limits = null)
+public sealed partial class AttachmentStore(SwarmCodeDataPaths paths, CodingAttachmentOptions? limits = null) : SwarmCore.Coding.Routing.ICodingTestReportArtifacts
 {
     /// <summary>Remove every imported copy for a deleted session. Best effort; returns false when something is still locked.</summary>
     public bool DeleteConversation(string conversationId)

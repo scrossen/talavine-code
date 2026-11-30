@@ -114,8 +114,14 @@ public sealed class DefaultServiceHttpClient : IServiceHttpClient
                 // Chunked or mislabelled bodies are only found to be too large while reading.
                 return TooLarge(status);
             }
+            var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            return new ServiceHttpResponse(status, body, resp.IsSuccessStatusCode);
+            return new ServiceHttpResponse(status, body, resp.IsSuccessStatusCode)
+            {
+                ByteCount = bytes.LongLength,
+                BodySha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)),
+                ContentType = resp.Content.Headers.ContentType?.MediaType,
+            };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

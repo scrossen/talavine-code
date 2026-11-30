@@ -59,8 +59,19 @@ internal static class OwnHostToolReceipts
 
     private static JsonObject? ParseObject(string json)
     {
+        // A JsonObject may reject exact duplicate member names with ArgumentException; that input is not a readable call shape.
         try { return JsonNode.Parse(json) as JsonObject; }
-        catch (JsonException) { return null; }
+        catch (Exception ex) when (ex is JsonException or ArgumentException) { return null; }
+    }
+
+    /// <summary>
+    /// The arguments the bridge handed the tool, in the transport's own call shape: the relay nests them under
+    /// <c>arguments</c>; the Claude bridge and the in-process engine record them as the input itself.
+    /// </summary>
+    public static JsonObject? Arguments(string? inputJson, Transport transport)
+    {
+        if (inputJson is null || ParseObject(inputJson) is not { } input) return null;
+        return transport.Encoding == ResultEncoding.McpResult ? input["arguments"] as JsonObject : input;
     }
 
     /// <summary>Extracts the bridge's own text from the stored result in the transport's encoding.</summary>

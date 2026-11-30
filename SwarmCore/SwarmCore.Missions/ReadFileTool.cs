@@ -15,7 +15,7 @@ public sealed class ReadFileTool
         [Description("File path. Relative paths use the worker workspace; a user-authorized objective may name an absolute path.")]
         public required string Path { get; set; }
 
-        [Description("Optional max number of bytes to read. Defaults to 256 KB to keep tool results reasonable.")]
+        [Description("Optional max number of bytes to read. Defaults to 256 KB; clamped to 4–16777216 bytes (16 MB) to support text encoding detection and bound tool results.")]
         public int? MaxBytes { get; set; }
     }
 
@@ -53,8 +53,7 @@ public sealed class ReadFileTool
             {
                 throw new FileNotFoundException($"File not found: {input.Path}");
             }
-            var limit = input.MaxBytes ?? 256 * 1024;
-            if (limit < 4 || limit > 16 * 1024 * 1024) throw new ArgumentOutOfRangeException(nameof(input.MaxBytes), "MaxBytes must be between 4 bytes and 16 MB.");
+            var limit = Math.Clamp(input.MaxBytes ?? 256 * 1024, 4, 16 * 1024 * 1024);
             await using var stream = new FileStream(abs, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous);
             var length = stream.Length;
             var sha256 = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(stream, ct));

@@ -214,6 +214,59 @@ public sealed class IsolationAndPermissionModeTests : TempDirTest
         Assert.Equal(Path.GetFullPath(repo), engine[1].WorkspaceRoot, ignoreCase: true);
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("replaced")]
+    [InlineData("deleted")]
+    [InlineData("deleted during native ownership wait")]
+    public async Task Bound_workspace_rules_cannot_start_a_lane_after_checkout_or_catalog_authority_changes(string change)
+    {
+        var main = Directory.CreateDirectory(Path.Combine(Tmp, "repo")).FullName;
+        var checkout = Directory.CreateDirectory(Path.Combine(Tmp, "isolated")).FullName;
+        var engine = new List<AgentTurnRequest>();
+        var native = new List<NativeLaneTurn>();
+        using var provider = Services(engine, native);
+        var catalog = provider.GetRequiredService<WorkspaceSessionCatalog>();
+        var task = await catalog.CreateAsync(main, workingRoot: checkout);
+        var resolver = provider.GetRequiredService<ICodingWorkspaceResolver>();
+        var waiting = change == "deleted during native ownership wait";
+        var request = await SwarmCodePermissions.BindTaskTurnAsync(new() { ConversationId = task.Id, UserMessage = "Inspect the project.",
+            CommunicationScope = AgentCommunicationScope.UserRequested("test"), AllowNativeLanes = true,
+            LaneName = waiting ? NativeLane.Name : ApiLane.Name }, CodingPermissionMode.Auto, provider, resolver, null, task, default);
+        var gate = waiting ? await AgentConversationExecutionGate.Shared.AcquireAsync(task.Id) : null;
+        if (change == "deleted") await catalog.DeleteAsync(task.Id);
+        else if (!waiting)
+        {
+            Directory.Move(checkout, Path.Combine(Tmp, "previous"));
+            if (change == "replaced") Directory.CreateDirectory(checkout);
+        }
+        string? reason = null;
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await using var events = provider.GetRequiredService<ICodingTurnOrchestrator>().RunAsync(request, deadline.Token).GetAsyncEnumerator();
+            while (await events.MoveNextAsync())
+            {
+                var e = events.Current;
+                if (gate is not null && e is CodingTurnProgress { Phase: "working" })
+                {
+                    var pending = events.MoveNextAsync().AsTask();
+                    Assert.False(pending.IsCompleted);
+                    await catalog.DeleteAsync(task.Id);
+                    await gate.DisposeAsync();
+                    gate = null;
+                    Assert.True(await pending);
+                    e = events.Current;
+                }
+                if (e is TurnErrored error) reason = error.Message;
+            }
+        }
+        finally { if (gate is not null) await gate.DisposeAsync(); }
+        Assert.False(string.IsNullOrWhiteSpace(reason));
+        Assert.Empty(engine);
+        Assert.Empty(native);
+    }
+
     [Fact]
     public async Task Ask_risky_escalates_risky_tools_through_the_guard_while_the_turn_runs_and_drops_native_lanes()
     {

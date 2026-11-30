@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.Agent.ToolUseEngine;
 
@@ -10,7 +11,13 @@ namespace SwarmCore.Agent.ToolUseEngine;
 public abstract record AgentChatEvent;
 
 public sealed record UsageReportedEvent(string Provider, string Model, long InputTokens, long OutputTokens,
-    long CachedInputTokens = 0) : AgentChatEvent;
+    long CachedInputTokens = 0) : AgentChatEvent
+{
+    public bool Estimated { get; init; }
+    public static UsageReportedEvent FromResponse(ChatToolUseResponse response, ChatUsage usage)
+        => new(response.Provider, response.ReportedModel ?? $"configured:{response.Model}", Math.Max(0, usage.InputTokens),
+            Math.Max(0, usage.OutputTokens), Math.Max(0, usage.CachedInputTokens)) { Estimated = usage.Estimated };
+}
 
 /// <summary>
 /// The user's incoming message has been appended to the transcript. Emitted
@@ -59,10 +66,14 @@ public sealed record ToolCallCompletedEvent(
     public bool WasDispatched { get; init; } = true;
     public SwarmCore.Agent.Catalog.ToolDispatchPlan? DispatchPlan { get; init; }
     public bool LocalProcessCompleted { get; init; }
+    public bool WorkspaceChangeObserved { get; init; }
+    public bool PermissionDeniedByUser { get; init; }
 }
 
 /// <summary>An accepted user update was appended at a safe engine boundary.</summary>
 public sealed record SteeringAppliedEvent(string SteeringId) : AgentChatEvent;
+public sealed record RouteSwitchBoundaryEvent(SwarmCore.Agent.Runtime.RouteSwitchReceipt Receipt) : AgentChatEvent;
+public sealed record RouteContinuationHeldEvent(string Reason) : AgentChatEvent;
 
 /// <summary>
 /// The agent chose to end its turn. <see cref="FinalText"/> is the last

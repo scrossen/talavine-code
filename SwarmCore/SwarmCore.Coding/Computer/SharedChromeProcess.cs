@@ -11,6 +11,16 @@ internal static class SharedChromeProcess
     private sealed record Connection(int Pid, long StartedUtcTicks, string Executable, string Endpoint);
 
     public static string GetEndpoint(CodingComputerOptions options, CancellationToken ct)
+        => GetEndpoint(options, ct,
+            () => OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()
+                ? ManagedChromeExecutable.Find(options.BrowserProfileDirectory, ct) : FindChrome(),
+            Process.Start, executable => !(OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+                || ManagedChromeExecutable.HasSeparateAppIdentity(executable));
+
+    // Keep launch selection injectable for controlled process tests without opening a real profile.
+    internal static string GetEndpoint(CodingComputerOptions options, CancellationToken ct,
+        Func<string> findExecutable, Func<ProcessStartInfo, Process?> startProcess,
+        Func<string, bool>? canReuseExecutable = null)
     {
         var profile = Path.GetFullPath(options.BrowserProfileDirectory);
         Directory.CreateDirectory(profile);
@@ -35,6 +45,10 @@ internal static class SharedChromeProcess
                         if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == connection.StartedUtcTicks
                             && string.Equals(process.MainModule?.FileName, connection.Executable, StringComparison.OrdinalIgnoreCase))
                         {
+                            // Old managed sessions launched the personal Chrome app. Keeping one
+                            // alive can make Launch Services send ordinary links to its test profile.
+                            if (canReuseExecutable?.Invoke(connection.Executable) == false)
+                                throw new IOException("An older Talavine automation window is still using Google Chrome. Close that automation window and retry. Your personal Chrome can stay open.");
                             ChromeComputerSession.ValidateEndpoint(connection.Endpoint);
                             return connection.Endpoint;
                         }
@@ -42,21 +56,21 @@ internal static class SharedChromeProcess
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or JsonException) { }
             }
-            var executable = FindChrome();
+            var executable = findExecutable();
             var activePortFile = Path.Combine(profile, "DevToolsActivePort");
             var oldPortWrite = File.Exists(activePortFile) ? File.GetLastWriteTimeUtc(activePortFile) : DateTime.MinValue;
             var start = new ProcessStartInfo(executable) { UseShellExecute = false };
             foreach (var arg in new[] { "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", "--new-window" }) start.ArgumentList.Add(arg);
             if (options.Headless) start.ArgumentList.Add("--headless=new");
             start.ArgumentList.Add("about:blank");
-            using var launched = Process.Start(start) ?? throw new InvalidOperationException("Chrome could not start.");
+            using var launched = startProcess(start) ?? throw new InvalidOperationException("Chrome could not start.");
             try
             {
             var deadline = Stopwatch.StartNew();
             while (deadline.Elapsed < TimeSpan.FromSeconds(20))
             {
                 ct.ThrowIfCancellationRequested();
-                if (launched.HasExited) throw new InvalidOperationException("Chrome profile is already open without a Talavine Code connection. Close that profile or configure its loopback CDP endpoint in Settings.");
+                if (launched.HasExited) throw new InvalidOperationException($"Chrome exited before exposing a fresh debugging connection (exit code {launched.ExitCode}).");
                 if (File.Exists(activePortFile) && File.GetLastWriteTimeUtc(activePortFile) != oldPortWrite)
                 {
                     try
@@ -65,7 +79,12 @@ internal static class SharedChromeProcess
                         if (int.TryParse(first, out var port) && port is > 0 and <= 65535)
                         {
                             var endpoint = "http://127.0.0.1:" + port;
-                            var connection = new Connection(launched.Id, launched.StartTime.ToUniversalTime().Ticks, executable, endpoint);
+                            // The launcher path may be an alias for the running image. Record the
+                            // observed identity; later reuse still checks PID, start time and path exactly.
+                            var processExecutable = launched.MainModule?.FileName;
+                            if (string.IsNullOrWhiteSpace(processExecutable))
+                                throw new InvalidOperationException("Chrome's running executable could not be identified.");
+                            var connection = new Connection(launched.Id, launched.StartTime.ToUniversalTime().Ticks, processExecutable, endpoint);
                             var temp = marker + ".tmp";
                             File.WriteAllText(temp, JsonSerializer.Serialize(connection));
                             File.Move(temp, marker, overwrite: true);

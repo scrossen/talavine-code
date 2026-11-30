@@ -1,0 +1,44 @@
+.context-inspector {
+    display: grid;
+    justify-items: start;
+    gap: .35rem;
+    margin-block-end: .45rem;
+    color: var(--chat-text, var(--sc-text, inherit));
+    overflow-wrap: anywhere;
+}
+
+.context-inspector__body {
+    inline-size: 100%;
+    box-sizing: border-box;
+    max-block-size: min(15rem, 32vh);
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: 1px solid var(--sc-border, var(--chat-border, currentColor));
+    border-radius: var(--sc-radius, .4rem);
+    padding: .55rem .7rem;
+    font-size: .88em;
+}
+
+.context-inspector__body section + section {
+    border-block-start: 1px solid var(--sc-border, var(--chat-border, currentColor));
+    margin-block-start: .6rem;
+    padding-block-start: .6rem;
+}
+
+.context-inspector h3 {
+    color: inherit;
+    font-size: 1em;
+    margin: 0 0 .3rem;
+}
+
+.context-inspector p,
+.context-inspector li,
+.context-inspector details { margin-block: .2rem; }
+
+.context-inspector ul,
+.context-inspector ol { margin-block: .25rem; padding-inline-start: 1.3rem; }
+
+.context-inspector summary,
+.context-inspector label { cursor: pointer; }
+
+.context-inspector__metadata { display: block; color: var(--chat-muted, var(--sc-muted, inherit)); }

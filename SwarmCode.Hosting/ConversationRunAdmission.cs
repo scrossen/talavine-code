@@ -1,7 +1,7 @@
 namespace SwarmCode.Hosting;
 
 /// <summary>Process-local restart admission. Existing turns finish; an idle restart excludes new turns atomically.</summary>
-public sealed class ConversationRunAdmission
+public sealed class ConversationRunAdmission(SwarmCore.Coding.RuntimeWorkAdmission? work = null)
 {
     public static ConversationRunAdmission Shared { get; } = new();
     private readonly object _gate = new();
@@ -12,11 +12,13 @@ public sealed class ConversationRunAdmission
 
     public IDisposable? TryEnterTurn()
     {
+        var reservation = work?.TryEnter();
+        if (work is not null && reservation is null) return null;
         lock (_gate)
         {
-            if (_blocked) return null;
+            if (_blocked) { reservation?.Dispose(); return null; }
             _active++;
-            return new Release(() => { lock (_gate) _active--; });
+            return new Release(() => { lock (_gate) _active--; reservation?.Dispose(); });
         }
     }
 

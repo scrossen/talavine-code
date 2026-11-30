@@ -67,7 +67,13 @@ public partial class LlmRouter
             });
         }
         var selected = await TryGetModelScoutDefaultAsync(
-            functionType, prompt, context, requiresVision, constrained).ConfigureAwait(false);
+            functionType, prompt, context, requiresVision, constrained,
+            retryStalledCandidateEvidence: context.Interactivity == LlmInteractivity.UserWaiting
+                && constrained.RequireCurrentFunctionEvidence
+                && constrained.BlockWeakerPolicyFallback
+                && constrained.ModelRequest is null
+                && string.IsNullOrWhiteSpace(constrained.OverrideProvider)
+                && string.IsNullOrWhiteSpace(constrained.OverrideModel)).ConfigureAwait(false);
         if (selected is null && constrained.BlockWeakerPolicyFallback)
             throw new LlmRouteSelectionBlockedException(
                 $"Model Scout found no route satisfying the policy safety floor for {functionType}.");
@@ -102,6 +108,8 @@ public partial class LlmRouter
             ModelScoutExecutionAdmission.AdmitExactConstraint(functionType, selection,
                 selection.IsUserPinned || options?.OverrideProvenance is LlmOverrideProvenance.User or LlmOverrideProvenance.Profile
                     ? "exact-user" : "manual");
+            selection.ExecutionAdmissionOverride = (options?.OverrideProvider, options?.OverrideModel,
+                options?.OverrideProvenance ?? LlmOverrideProvenance.Unspecified);
             return selection;
         }
         var admitted = await TryGetModelScoutDefaultAsync(functionType, prompt, context, requiresVision, options)
@@ -121,7 +129,7 @@ public partial class LlmRouter
     // All router physical inference paths join here, including retry, fallback,
     // healing, tools, vision, streaming and embedding batches. No provider work
     // may start on the strength of a saved default or opaque correlation alone.
-    private async Task<string> AdmitScoutExecutionAsync(
+    internal async Task<string> AdmitScoutExecutionAsync(
         string functionType, LlmModelSelection selection, LlmRouterOptions? options)
     {
         ValidateModelRequestRoute(functionType, options, selection.Provider, selection.Model);
@@ -158,6 +166,34 @@ public partial class LlmRouter
                 throw new ModelScoutAdmissionException("Research admission cannot substitute its exact candidate.");
             return "exact-research";
         }
+        await ModelScoutExecutionAdmission.RefreshExpiredAsync(functionType, selection, async () =>
+        {
+            if (selection.ExecutionAdmissionPrompt is not { } prompt)
+                throw new ModelScoutAdmissionException("The queued request has no exact workload for renewed admission.");
+            var requiresVision = options?.RequiresVision == true || ModelScoutFunctionRequirements.RequiresVision(functionType);
+            if (selection.ModelScoutConstraintAdmission is not null)
+            {
+                var renewalOptions = CloneRouterOptions(options);
+                if (selection.ExecutionAdmissionOverride is { } requestOverride)
+                {
+                    // Tool dispatch rewrites the override to Policy so the chosen
+                    // provider receives an exact route. It does not change the
+                    // authority under which that route was originally chosen.
+                    renewalOptions.OverrideProvider = requestOverride.Provider;
+                    renewalOptions.OverrideModel = requestOverride.Model;
+                    renewalOptions.OverrideProvenance = requestOverride.Provenance;
+                }
+                return await SelectOptimalModelInternalAsync(functionType, prompt, renewalOptions,
+                    requiresVision: requiresVision).ConfigureAwait(false);
+            }
+            var context = selection.Context ?? FunctionTypeProfiles.Resolve(functionType,
+                LlmInteractivity.Unspecified, LlmPrivacyClass.Unspecified, LlmUrgency.Unspecified);
+            return await TryReadmitExactAutomaticRouteAsync(functionType, prompt, context,
+                selection.Provider, selection.Model, requiresVision, options,
+                "Renewed admission after waiting for execution capacity",
+                selection.MinimumCapabilityScore, selection.RequiredTier, selection.RequireMeasuredCapabilityScore,
+                selection.BlockWeakerPolicyFallback, selection.RequireCurrentFunctionEvidence).ConfigureAwait(false);
+        }, options?.RequestCancellationToken ?? CancellationToken.None).ConfigureAwait(false);
         ModelScoutExecutionAdmission.ValidateDecision(functionType, selection);
         return selection.ModelScoutConstraintAdmission?.Kind ?? "scout-decision";
     }

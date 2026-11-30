@@ -130,6 +130,7 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
 
     private async Task<List<string>> DiscoverModelsAsync(bool strict, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (!HasListModelsEndpoint)
         {
             if (strict) throw new InvalidOperationException("This provider does not expose a model catalog. Enter a custom model ID.");
@@ -140,6 +141,7 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
         try
         {
             apiKey = await GetApiKeyAsync();
+            ct.ThrowIfCancellationRequested();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -184,7 +186,7 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
                 }
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             if (strict) throw new InvalidOperationException("Could not load the provider model catalog. Check the connection and refresh, or enter a custom model ID.", ex);
             Logger.LogDebug(ex, "Failed to fetch {Provider} model list from API; using defaults", ProviderName);

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.Agent.Continual;
 
@@ -272,6 +273,10 @@ public sealed record ContinualAcceptanceVerdict(
     ContinualAcceptanceOutcome Outcome,
     string? Reason = null)
 {
+    /// <summary>Optional exact receipt baseline of an owning host completion contract. Applied with the
+    /// existing verification expectation; ordinary/model verdicts retain their existing contract.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? HostCompletionReceiptsSha256 { get; init; }
     public MissionVerificationRun? Verification { get; init; }
     /// <summary>
     /// Retry only: the host proved from its own typed receipts that the attempt performed no physical action,
@@ -308,6 +313,12 @@ public sealed record ContinualAcceptanceRequest(
     public string? HostPriorOutcomeSummary { get; init; }
     /// <summary>Explicit host policy; missing exact route fails before any audit inference. Ordinary hosts retain their routing behavior.</summary>
     public bool RequireExactRoute { get; init; }
+    /// <summary>Trusted host provenance of the exact route. Automatic policy pins retain their proof requirement by default.</summary>
+    public LlmOverrideProvenance ExactRouteProvenance { get; init; } = LlmOverrideProvenance.Policy;
+    /// <summary>Owning host opt-in for ordinary audits: one provider invocation, including router retries/fallbacks.
+    /// This does not bound a provider's internal transport requests. Exact Profile/User subscription routes may opt in;
+    /// automatic policy pins and mission audits retain physical limits.</summary>
+    public bool UseProviderInvocationBudget { get; init; }
 }
 
 /// <summary>A state-machine decision for one atomic store transition.</summary>
@@ -330,6 +341,9 @@ public sealed record ContinualObjectiveTransition(
     public bool RetainVerificationCandidate { get; init; }
     /// <summary>Drop the saved candidate and the possible-effect marker: the host proved the attempt had no effect.</summary>
     public bool ClearVerificationCandidate { get; init; }
+    /// <summary>Owning host proved remaining work after every effect settled. Retire only the ordinary checkpoint;
+    /// retain all original receipts and the possible-effect marker.</summary>
+    public bool ContinueSettledWork { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public ContinualRetainedVerificationHoldKind? RetainedHoldKind { get; init; }
 }

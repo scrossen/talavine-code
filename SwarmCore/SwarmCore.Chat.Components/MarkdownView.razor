@@ -1,7 +1,9 @@
 <div @ref="_element" class="@RootClassAttribute">@((MarkupString)_html)</div>
+@implements IDisposable
 
 @code {
     [Inject] private IJSRuntime JS { get; set; } = default!;
+    [Inject] private IServiceProvider Services { get; set; } = default!;
 
     [Parameter] public string? Markdown { get; set; }
     [Parameter] public string? Class { get; set; }
@@ -19,11 +21,12 @@
     private ChatMarkdownOptions? _renderedOptions;
     private string _html = string.Empty;
     private bool _enhance;
+    private CancellationTokenSource? _linkCheck;
 
     private string RootClassAttribute =>
         string.Join(' ', new[] { RootClass, Class }.Where(static value => !string.IsNullOrWhiteSpace(value)).Select(static value => value!.Trim()));
 
-    protected override void OnParametersSet()
+    protected override async Task OnParametersSetAsync()
     {
         if (!string.Equals(Markdown, _renderedSource, StringComparison.Ordinal)
             // Value comparison: a host may construct equal options inline on every render.
@@ -31,13 +34,31 @@
         {
             _renderedSource = Markdown;
             _renderedOptions = Options;
-            _html = ChatMarkdown.ToHtml(Markdown, Options);
+            _linkCheck?.Cancel();
+            var html = ChatMarkdown.ToHtml(Markdown, Options);
+            if (Services.GetService(typeof(IChatLinkVerifier)) is IChatLinkVerifier verifier
+                && html.Contains("<a ", StringComparison.OrdinalIgnoreCase))
+            {
+                using var check = new CancellationTokenSource();
+                _linkCheck = check;
+                _html = string.Empty;
+                try
+                {
+                    html = await ChatMarkdown.VerifyLinksAsync(html, verifier, check.Token);
+                    if (check.IsCancellationRequested) return;
+                }
+                catch (OperationCanceledException) when (check.IsCancellationRequested) { return; }
+                finally { if (_linkCheck == check) _linkCheck = null; }
+            }
+            _html = html;
             // Only the shared pipeline's own decoration adds the copy button; never
             // infer it from answer text or host-sanitized markup.
             _enhance = (Options ?? ChatMarkdownOptions.Default).DecorateBlocks
                        && _html.Contains("<pre class=\"chat-code\">", StringComparison.Ordinal);
         }
     }
+
+    public void Dispose() => _linkCheck?.Cancel();
 
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {

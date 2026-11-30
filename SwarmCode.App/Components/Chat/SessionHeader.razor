@@ -16,12 +16,12 @@
         {
             <span class="sess-chip sess-chip--repo" title="@RepositoryPath">@RepositoryName</span>
         }
-        <ChatLaneChip Lane="@Lane" Title="Lane" Class="sess-chip sess-chip--lane" />
+        <ChatLaneChip Lane="@Lane" Title="@(string.IsNullOrWhiteSpace(Model) ? "Lane" : $"Lane {Lane} · model {Model}")" Class="sess-chip sess-chip--lane" />
         @if (IsRunning)
         {
             <span class="sess-running" role="status">@DisplayStatus</span>
         }
-        @if (!string.IsNullOrWhiteSpace(Model)) { <span class="sess-header__model" title="Active model">@Model</span> }
+        @* The raw model id is for the curious: it lives in the route chip's tooltip. *@
         @if (CreatedUtc is { } created)
         {
             <span class="sess-chip" title="@($"Started {AppNavigation.FullTime(created)}" + (LastActivityUtc is { } last && last > created.AddMinutes(1) ? $" · last activity {AppNavigation.FullTime(last)}" : ""))">Started @AppNavigation.DateAndTime(created)</span>
@@ -46,12 +46,23 @@
         <button type="button" class="sess-btn @(ChangesOpen ? "sess-btn--active" : "")" aria-pressed="@(ChangesOpen ? "true" : "false")" @onclick="() => OnToggleChanges.InvokeAsync()">
             Changes@(ChangeCount > 0 ? $" ({ChangeCount})" : "")
         </button>
-        <button type="button" class="sess-btn" @onclick="() => OnNewSession.InvokeAsync()">New session</button>
-        <button type="button" class="sess-btn" disabled="@(IsRunning || ForkUnavailable)" title="Start an independent chat with this conversation's saved history" @onclick="() => OnFork.InvokeAsync()">Fork conversation</button>
+        <details class="sess-menu" @ref="_menu">
+            <summary class="sess-btn sess-menu__toggle" aria-label="More session actions" title="More">⋯</summary>
+            <div class="sess-menu__list">
+                <button type="button" class="sess-menu__item" @onclick="NewSessionAsync">New session</button>
+                <button type="button" class="sess-menu__item" disabled="@(IsRunning || ForkUnavailable)" title="Start an independent chat with this conversation's saved history" @onclick="ForkAsync">Fork conversation</button>
+            </div>
+        </details>
     </div>
 </div>
 
 @code {
+    [Inject] private Microsoft.JSInterop.IJSRuntime JS { get; set; } = default!;
+    private ElementReference _menu;
+    private async Task CloseMenuAsync() { try { await JS.InvokeVoidAsync("swarmcode.closeDetails", _menu); } catch (Exception ex) when (ex is Microsoft.JSInterop.JSException or InvalidOperationException) { } }
+    private async Task NewSessionAsync() { await CloseMenuAsync(); await OnNewSession.InvokeAsync(); }
+    private async Task ForkAsync() { await CloseMenuAsync(); await OnFork.InvokeAsync(); }
+
     [Parameter] public string? Title { get; set; }
     [Parameter] public string? RepositoryName { get; set; }
     [Parameter] public string? RepositoryPath { get; set; }

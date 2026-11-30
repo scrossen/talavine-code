@@ -1,0 +1,140 @@
+@using System.Globalization
+@using SwarmCore.Abstractions.Budgets
+<details class="sess-route-status">
+    <summary>Provider USD budget @if (_view?.LimitUsd is { } limit) { <span>· @Money(_view.RemainingUsd) remaining</span> }</summary>
+    @if (_view is { } shown)
+    {
+        @if (shown.LimitUsd is null)
+        {
+            <p>No cap. Provider charges outside capped periods are unknown.</p>
+        }
+        else
+        {
+            <p>Cap @Money(shown.LimitUsd) · @Money(shown.CommittedUsd) committed · @Money(shown.HeldUsd) held · @Money(shown.RemainingUsd) remaining</p>
+        }
+        @if (shown.ConservativelyAccountedUsd > 0)
+        {
+            <p>Committed includes @Money(shown.ConservativelyAccountedUsd) accounted at full ceiling. Actual charges for these requests are unknown.</p>
+        }
+        @foreach (var liability in shown.UncertainCharges)
+        {
+            <details>
+                <summary>@liability.Provider / @liability.Model · @Money(liability.CeilingUsd) uncertain</summary>
+                <p>Request @liability.Attempt · Source task @liability.SourceTaskId · @liability.Basis</p>
+                @if (liability.MissingEvidence is not null) { <p>@liability.MissingEvidence</p> }
+                @if (shown.RootTaskId == shown.TaskId)
+                {
+                    <p>Account the full ceiling to allow another paid request within the remaining budget. Later provider usage can replace this amount.</p>
+                    <button class="sess-btn" type="button" disabled="@_saving" @onclick="() => AccountAsync(shown, liability.Attempt)">Account full @Money(liability.CeilingUsd)</button>
+                }
+            </details>
+        }
+        @if (shown.HoldReason is not null) { <p role="status">@shown.HoldReason</p> }
+        @if (shown.RootTaskId == shown.TaskId)
+        {
+            <label>Task cap (USD) <input type="text" inputmode="decimal" @bind="_amount" disabled="@_saving" /></label>
+            <button class="sess-btn" type="button" disabled="@_saving" @onclick="() => SaveAsync(shown, false)">Save cap</button>
+            @if (shown.LimitUsd.HasValue)
+            {
+                <button class="sess-btn" type="button" disabled="@_saving" @onclick="() => SaveAsync(shown, true)">Remove cap</button>
+            }
+        }
+        else
+        {
+            <p>Inherited from the <a href="@($"/session/{Uri.EscapeDataString(shown.RootTaskId)}")">root task</a>.</p>
+        }
+        <p>The cap covers model requests made by this computer for this task, its local children and reviews. Existing remote peer jobs have separate costs and can continue. A capped task cannot assign new remote work. Local inference still uses tokens and runtime.</p>
+    }
+    @if (Store is not null)
+    {
+        <button class="sess-btn" type="button" disabled="@_saving" @onclick="() => ReadAsync(true)">Refresh budget</button>
+    }
+    @if (_error is not null) { <p role="alert">@_error</p> }
+</details>
+
+@code {
+    [Parameter, EditorRequired] public string TaskId { get; set; } = "";
+    [Parameter] public ITaskModelBudgetStore? Store { get; set; }
+    [Parameter] public bool Running { get; set; }
+    [Parameter] public int RefreshToken { get; set; }
+    private string? _loaded, _error;
+    private string _amount = "";
+    private bool _saving, _wasRunning;
+    private ITaskModelBudgetStore? _boundStore;
+    private long _generation, _readSequence;
+    private int _loadedToken;
+    private TaskModelBudgetView? _view;
+    private static string Money(decimal? amount) => amount?.ToString("0.########", CultureInfo.InvariantCulture) + " USD";
+
+    protected override async Task OnParametersSetAsync()
+    {
+        var changed = _loaded != TaskId || !ReferenceEquals(_boundStore, Store);
+        var finished = _wasRunning && !Running;
+        var refresh = _loadedToken != RefreshToken;
+        _loadedToken = RefreshToken;
+        _wasRunning = Running;
+        if (changed) { _loaded = TaskId; _boundStore = Store; _generation++; _view = null; _error = null; _saving = false; }
+        if (changed || finished || refresh) await ReadAsync(changed);
+    }
+
+    private async Task ReadAsync(bool reset)
+    {
+        var id = TaskId;
+        var generation = _generation;
+        var read = ++_readSequence;
+        if (Store is not { } store) return;
+        try
+        {
+            var view = await Task.Run(() => store.ReadBudgetAsync(id));
+            if (generation != _generation || read != _readSequence) return;
+            var changed = _view?.Revision != view.Revision;
+            _view = view;
+            if (reset || changed) _amount = view.LimitUsd?.ToString(CultureInfo.InvariantCulture) ?? "";
+            _error = null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            if (generation != _generation || read != _readSequence) return;
+            _view = null;
+            _amount = "";
+            _error = "Budget unavailable. Refresh the budget to see saved amounts and make changes.";
+        }
+    }
+
+    private async Task AccountAsync(TaskModelBudgetView shown, Guid attempt)
+    {
+        if (Store is not { } store || _saving || shown != _view) return;
+        var generation = _generation;
+        _saving = true;
+        try
+        {
+            await Task.Run(() => store.AccountUncertainAsync(shown.TaskId, shown.RootTaskId, shown.Revision, attempt));
+            if (generation == _generation) await ReadAsync(true);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { if (generation == _generation) { await ReadAsync(true); if (generation == _generation) _error = ex.Message; } }
+        finally { if (generation == _generation) _saving = false; }
+    }
+
+    private async Task SaveAsync(TaskModelBudgetView shown, bool clear)
+    {
+        if (Store is not { } store || _saving || shown.TaskId != TaskId || shown != _view) return;
+        var generation = _generation;
+        decimal? limit = null;
+        if (!clear)
+        {
+            if (!decimal.TryParse(_amount, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var usd) || usd < 0)
+            { _error = "Enter a nonnegative amount in USD."; return; }
+            limit = usd;
+        }
+        _saving = true;
+        try
+        {
+            await Task.Run(() => store.SetBudgetAsync(shown.TaskId, shown.RootTaskId, shown.Revision, limit));
+            if (generation == _generation) await ReadAsync(true);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { if (generation == _generation) { await ReadAsync(true); if (generation == _generation) _error = ex.Message; } }
+        finally { if (generation == _generation) _saving = false; }
+    }
+}

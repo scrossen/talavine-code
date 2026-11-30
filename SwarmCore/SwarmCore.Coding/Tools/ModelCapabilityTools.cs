@@ -39,6 +39,8 @@ public sealed class ModelCapabilityTools(IServiceProvider services)
 
     private async Task<LocalVisionProbe> TestAsync(Input input, CancellationToken ct)
     {
+        using var budgetFence = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Current is { } account
+            ? await account.Store.OpenUnmeteredAsync(account.TaskId, ct).ConfigureAwait(false) : null;
         var evidence = await InspectAsync(input, ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Fresh exact-model metadata is unavailable; no image was sent.");
         if (evidence.Transport != "ollama-native-v1" || !new Uri(evidence.Endpoint).IsLoopback)

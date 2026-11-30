@@ -1,0 +1,104 @@
+@using SwarmCore.Coding.Tools.BackgroundShell
+@implements IAsyncDisposable
+
+@if (_scope is { } scope)
+{
+    var binding = _binding;
+    var revision = scope.CheckoutRevision;
+    <section id="@PanelId" class="sess-shell-panel sess-terminal" aria-label="Task terminal">
+        <div class="sess-terminal__toolbar">
+            <button type="button" class="sess-btn sess-btn--primary" disabled="@(binding is null || _starting)"
+                    @onclick="() => StartAsync(scope, binding, revision)">New terminal</button>
+            @if (_sessions.Count > 0)
+            {
+                <div role="group" aria-label="Terminal sessions" class="sess-terminal__sessions">
+                    @foreach (var entry in _sessions)
+                    {
+                        var selected = _view?.Id == entry.Info.Id;
+                        <button type="button" @key="entry.Info.Id" class="sess-chip sess-shell-chip @(selected ? "sess-shell-chip--open" : "")"
+                                data-terminal-session="@entry.Info.Id" aria-pressed="@(selected ? "true" : "false")"
+                                title="@entry.Info.WorkingDirectory" @onclick="() => Select(scope, entry, focus: true)">
+                            <span class="sess-shell-chip__name">@entry.Info.Name · @entry.Info.StartedUtc.ToLocalTime().ToString("T")</span>
+                            <span class="sess-shell-chip__state">@StateLabel(entry.Info)</span>
+                        </button>
+                    }
+                </div>
+            }
+            @if (_view is { } view && SelectedSession is { } session)
+            {
+                var canClose = CanClose(session);
+                <button type="button" class="sess-btn sess-terminal__action"
+                        disabled="@(_changing || session.Status == BackgroundShellStatus.CleanupPending)"
+                        @onclick="() => ChangeAsync(view, remove: canClose)">@(canClose ? "Close terminal" : "Stop")</button>
+            }
+        </div>
+
+        @if (_checkingBinding || _bindingStatus is not null || _starting || _error is not null)
+        {
+            <div class="sess-terminal__messages">
+                @if (_checkingBinding) { <p role="status">Checking the task’s working folder…</p> }
+                else if (_bindingStatus is not null)
+                {
+                    <p role="status">@_bindingStatus
+                        <button type="button" class="sess-btn" @onclick="() => CheckBinding(scope)">Check folder</button>
+                    </p>
+                }
+                @if (_starting) { <p role="status">Starting terminal…</p> }
+                @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
+            </div>
+        }
+
+        @if (_view is { } active && SelectedSession is { } selectedSession)
+        {
+            <div @key="active" class="sess-terminal__body" data-terminal-view="@active.Key">
+                <div class="sess-terminal__details">
+                    <span class="sess-terminal__location" title="@selectedSession.WorkingDirectory">Launch folder <code>@selectedSession.WorkingDirectory</code></span>
+                    <span class="sess-terminal__state" role="status">@(active.Attaching ? "Restoring display. Input paused." : StateLabel(selectedSession))</span>
+                </div>
+                <div class="sess-terminal__screen" data-task-terminal-input @ref="_screen"></div>
+                @if (active.InputReceipt != InputReceipt.None)
+                {
+                    var receiptRevision = active.ReceiptRevision;
+                    <div class="sess-terminal__receipt" role="status">
+                        <span>
+                            @if (active.InputReceipt.HasFlag(InputReceipt.QueuedDiscarded)) { <span>Queued terminal input was discarded.</span> }
+                            @if (active.InputReceipt.HasFlag(InputReceipt.DeliveryUncertain)) { <span>Input in progress may have reached the shell. Check before retyping.</span> }
+                        </span>
+                        <button type="button" class="sess-btn" @onclick="() => DismissInputReceiptAsync(active, receiptRevision)">Dismiss</button>
+                    </div>
+                }
+                <div class="sess-terminal__find">
+                    <input class="sc-input" type="search" aria-label="Find in terminal" placeholder="Find in terminal"
+                           spellcheck="false" maxlength="256" value="@_search"
+                           @oninput="args => EditSearch(active, args)" @onkeydown="args => SearchKeyAsync(active, args)" />
+                    <button type="button" class="sess-btn" disabled="@(!active.Ready || _search.Length == 0)"
+                            @onclick="() => FindAsync(active, backwards: true)">Previous</button>
+                    <button type="button" class="sess-btn" disabled="@(!active.Ready || _search.Length == 0)"
+                            @onclick="() => FindAsync(active, backwards: false)">Next</button>
+                    @if (_searchStatus is not null) { <span role="status">@_searchStatus</span> }
+                </div>
+                @if (active.HistoryTrimmed)
+                {
+                    <p class="sess-terminal__history" role="status">
+                        Older output was dropped.
+                        @if (active.Ready) { <span>The display was rebuilt from retained output.</span> }
+                    </p>
+                }
+                @if (selectedSession.OutputIncomplete)
+                {
+                    <p class="sess-terminal__history" role="status">Some terminal output could not be captured.</p>
+                }
+                @if (active.DisplayUnavailable)
+                {
+                    <p class="sess-terminal__history" role="alert">The terminal display lost its connection.
+                        <button type="button" class="sess-btn" @onclick="() => Reattach(active)">Reconnect display</button>
+                    </p>
+                }
+            </div>
+        }
+        else if (_sessions.Count == 0 && binding is not null)
+        {
+            <p class="sess-terminal__history">Launch folder <code title="@binding.WorkingDirectory">@binding.WorkingDirectory</code></p>
+        }
+    </section>
+}

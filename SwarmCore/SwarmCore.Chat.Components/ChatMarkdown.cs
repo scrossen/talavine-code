@@ -6,6 +6,12 @@ using Markdig;
 
 namespace SwarmCore.Chat.Components;
 
+/// <summary>Optional host contract for resolving a clickable destination in rendered chat.</summary>
+public interface IChatLinkVerifier
+{
+    Task<string?> VerifyAsync(string destination, CancellationToken ct);
+}
+
 /// <summary>
 /// Markdown to safe HTML for chat surfaces. Markdig runs with raw HTML disabled,
 /// then a parser-based allowlist pass rebuilds the markup so the result can be
@@ -94,6 +100,32 @@ public static class ChatMarkdown
 
         Clean(container);
         return container.InnerHtml;
+    }
+
+    public static async Task<string> VerifyLinksAsync(string html, IChatLinkVerifier verifier, CancellationToken ct)
+    {
+        var parser = new HtmlParser();
+        var document = parser.ParseDocument(html);
+        var anchors = document.QuerySelectorAll("a[href]");
+        var destinations = anchors.Select(a => a.GetAttribute("href")!).Distinct(StringComparer.Ordinal).Take(24).ToArray();
+        var results = await Task.WhenAll(destinations.Select(link => verifier.VerifyAsync(link, ct))).ConfigureAwait(false);
+        var verified = destinations.Zip(results).ToDictionary(pair => pair.First, pair => pair.Second, StringComparer.Ordinal);
+        foreach (var anchor in anchors)
+        {
+            if (verified.GetValueOrDefault(anchor.GetAttribute("href")!) is { } destination)
+            {
+                anchor.SetAttribute("href", destination);
+                anchor.SetAttribute("target", "_blank");
+                anchor.SetAttribute("rel", "noopener noreferrer");
+                continue;
+            }
+            anchor.RemoveAttribute("href");
+            anchor.RemoveAttribute("target");
+            anchor.RemoveAttribute("rel");
+            anchor.SetAttribute("aria-disabled", "true");
+            anchor.AppendChild(document.CreateTextNode(" (link unavailable)"));
+        }
+        return document.Body!.InnerHtml;
     }
 
     private static readonly HashSet<string> RemovedWithContent = new(StringComparer.OrdinalIgnoreCase)

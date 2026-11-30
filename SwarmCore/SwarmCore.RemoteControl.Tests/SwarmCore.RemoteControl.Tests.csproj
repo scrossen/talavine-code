@@ -23,6 +23,10 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <!-- Pure native-reference lifetime policy: no Windows adapter construction or OS automation. -->
+    <Compile Include="..\SwarmCore.RemoteControl.Windows\NativeControlLifetime.cs" Link="NativeControlLifetime.cs" />
+    <!-- Exercise the actual synchronous UIA queue/lifetime with a blocked synthetic fetch; no COM/desktop calls. -->
+    <Compile Include="..\SwarmCore.RemoteControl.Windows\UiaWorker.cs" Link="UiaWorker.cs" />
   </ItemGroup>
 
 </Project>

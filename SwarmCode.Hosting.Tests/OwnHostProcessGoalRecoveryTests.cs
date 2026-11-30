@@ -184,14 +184,26 @@ public sealed class OwnHostProcessGoalRecoveryTests : TempDirTest
     }
 
     [Fact]
-    public void The_host_registers_the_own_host_process_inspector_once()
+    public void The_host_registers_each_own_host_inspector_once()
     {
         var services = new ServiceCollection();
+        services.AddSingleton(Paths);
+        services.AddSingleton<FileAgentSessionStore>();
+        services.AddSingleton<SwarmCore.Agent.Abstractions.ICapabilityCatalog, SwarmCore.Agent.Catalog.InMemoryCapabilityCatalog>();
         services.AddSwarmCodeGoals();
         services.AddSwarmCodeGoals();
         using var provider = services.BuildServiceProvider();
-        var inspector = Assert.Single(provider.GetServices<ICodingGoalOutcomeInspector>());
-        Assert.IsType<OwnHostProcessCompletionInspector>(inspector);
-        Assert.Equal(OwnHostProcessCompletionInspector.InspectorIdentity, inspector.Identity);
+        var inspectors = provider.GetServices<ICodingGoalOutcomeInspector>().ToList();
+        Assert.Equal(6, inspectors.Count);
+        Assert.Single(inspectors.OfType<LegacyShellLaunchOutcomeInspector>());
+        Assert.Single(inspectors.OfType<CrmRateLimitOutcomeInspector>());
+        var process = Assert.Single(inspectors.OfType<OwnHostProcessCompletionInspector>());
+        Assert.Equal(OwnHostProcessCompletionInspector.InspectorIdentity, process.Identity);
+        var computer = Assert.Single(inspectors.OfType<OwnHostComputerActionInspector>());
+        Assert.Equal(OwnHostComputerActionInspector.InspectorIdentity, computer.Identity);
+        Assert.Single(inspectors.OfType<OwnHostDesktopActionInspector>());
+        var inProcess = Assert.Single(inspectors.OfType<InProcessToolCompletionInspector>());
+        Assert.Equal(InProcessToolCompletionInspector.InspectorIdentity, inProcess.Identity);
+        Assert.Equal(inspectors.Count, inspectors.Select(i => i.Identity).Distinct().Count());
     }
 }

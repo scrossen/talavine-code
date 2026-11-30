@@ -20,6 +20,16 @@ namespace SwarmCore.Coding.Tests;
 /// </summary>
 public sealed class HarnessCompositionTests
 {
+    [Fact]
+    public void Host_published_descriptors_cover_every_declared_coding_tool_once()
+    {
+        using var provider = new ServiceCollection().AddLogging().AddSwarmCoreCodingHarness().BuildServiceProvider();
+        var descriptors = CodingToolRegistrar.HarnessToolDescriptors(provider).ToArray();
+        Assert.Equal(CodingToolRegistrar.CodingToolIds.Order(StringComparer.Ordinal),
+            descriptors.Select(t => t.ToolId).Order(StringComparer.Ordinal));
+        Assert.Equal(descriptors.Length, descriptors.Select(t => t.ToolId).Distinct(StringComparer.Ordinal).Count());
+    }
+
     private sealed class HostProfileResolver : IProfileResolver
     {
         public Task<ResolvedProfile> ResolveAsync(string conversationId, Guid? explicitProfileId = null, CancellationToken ct = default)

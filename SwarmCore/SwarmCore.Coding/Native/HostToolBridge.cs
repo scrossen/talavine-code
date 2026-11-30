@@ -38,6 +38,8 @@ public sealed record HostToolResult(string Text, IReadOnlyList<HostToolImage> Im
     // accepts the same-process journal; echoing these fields in tool output grants no evidence.
     public bool WasDispatched { get; init; } = true;
     public bool LocalProcessCompleted { get; init; }
+    /// <summary>Host-observed workspace delta across this successful call; never a commit scope or ownership grant.</summary>
+    public bool WorkspaceChangeObserved { get; init; }
     public ToolSideEffect? SideEffect { get; init; }
 }
 
@@ -103,6 +105,7 @@ public interface IHostToolBridgeHost
 
     /// <summary>Makes the conversation's turn ambient for one call (turn context, memory context). Dispose to end it.</summary>
     IDisposable BeginCall(string conversationId);
+    IDisposable BeginCall(string conversationId, IReadOnlySet<string> admittedTools) => BeginCall(conversationId);
 }
 
 /// <summary>Private native process admission; a conversation id alone cannot borrow a later turn's authority.</summary>
@@ -151,7 +154,8 @@ public sealed class ServiceHostToolBridgeHost(
     public Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct)
         => services.GetService<IToolInvocationGuard>() is { } guard ? guard.InspectAsync(request, ct) : Task.FromResult(ToolGuardDecision.Allow());
 
-    public IDisposable BeginCall(string conversationId)
+    public IDisposable BeginCall(string conversationId) => BeginCall(conversationId, new HashSet<string>());
+    public IDisposable BeginCall(string conversationId, IReadOnlySet<string> admittedTools)
     {
         var turns = services.GetService<ICurrentTurnContextAccessor>();
         var prior = turns?.Current;
@@ -162,6 +166,7 @@ public sealed class ServiceHostToolBridgeHost(
                 CommunicationScopeKind: AgentCommunicationScopeKind.TrustedProfileWide, CommunicationScopeAuthority: "native-bridge",
                 CommunicationScopeUserInitiated: true)
             {
+                AdmittedToolIds = admittedTools,
                 WorkspaceRoot = services.GetService<ActiveCodingWorkspaces>()?.Get(conversationId)?.FullRoot,
                 GoalMessageGoalId = services.GetService<ActiveCodingWorkspaces>()?.GoalMessageGoalId(conversationId),
                 GoalMessageLeaseToken = services.GetService<ActiveCodingWorkspaces>()?.GoalMessageLeaseToken(conversationId),
@@ -312,7 +317,7 @@ public sealed class HostToolBridgeBroker : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Runs one tool for a conversation's running turn (also the unit-test seam).</summary>
-    public async Task<HostToolResult> CallAsync(string conversationId, string name, JsonElement? arguments, CancellationToken ct)
+    public async Task<HostToolResult> CallAsync(string conversationId, string name, JsonElement? arguments, CancellationToken ct, string? attemptCapability = null)
     {
         if (!Agents.AgentIds.IsValid(conversationId) || _host.Admit(conversationId) is not { } profile)
             return NotDispatched("Talavine Code tools are available only while this Talavine Code conversation is running a turn.");
@@ -329,9 +334,12 @@ public sealed class HostToolBridgeBroker : IAsyncDisposable, IDisposable
         }
         catch (JsonException ex) { return NotDispatched("Invalid input for " + name + ": " + ex.Message); }
 
-        using var scope = _host.BeginCall(conversationId);
+        using var scope = _host.BeginCall(conversationId, tools.Values.Select(t => t.ToolId).ToHashSet(StringComparer.Ordinal));
         var effect = tool.EffectiveSideEffect(input);
-        var decision = await _host.InspectAsync(new ToolInvocationRequest(tool.ToolId, effect, input, conversationId), ct)
+        // Same transcript shape an API lane's guard reads (ToolUseAgentEngine passes session.Transcript):
+        // without it, a guard that keys off repeated failures in history never sees any for a native lane.
+        var decision = await _host.InspectAsync(new ToolInvocationRequest(tool.ToolId, effect, input, conversationId,
+            NativeHostReceiptJournal.Transcript(conversationId, attemptCapability)), ct)
             .ConfigureAwait(false);
         if (!decision.Allowed) return NotDispatched(decision.BlockReason ?? "Talavine Code refused this call.", effect);
         // No one can answer an approval prompt on a native agent's call: escalation refuses with the reason.
@@ -339,15 +347,24 @@ public sealed class HostToolBridgeBroker : IAsyncDisposable, IDisposable
 
         if (!AttemptCurrent(conversationId)) return NotDispatched("This native worker attempt is no longer active.", effect);
         ct.ThrowIfCancellationRequested();
+        using var workspaceObservation = await Routing.CodingToolWorkspaceObserver.Shared.BeginAsync(
+            AsyncLocalCurrentTurnContextAccessor.Ambient?.WorkspaceRoot, tool.ToolId, effect, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         object? value;
         try { value = await tool.Invoke(input, ct).ConfigureAwait(false); }
         // Exactly what an API lane's model reads for the same failure (ToolUseAgentEngine): the refusal text for a call
         // that never ran, else the exception type and message. Logs keep only the type.
-        catch (ToolCallNotDispatchedException ex) { return NotDispatched(ex.Message, effect); }
+        catch (ToolCallNotDispatchedException ex)
+        {
+            NativeHostReceiptJournal.AppendCall(conversationId, attemptCapability, tool.ToolId, arguments, ex.Message, isError: true);
+            return NotDispatched(ex.Message, effect);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning("Bridged tool {Tool} threw ({Error}).", tool.ToolId, ex.GetType().Name);
-            return Error($"{ex.GetType().Name}: {ex.Message}") with { SideEffect = effect };
+            var message = $"{ex.GetType().Name}: {ex.Message}";
+            NativeHostReceiptJournal.AppendCall(conversationId, attemptCapability, tool.ToolId, arguments, message, isError: true);
+            return Error(message) with { SideEffect = effect };
         }
         // The CLI reads the annotated text (hook notes included); images and failure-as-data come from the tool's own object.
         var own = ToolResultAnnotations.Unwrap(value);
@@ -360,10 +377,16 @@ public sealed class HostToolBridgeBroker : IAsyncDisposable, IDisposable
             string s => s,
             _ => JsonSerializer.Serialize(value, value.GetType(), ToolJson),
         };
-        return new HostToolResult(text, images, IsFailure(own))
+        var isFailure = IsFailure(own);
+        var dispatched = !SwarmCore.Abstractions.Tools.ToolDispatchEvidence.WasNotExecuted(own, effect == ToolSideEffect.ReadOnly, isFailure);
+        var workspaceChanged = !isFailure && dispatched && workspaceObservation is not null
+            && await workspaceObservation.HasChangedAsync(ct).ConfigureAwait(false);
+        NativeHostReceiptJournal.AppendCall(conversationId, attemptCapability, tool.ToolId, arguments, text, isFailure);
+        return new HostToolResult(text, images, isFailure)
         {
             SideEffect = effect,
-            WasDispatched = own is not SwarmCore.Abstractions.Tools.IToolDispatchEvidence { NoPhysicalAction: true },
+            WasDispatched = dispatched,
+            WorkspaceChangeObserved = workspaceChanged,
             LocalProcessCompleted = own is IToolExecutionEvidence { LocalProcessCompleted: true }
                 && effect is not (ToolSideEffect.ExternalSend or ToolSideEffect.Destructive),
         };
@@ -406,7 +429,7 @@ public sealed class HostToolBridgeBroker : IAsyncDisposable, IDisposable
                     ? new(true, null, tools)
                     : new(false, "Talavine Code tools are available only while this Talavine Code conversation is running a turn.");
             case "call" when !string.IsNullOrWhiteSpace(request.Tool):
-                var result = await CallAsync(request.ConversationId, request.Tool, request.Input, ct).ConfigureAwait(false);
+                var result = await CallAsync(request.ConversationId, request.Tool, request.Input, ct, request.AttemptCapability).ConfigureAwait(false);
                 NativeHostReceiptJournal.Record(request.ConversationId, request.AttemptCapability,
                     request.Tool, request.Input, result);
                 return new(true, null, Result: result);

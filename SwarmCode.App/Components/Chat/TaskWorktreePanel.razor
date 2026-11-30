@@ -1,0 +1,84 @@
+@using SwarmCore.Coding.Agents
+@inject AppState State
+@inject IdeIntegration Ide
+
+<details class="sess-current" aria-label="Task worktree">
+    <summary>Worktree · @Binding.Worktree.Branch</summary>
+    <p class="sess-muted" title="@Binding.Worktree.WorkingRoot">@Binding.Worktree.WorkingRoot</p>
+    <p class="sess-muted">Starting commit <code>@Binding.Worktree.BaseCommit</code></p>
+    <div class="sc-row">
+        <button type="button" class="sess-btn" @onclick="CompareAsync" disabled="@_busy">Status and compare</button>
+        <button type="button" class="sess-btn" @onclick="OpenEditorAsync" disabled="@_busy">@Ide.OpenLabel</button>
+        @if (Binding.Ownership == TaskWorktreeOwnership.Managed)
+        {
+            @if (_review?.CanIntegrate == true)
+            {
+                <button type="button" class="sess-btn" @onclick="IntegrateAsync" disabled="@(_busy || Running)">Fast-forward destination</button>
+            }
+            <button type="button" class="sess-btn" @onclick="RemoveAsync" disabled="@(_busy || Running)">Remove worktree</button>
+        }
+    </div>
+    @if (_review is { } review)
+    {
+        <p class="sess-muted">@review.Summary</p>
+        @if (review.HasUncommittedChanges && Binding.Ownership != TaskWorktreeOwnership.Managed)
+        {
+            <p class="sess-muted">The worktree has uncommitted changes.</p>
+        }
+        <div class="sess-muted">Destination <code>@TaskWorktrees.ShortRef(Binding.DestinationRef)</code> at <code>@review.DestinationCommit</code></div>
+        <div class="sess-muted">Task commit <code>@review.SourceCommit</code></div>
+        @if (review.Changes.Length > 0) { <pre class="sess-artifacts__text">@review.Changes</pre> }
+    }
+    @if (_message is not null) { <p role="status">@_message</p> }
+    @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
+</details>
+
+@code {
+    [Parameter, EditorRequired] public string SessionId { get; set; } = "";
+    [Parameter, EditorRequired] public TaskWorktreeBinding Binding { get; set; } = default!;
+    [Parameter] public bool Running { get; set; }
+    [Parameter] public EventCallback OnChanged { get; set; }
+
+    private TaskWorktreeReview? _review;
+    private string? _message, _error;
+    private bool _busy;
+
+    private Task CompareAsync() => RunAsync(async () =>
+    {
+        _review = null;
+        _review = await State.ReviewTaskWorktreeAsync(SessionId, Binding);
+    });
+
+    private Task OpenEditorAsync() => RunAsync(async () =>
+    {
+        var root = await State.ReadTaskWorkingRootAsync(SessionId, Binding);
+        if (!await Ide.OpenWorkspaceAsync(root)) _error = "Could not open the worktree in your editor.";
+    });
+
+    private Task IntegrateAsync() => RunAsync(async () =>
+    {
+        if (_review is not { CanIntegrate: true } reviewed) return;
+        _review = null;
+        await State.IntegrateTaskWorktreeAsync(SessionId, Binding, reviewed);
+        _message = "Fast-forwarded the destination to the reviewed commit.";
+        await OnChanged.InvokeAsync();
+    });
+
+    private Task RemoveAsync() => RunAsync(async () =>
+    {
+        _review = null;
+        var cleanup = await State.RemoveTaskWorktreeAsync(SessionId, Binding);
+        _message = cleanup.Message;
+        if (cleanup.Removed) await OnChanged.InvokeAsync();
+    });
+
+    private async Task RunAsync(Func<Task> operation)
+    {
+        if (_busy) return;
+        _busy = true;
+        _message = _error = null;
+        try { await operation(); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+}

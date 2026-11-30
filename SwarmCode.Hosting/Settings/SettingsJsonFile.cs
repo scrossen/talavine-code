@@ -72,6 +72,13 @@ internal static class SettingsJsonFile
             { Thread.Sleep(TransientSharingRetryDelaysMs[attempt]); }
         }
     }
+    internal static T UnderReadLease<T>(string path, Func<JsonObject,T> read)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var lease = ReadLease(path);
+        return read(ParseSnapshot(ReadSnapshot(path, leaseHeld: true)));
+    }
+
     internal static T Mutate<T>(string path, Func<JsonObject, T> edit, string? revision = null,
         Action<string, string, string>? replaceExisting = null)
     {

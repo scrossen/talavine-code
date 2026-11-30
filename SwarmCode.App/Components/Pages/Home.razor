@@ -22,6 +22,7 @@
         }
     </header>
 
+    <div class="sc-workspace-ask"><AskBar Placeholder="Ask anything, or describe a setting to change…" /></div>
     @if (State.Workspace is null)
     {
         <section class="sc-card">
@@ -30,10 +31,9 @@
             <div class="sc-row">
                 <button type="button" class="sc-btn sc-btn--primary" @onclick="OpenAsync">
                     @if (State.IsOpeningWorkspace) { <span class="sc-spinner"></span> }
-                    Open Project…
+                    Open project…
                 </button>
-                <a class="sc-btn" href="/new-project">New Project…</a>
-                <span class="sc-muted">or press <span class="sc-kbd">@SwarmCode.App.Services.PlatformText.SettingsShortcut</span> for settings</span>
+                <a class="sc-btn" href="/new-project">New project…</a>
             </div>
         </section>
 
@@ -62,7 +62,7 @@
         <section class="sc-card">
             <div class="sc-row sc-row--between">
                 <h2 class="sc-card__title">Recent sessions</h2>
-                <a href="/history" title="Search every session across your repositories, or summarize recent work">Search and summarize history</a>
+                <a href="/history" title="Search every session across your repositories, or summarize recent work">Search history</a>
             </div>
             <p class="sc-card__copy">@(State.HasProject ? $"Pick up where you left off in {State.ProjectName(State.RepositoryRoot)}." : "Your chats without a project.")</p>
             @if (_sessions.Count == 0)
@@ -98,10 +98,10 @@
 
         <section class="sc-card">
             <div class="sc-row sc-row--between">
-                <h2 class="sc-card__title">Lanes</h2>
-                <a href="/settings">Edit in Settings</a>
+                <h2 class="sc-card__title">Model routes</h2>
+                <a href="/settings?open=fallback">Edit</a>
             </div>
-            <p class="sc-card__copy">Each lane is a model route. Your selection chooses where to start. When a provider fails or a model declines, enabled handoffs continue the request on another lane, preferring models marked for declines.</p>
+            <p class="sc-card__copy">New chats start on the default. If a provider fails or declines, the next route can take over.</p>
             <div class="sc-list">
                 @foreach (var lane in State.Workspace.Lanes)
                 {
@@ -150,8 +150,8 @@
                 var root = State.SessionListRoot;
                 var (recent, sessions) = await Task.Run(async () =>
                 {
-                    var r = (await State.Sessions.RecentRepositoriesAsync()).Where(Directory.Exists).ToList();
-                    var s = (await State.Sessions.ListAsync(root)).ToList();
+                    var r = (await State.Sessions.ObserveRecentRepositoriesAsync()).Where(Directory.Exists).ToList();
+                    var s = (await State.Sessions.ObserveListAsync(root)).ToList();
                     return (r, s);
                 });
                 _recent = recent;
@@ -174,6 +174,11 @@
 
     private async Task NewSessionAsync()
     {
+        if (State.HasProject)
+        {
+            Nav.NavigateTo("/new-task");
+            return;
+        }
         var session = await State.NewSessionAsync();
         Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
     }

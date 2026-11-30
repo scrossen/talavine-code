@@ -18,6 +18,7 @@ public sealed class AgentProcedureRuntime
     private readonly IReadOnlyDictionary<string, ToolDescriptor> _tools;
     private readonly string _toolFingerprint;
     private AgentProcedureHistory? _history;
+    private Guid? _startingRevision;
     private AgentProcedureRevision? _replay;
     private readonly List<AgentProcedureToolReceipt> _receipts = [];
     private int _cursor;
@@ -62,6 +63,9 @@ public sealed class AgentProcedureRuntime
                 throw new InvalidDataException("Routine learning is not bound to the actual procedure context and routed tool set.");
         }
         run._history = await context.Store.GetAsync(context.Key, ct).ConfigureAwait(false);
+        run._startingRevision = run._history?.ActiveRevisionId;
+        if (context.ExpectedHistoryVersion is { } expected && (run._history?.Version ?? 0) != expected)
+            throw new InvalidOperationException("The saved procedure changed. Read its current revision before starting.");
         if (run._history is { ActiveRevisionId: null } && run._history.Revisions.LastOrDefault() is
             { State: AgentProcedureRevisionState.Rejected, FailureCode: "outcome_uncertain" or "effect_checkpoint_required" })
             run._stopReason = "A previous procedure action requires outcome inspection before this task can continue. No action has been repeated.";
@@ -137,32 +141,38 @@ public sealed class AgentProcedureRuntime
 
     /// <summary>Called inside the guarded physical dispatch boundary. A crash after this write leaves
     /// an inspection barrier, even if no tool receipt ever comes back.</summary>
-    public async Task BeforeDispatchAsync(string invocationId, CancellationToken ct = default)
+    public async Task BeforeDispatchAsync(string invocationId, CancellationToken ct = default, Guid? inspectionId = null,
+        string? inspectionLabel = null)
     {
         if (!ProtectsEffects) return;
         await _receiptGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (_stopReason is not null) throw new InvalidOperationException("Procedure outcome inspection is required before dispatch.");
-            await WriteIntentCheckpointAsync("outcome_uncertain", ct).ConfigureAwait(false);
+            if (inspectionLabel is not null && (inspectionId is null || inspectionLabel.Length is 0 or > 160 || inspectionLabel.Any(char.IsControl)))
+                throw new ArgumentException("Invalid physical operation label.");
+            await WriteIntentCheckpointAsync("outcome_uncertain", ct, inspectionId, inspectionLabel: inspectionLabel).ConfigureAwait(false);
             _pendingDispatches.Add(invocationId);
             _hasIntentHistory = true;
         }
         finally { _receiptGate.Release(); }
     }
 
-    private async Task WriteIntentCheckpointAsync(string code, CancellationToken ct)
+    private async Task WriteIntentCheckpointAsync(string code, CancellationToken ct, Guid? inspectionId = null,
+        AgentProcedureVerification? effectInspection = null, string? inspectionLabel = null)
     {
         var history = _history ?? new(_context.Key, 0, null, []);
         var existing = history.Revisions.SingleOrDefault(r => r.Id == _intentCheckpointId);
-        if (existing?.FailureCode == code) return; // The durable barrier already covers outstanding work.
+        if (existing?.FailureCode == code && (inspectionId is null || existing.InspectionId == inspectionId)
+            && (effectInspection is null || existing.EffectInspection == effectInspection)) return;
         var id = existing?.Id ?? Guid.NewGuid();
         var revisions = existing is null
             ? history.Revisions.Select(r => r.Id == history.ActiveRevisionId
                 ? r with { State = AgentProcedureRevisionState.Rejected, FailureCode = code } : r)
                 .Append(new(id, history.ActiveRevisionId, _context.BindingFingerprint, _toolFingerprint, [],
-                    DateTimeOffset.UtcNow, AgentProcedureRevisionState.Rejected, FailureCode: code)).ToArray()
-            : history.Revisions.Select(r => r.Id == id ? r with { FailureCode = code } : r).ToArray();
+                    DateTimeOffset.UtcNow, AgentProcedureRevisionState.Rejected, FailureCode: code) { InspectionId = inspectionId, InspectionLabel = inspectionLabel }).ToArray()
+            : history.Revisions.Select(r => r.Id == id ? r with { FailureCode = code, InspectionId = inspectionId ?? r.InspectionId,
+                InspectionLabel = inspectionId is null ? r.InspectionLabel : inspectionLabel, EffectInspection = effectInspection } : r).ToArray();
         var replacement = history with { Version = history.Version + 1, ActiveRevisionId = null, Revisions = revisions };
         if (!await _context.Store.CompareExchangeAsync(_context.Key, history.Version, replacement, ct).ConfigureAwait(false))
         {
@@ -212,7 +222,8 @@ public sealed class AgentProcedureRuntime
         {
             if (ProtectsEffects && !_hasUncertainOutcome && _intentCheckpointId is not null && _pendingDispatches.Count == 0)
             {
-                if (_hasEffectCheckpoint) await WriteIntentCheckpointAsync("effect_checkpoint_required", ct).ConfigureAwait(false);
+                if (_hasEffectCheckpoint) await WriteIntentCheckpointAsync("effect_checkpoint_required", ct,
+                    effectInspection: receipt.HostCompletionVerified ? receipt.EffectInspection : null).ConfigureAwait(false);
                 else await ResolveNoActionIntentAsync(ct).ConfigureAwait(false);
             }
             if (IsReplaying)
@@ -323,7 +334,7 @@ public sealed class AgentProcedureRuntime
     private void StagePromotion(IReadOnlyList<AgentProcedureStep> steps, AgentProcedureVerification proof,
         AgentProcedureHistory? expected)
     {
-        var revision = new AgentProcedureRevision(Guid.NewGuid(), expected?.ActiveRevisionId ?? _replay?.Id, _context.BindingFingerprint,
+        var revision = new AgentProcedureRevision(Guid.NewGuid(), expected?.ActiveRevisionId ?? _replay?.Id ?? _startingRevision, _context.BindingFingerprint,
             _toolFingerprint, steps, DateTimeOffset.UtcNow, AgentProcedureRevisionState.Active, proof);
         var revisions = CompleteEffectCheckpoints(expected?.Revisions ?? [], proof)
             .Select(r => r.State == AgentProcedureRevisionState.Active
@@ -352,9 +363,14 @@ public sealed class AgentProcedureRuntime
 
     private IEnumerable<AgentProcedureRevision> CompleteEffectCheckpoints(IReadOnlyList<AgentProcedureRevision> revisions,
         AgentProcedureVerification proof)
-        => revisions.Select(r => _ownedCheckpoints.Contains(r.Id)
+    {
+        // Host-addressable inspection markers are a bounded recovery log. Keep all executable revisions and unresolved evidence.
+        var expired = revisions.Reverse().Where(r => r.InspectionId is not null && r.Steps.Count == 0 &&
+            r.FailureCode == "outcome_inspected" && r.Verification is not null).Skip(31).Select(r => r.Id).ToHashSet();
+        return revisions.Where(r => !expired.Contains(r.Id)).Select(r => _ownedCheckpoints.Contains(r.Id)
             && r is { Steps.Count: 0, FailureCode: "effect_checkpoint_required", Verification: null }
                 ? r with { FailureCode = "outcome_inspected", Verification = proof } : r);
+    }
 
     private async Task FailReplayAsync(string reason, CancellationToken ct)
     {

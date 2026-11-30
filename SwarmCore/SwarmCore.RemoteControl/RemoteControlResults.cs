@@ -61,7 +61,14 @@ public sealed record WaitForReceipt(WaitTarget Target, bool Satisfied, TimeSpan 
     public ControlEntry? Control { get; init; }
 }
 
-public sealed record CommandFailure(CommandKind Kind, string Message, string Category);
+public sealed record CommandFailure(CommandKind Kind, string Message, string Category)
+{
+    /// <summary>Current invocation evidence only. Null preserves the legacy result contract; never infer past dispatch from a new guard.</summary>
+    public bool? Dispatched { get; init; }
+    public IReadOnlyList<string> AttemptedStages { get; init; } = [];
+    public IReadOnlyList<string> CompletedStages { get; init; } = [];
+    public IReadOnlyList<string> Notes { get; init; } = [];
+}
 
 /// <summary>Cost of the last executed command: control-tree walks, their total time, and single-control re-reads.</summary>
 public sealed record ExecutionStats(int Walks, TimeSpan WalkElapsed, int Refreshes);

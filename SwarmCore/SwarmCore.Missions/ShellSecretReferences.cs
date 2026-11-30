@@ -65,16 +65,25 @@ public sealed partial class ShellSecretReferences(ICredentialStore? store)
 
     public async Task ThrowIfMissingAsync(CancellationToken ct)
     {
-        if (!_sawReference) return;
+        if (await MissingAsync(ct) is { } missing) throw new InvalidOperationException(missing);
+    }
+
+    /// <summary>
+    /// Why the references seen so far cannot be honored (no vault, or names the vault does not hold), or null when every one
+    /// resolved. A tool that has not started anything yet answers this as a refusal result; names are listed, values never.
+    /// </summary>
+    public async Task<string?> MissingAsync(CancellationToken ct)
+    {
+        if (!_sawReference) return null;
         if (store is null)
-            throw new InvalidOperationException("This host has no credential vault, so {{secret:name}} references cannot be resolved. Retry without secret references.");
-        if (_missing.Count == 0) return;
+            return "This host has no credential vault, so {{secret:name}} references cannot be resolved. Retry without secret references.";
+        if (_missing.Count == 0) return null;
         var known = await store.ListNamesAsync(ct);
         // Host-neutral: each host's own instructions say how a person saves a credential there.
         var hint = known.Count == 0
             ? "No credentials are stored yet; ask the user to save the one you need to their credential vault (never to paste it into the chat)."
             : "Stored credential names: " + string.Join(", ", known.Take(50)) + ". Use one of these as {{secret:<that-name>}}, or ask the user to save the missing one to their credential vault.";
-        throw new InvalidOperationException($"No stored credential named {string.Join(", ", _missing)}. {hint}");
+        return $"No stored credential named {string.Join(", ", _missing)}. {hint}";
     }
 
     /// <summary>
@@ -113,10 +122,14 @@ public sealed partial class ShellSecretReferences(ICredentialStore? store)
     }
 
     /// <summary>Replaces every resolved value in captured output with its reference so the model never sees it.</summary>
-    public string Scrub(string text)
+    public string Scrub(string text) => Scrub(text, minLength: 4);
+
+    internal string ScrubHostEvidence(string text) => Scrub(text, minLength: 1);
+
+    private string Scrub(string text, int minLength)
     {
         if (text.Length == 0) return text;
-        foreach (var (name, value) in _cache.Where(p => !string.IsNullOrEmpty(p.Value) && p.Value!.Length >= 4).OrderByDescending(p => p.Value!.Length))
+        foreach (var (name, value) in _cache.Where(p => p.Value is not null && p.Value.Length >= minLength).OrderByDescending(p => p.Value!.Length))
             text = text.Replace(value!, "{{secret:" + name + "}}", StringComparison.Ordinal);
         return text;
     }
@@ -156,12 +169,26 @@ public static class PlatformShell
     }
 
     /// <summary>
-    /// The shell selects its own SDK. A parent launched by another SDK (for example .NET 11 tests invoking the PATH
-    /// .NET 10 CLI) must not force that child's MSBuild tasks to load from the parent's SDK.
+    /// Clear inherited MSBuild task paths and honor a valid host-selected dotnet muxer for bare commands.
+    /// An explicit executable path remains the caller's choice and selects its own SDK.
     /// </summary>
     public static void RemoveParentSdkOverrides(ProcessStartInfo start)
     {
         start.Environment.Remove("MSBuildSDKsPath");
         start.Environment.Remove("MSBuildExtensionsPath");
+        // SDK hosts already publish the exact muxer for nested commands. PATH
+        // may still name an older SDK. Keep explicit executable choices intact.
+        if (!start.Environment.TryGetValue("DOTNET_HOST_PATH", out var host)
+            || string.IsNullOrWhiteSpace(host) || !Path.IsPathFullyQualified(host) || !File.Exists(host)
+            || !string.Equals(Path.GetFileName(host), OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet",
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return;
+        var bareDotnet = string.Equals(start.FileName, "dotnet", StringComparison.OrdinalIgnoreCase)
+            || OperatingSystem.IsWindows() && string.Equals(start.FileName, "dotnet.exe", StringComparison.OrdinalIgnoreCase);
+        var platformShell = start.FileName == "/bin/sh" || OperatingSystem.IsWindows()
+            && string.Equals(start.FileName, "cmd.exe", StringComparison.OrdinalIgnoreCase);
+        if (!bareDotnet && !platformShell) return;
+        if (bareDotnet) start.FileName = host;
+        start.Environment.TryGetValue("PATH", out var path);
+        start.Environment["PATH"] = Path.GetDirectoryName(host) + Path.PathSeparator + path;
     }
 }

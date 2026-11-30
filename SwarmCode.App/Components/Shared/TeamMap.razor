@@ -1,0 +1,55 @@
+@namespace SwarmCode.App.Components.Shared
+@using SwarmCore.Coding.Agents
+@using SwarmCore.Coding.Observability
+@using SwarmCode.App.Services
+
+<div class="sc-team-workspace">
+    <section class="sc-team-canvas" aria-label="Live team map">
+        <div class="sc-team-intro">
+            <div><div class="sc-observe-eyebrow">Team activity</div><h2>Work at a glance</h2><p>Follow the branches to see who started each agent. Select a card for the full story.</p></div>
+            <div class="sc-team-stats" aria-label="Agents shown by status">
+                <div><strong>@VisibleCount</strong><span>shown</span></div>
+                <div><strong>@CountTone("working")</strong><span>working</span></div>
+                <div><strong>@(CountTone("attention") + CountTone("failed"))</strong><span>need attention</span></div>
+                <div><strong>@CountTone("finished")</strong><span>turns finished</span></div>
+            </div>
+        </div>
+        @if (View.Groups.Count == 0)
+        {
+            <div class="sc-empty"><h2>No agents in this view</h2><p>Agents appear here when a chat delegates work. Use All to include earlier work.</p></div>
+        }
+        @foreach (var group in View.Groups)
+        {
+            <section class="sc-team-group" @key="group.RootId">
+                <header class="sc-team-root"><span class="sc-team-root__icon" aria-hidden="true">✦</span><div><span class="sc-observe-eyebrow">Starting conversation</span><a href="@AppNavigation.SessionUrl(group.RootId)">@GoalProgressView.Text(Titles.GetValueOrDefault(group.RootId, "Starting conversation"), 160)</a></div><span class="sc-team-root__count">@group.Nodes.Count @(group.Nodes.Count == 1 ? "agent" : "agents")</span>
+                @if (RootRoutes.GetValueOrDefault(group.RootId)?.LastOrDefault() is { } rootRoute)
+                { <span class="sc-team-root__route">Root model: @GoalProgressView.Text(rootRoute.Model, 100) · @TeamMapView.LocationLabel(rootRoute.Location)</span> }
+
+                </header>
+                <ul class="sc-team-nodes" aria-label="Agents in this team">
+                    @foreach (var node in group.Nodes.Where(n => n.ParentAgentId is null))
+                    { <TeamMapBranch Node="node" Nodes="group.Nodes" SelectedId="@SelectedId" Select="Select" @key="node.Agent.Id" /> }
+                </ul>
+            </section>
+        }
+        @if (View.Hidden > 0) { <p role="status">Showing @(View.Total - View.Hidden) of @View.Total agents. @View.Hidden agents are outside this bounded view.</p> }
+    </section>
+    <aside class="sc-agent-inspector" aria-label="Agent detail panel">
+        @if (Selected is { } selected)
+        {
+            <AgentDetailPanel Agent="selected" Titles="Titles" Stop="Stop" />
+        }
+        else { <div class="sc-empty"><h2>Choose an agent</h2><p>See its assignment, current state, saved result and report delivery here.</p></div> }
+    </aside>
+</div>
+@code {
+    [Parameter, EditorRequired] public TeamMapView View { get; set; } = new([], 0, 0);
+    [Parameter] public IReadOnlyDictionary<string, string> Titles { get; set; } = new Dictionary<string, string>();
+    [Parameter] public IReadOnlyDictionary<string, IReadOnlyList<AgentModelRoute>> RootRoutes { get; set; } = new Dictionary<string, IReadOnlyList<AgentModelRoute>>();
+    [Parameter] public string? SelectedId { get; set; }
+    [Parameter] public EventCallback<string> Select { get; set; }
+    [Parameter] public EventCallback<string> Stop { get; set; }
+    private AgentRecord? Selected => View.Groups.SelectMany(g => g.Nodes).FirstOrDefault(n => n.Agent.Id == SelectedId)?.Agent;
+    private int VisibleCount => View.Groups.Sum(g => g.Nodes.Count);
+    private int CountTone(string tone) => View.Groups.SelectMany(g => g.Nodes).Count(n => TeamMapView.Tone(n.Agent) == tone);
+}

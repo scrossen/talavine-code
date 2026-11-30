@@ -18,26 +18,63 @@
     [Parameter] public RenderFragment? ChildContent { get; set; }
     private readonly string _id = "chat-options-" + Guid.NewGuid().ToString("N");
     private ElementReference _root;
+    private Task? _initialization;
     private IJSObjectReference? _module;
+    private bool _disposed;
 
-    protected override async Task OnAfterRenderAsync(bool firstRender)
+    protected override Task OnAfterRenderAsync(bool firstRender)
     {
-        if (!firstRender) return;
-        // The shared composer popover positions above its trigger, follows zoom,
-        // and restores native Escape/light-dismiss behavior without clipping.
-        _module = await JS.InvokeAsync<IJSObjectReference>("import", "./_content/SwarmCore.Chat.Components/composerModelPicker.js");
-        await _module.InvokeVoidAsync("initialize", _root);
+        if (!firstRender || _disposed) return Task.CompletedTask;
+        _initialization = InitializeAsync();
+        return _initialization;
+    }
+
+    private async Task InitializeAsync()
+    {
+        IJSObjectReference? module = null;
+        try
+        {
+            module = await JS.InvokeAsync<IJSObjectReference>("import", "./_content/SwarmCore.Chat.Components/composerModelPicker.js");
+            if (_disposed) return;
+            await module.InvokeVoidAsync("initialize", _root, _id);
+            if (_disposed) return;
+            _module = module;
+            module = null;
+        }
+        catch (JSDisconnectedException) { }
+        finally
+        {
+            // If navigation interrupts setup, this continuation still owns the import.
+            if (module is not null) await ReleaseModuleAsync(module);
+        }
     }
 
     public async Task CloseAsync()
     {
-        if (_module is not null) await _module.InvokeVoidAsync("close", _root);
+        if (_initialization is { } initialization) await initialization;
+        if (_disposed || _module is not { } module) return;
+        try { await module.InvokeVoidAsync("close", _root); }
+        catch (JSDisconnectedException) { }
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_module is null) return;
-        try { await _module.InvokeVoidAsync("dispose", _root); await _module.DisposeAsync(); }
+        _disposed = true;
+        _root = default;
+        _initialization = null;
+        var module = _module;
+        _module = null;
+        if (module is not null) await ReleaseModuleAsync(module);
+    }
+
+    private async ValueTask ReleaseModuleAsync(IJSObjectReference module)
+    {
+        try { await module.InvokeVoidAsync("dispose", _id); }
         catch (JSDisconnectedException) { }
+        finally
+        {
+            try { await module.DisposeAsync(); }
+            catch (JSDisconnectedException) { }
+        }
     }
 }

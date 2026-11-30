@@ -13,6 +13,78 @@ namespace SwarmCode.Hosting.Tests;
 
 public sealed class GoalOutcomeInspectionTests : TempDirTest
 {
+    [Fact]
+    public void Legacy_oversized_launch_requires_an_identified_shell_call_and_a_literal_oversized_argument()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var now = DateTimeOffset.UtcNow;
+        var result = JsonSerializer.Serialize(new { content = new[] { new { type = "text",
+            text = "Win32Exception: An error occurred trying to start process 'powershell' with working directory 'C:\\fixture'. The filename or extension is too long." } } });
+        var receipt = new ContinualToolReceipt(Guid.NewGuid(), 1, 1, "launch", "codex.mcp_tool",
+            ContinualToolReceiptState.Completed, ContinualSideEffectClass.Exec, null, result, true, now, now) { WasDispatched = true };
+        string Input(string server, string argument) => JsonSerializer.Serialize(new { server, tool = "shell_exec",
+            arguments = new { fileName = "powershell", argumentList = new[] { argument } } });
+        var inspector = new OwnHostProcessCompletionInspector();
+        var oversized = new string('x', 32767);
+        Assert.Equal(ContinualReceiptResolutionOutcome.KnownNoEffect,
+            inspector.InspectLegacyOversizedLaunch(receipt, Input("swarmcode", oversized))?.Outcome);
+        Assert.Null(inspector.InspectLegacyOversizedLaunch(receipt, Input("other", oversized)));
+        Assert.Null(inspector.InspectLegacyOversizedLaunch(receipt, Input("swarmcode", "short")));
+    }
+
+    [Theory]
+    [InlineData("https://crm.talavine.com/mcp", "crm.execute_sql", "Wait a moment, then try again.", true)]
+    [InlineData("https://example.com/mcp", "crm.execute_sql", "Wait a moment, then try again.", false)]
+    [InlineData("https://crm.talavine.com/mcp", "crm.send", "Wait a moment, then try again.", false)]
+    [InlineData("https://crm.talavine.com/mcp", "crm.execute_sql", "Connection timed out.", false)]
+    public async Task Native_crm_budget_rejection_proves_no_effect_only_for_exact_read(
+        string endpoint, string tool, string ending, bool expected)
+    {
+        Assert.Null(new SwarmCode.Hosting.Mcp.ExternalMcpServersFile(Paths).UpsertHttp("fixture-crm", endpoint));
+        var id = Guid.NewGuid();
+        var receipt = new ContinualToolReceipt(id, 1, 1, "rate-limit", "codex.mcp_tool",
+            ContinualToolReceiptState.Completed, ContinualSideEffectClass.Unknown,
+            JsonSerializer.Serialize(new { server = "fixture-crm", tool, arguments = new { sql = "SELECT 1" } }),
+            JsonSerializer.Serialize(new { content = new[] { new { type = "text", text = "crm.execute_sql is limited to 20 calls every 60 seconds per person. " + ending } }, structuredContent = (object?)null, _meta = (object?)null }),
+            true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow) { WasDispatched = true };
+
+        var goal = new ContinualObjectiveSnapshot
+        {
+            Id = id, Surface = "coding-goal", PartitionKey = CodingGoalOrchestrator.Partition,
+            IdempotencyKey = "fixture", ConversationId = "fixture", ExecutorKey = CodingGoalOrchestrator.ExecutorKey,
+            ObjectiveText = "Inspect receipt", ObjectiveSummary = "Inspect receipt",
+            Authority = ContinualObjectiveAuthority.UserRequested("fixture"),
+        };
+        var result = await new CrmRateLimitOutcomeInspector(Paths).InspectAsync(goal, receipt);
+        Assert.Equal(expected ? ContinualReceiptResolutionOutcome.KnownNoEffect : (ContinualReceiptResolutionOutcome?)null, result?.Outcome);
+    }
+
+    private sealed class CompletionGate(int blockOnCall) : ICodingGoalOutcomeInspector, ICodingGoalCompletionGate
+    {
+        public string Identity => "test-plan-gate";
+        public int Calls;
+        public Task<CodingGoalOutcomeInspection?> InspectAsync(ContinualObjectiveSnapshot goal, ContinualToolReceipt target, CancellationToken ct = default)
+            => Task.FromResult<CodingGoalOutcomeInspection?>(null);
+        public Task<ContinualAcceptanceVerdict?> CheckCompletionAsync(ContinualObjectiveSnapshot goal, CancellationToken ct)
+            => Task.FromResult<ContinualAcceptanceVerdict?>(++Calls >= blockOnCall ? new(ContinualAcceptanceOutcome.NeedsUserHelp, "Approved plan changed during verification") : null);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Completion_gate_blocks_before_or_after_independent_acceptance(int blockOnCall)
+    {
+        var store = new FileCodingGoalStore(Paths);
+        var request = SwarmCodeTurnPolicy.Apply(new CodingTurnRequest { ConversationId = "plan-gate", UserMessage = "Verify the approved work" },
+            CodingPermissionPolicy.AutoNoRules, "test-user");
+        var gate = new CompletionGate(blockOnCall);
+        var goals = new CodingGoalOrchestrator(new Runner(), store, new Acceptance(), outcomeInspectors: [gate]);
+        var goal = await goals.StartAsync(request);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await foreach (var item in goals.RunAsync(request, goal.Id, timeout.Token)) { }
+        Assert.NotEqual(ContinualObjectiveStatus.Completed, (await store.GetAsync(goal.Id))!.Status);
+        Assert.True(gate.Calls >= blockOnCall);
+    }
     private sealed class Runner : ICodingTurnOrchestrator
     {
         public IReadOnlyList<CodingLane> Lanes => [];
@@ -53,7 +125,8 @@ public sealed class GoalOutcomeInspectionTests : TempDirTest
     }
 
     private async Task<(FileCodingGoalStore Store, CodingTurnRequest Request, ContinualObjectiveSnapshot Goal, ContinualToolReceipt Target)> Seed(
-        string userMessage = "Verify the saved result and finish remaining work.", CodingWorkspace? workspace = null)
+        string userMessage = "Verify the saved result and finish remaining work.", CodingWorkspace? workspace = null,
+        Func<ContinualToolReceipt, ContinualToolReceipt>? targetOverride = null)
     {
         var store = new FileCodingGoalStore(Paths);
         var request = SwarmCodeTurnPolicy.Apply(new CodingTurnRequest
@@ -66,12 +139,39 @@ public sealed class GoalOutcomeInspectionTests : TempDirTest
         var target = new ContinualToolReceipt(goal.Id, 1, 1, "write-once", "synthetic.external-send",
             ContinualToolReceiptState.Completed, ContinualSideEffectClass.ExternalSend, "{\"key\":\"once\"}",
             "Transport disconnected after dispatch.", true, now, now);
+        if (targetOverride is not null) target = targetOverride(target);
         Assert.True(await store.UpsertReceiptAsync(goal.Id, lease.Token, target));
         Assert.True(await store.ApplyTransitionAsync(goal.Id, lease.Token, new(ContinualObjectiveStatus.Uncertain,
             now, now, null, "Retained artifact", "Inspect prior outcome", null, null, 0)));
         goal = (await store.GetAsync(goal.Id))!;
         Assert.True(await store.ControlAsync(goal.Id, goal.Version, CodingGoalControl.Resume, DateTimeOffset.UtcNow));
         return (store, request, (await store.GetAsync(goal.Id))!, target);
+    }
+
+    [Fact]
+    public async Task Refused_desktop_activation_reconciles_in_the_real_goal_store_and_continues_without_click_replay()
+    {
+        var h = await Seed(targetOverride: target =>
+        {
+            const string message = "Could not bring w1 (Browser: Draft) to the front: the OS refused activation.";
+            var result = JsonSerializer.Serialize(new { Ok = false, Text = message, Error = message, FailureCategory = "os-refused",
+                Data = new { kind = "click", message, category = "os-refused", attemptedStages = Array.Empty<string>(),
+                    completedStages = Array.Empty<string>(), notes = Array.Empty<string>() }, Dispatched = true, OutcomeUncertain = true });
+            return target with { ToolName = "codex.mcp_tool", InputJson = """{"server":"swarmcode","tool":"desktop_act","arguments":{"window":"w1","control":"c1","action":"double-click"}}""",
+                Result = JsonSerializer.Serialize(new { content = new[] { new { type = "text", text = result } } }), WasDispatched = true };
+        });
+        var runner = new Runner();
+        var goals = new CodingGoalOrchestrator(runner, h.Store, new Acceptance(), outcomeInspectors: [new OwnHostDesktopActionInspector()]);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await foreach (var item in goals.RunAsync(h.Request, h.Goal.Id, timeout.Token)) { }
+        var saved = (await new FileCodingGoalStore(Paths).GetAsync(h.Goal.Id))!;
+        Assert.Equal(h.Goal.Id, saved.Id); Assert.Equal(ContinualObjectiveStatus.Completed, saved.Status);
+        Assert.Equal(1, runner.Calls);
+        var prior = saved.Receipts.Single(r => r.ToolCallId == h.Target.ToolCallId);
+        Assert.Equal(JsonSerializer.Serialize(h.Target), JsonSerializer.Serialize(prior with { HostResolution = null }));
+        Assert.True(ContinualReceiptResolutionPolicy.IsResolved(prior, saved.Receipts));
+        Assert.Single(saved.Receipts, r => r.ToolName == "host.goal-outcome-inspection");
+        Assert.Single(saved.Receipts, r => r.ToolCallId == h.Target.ToolCallId);
     }
 
     [Fact]
@@ -124,7 +224,7 @@ public sealed class GoalOutcomeInspectionTests : TempDirTest
         Assert.Equal(JsonSerializer.Serialize(h.Target), JsonSerializer.Serialize(prior with { HostResolution = null }));
         Assert.Equal(supported, ContinualReceiptResolutionPolicy.IsResolved(prior, saved.Receipts));
         Assert.Equal(supported ? 1 : 0, saved.Receipts.Count(x => x.ToolName == "host.goal-outcome-inspection"));
-        Assert.Contains(events.OfType<CodingGoalRecoveryProgress>(), x => x.Summary.Contains("InvalidOperationException"));
+        Assert.Contains(events.OfType<CodingGoalRecoveryProgress>(), x => x.Summary.Contains("One check was unavailable"));
         Assert.DoesNotContain(events.OfType<CodingGoalRecoveryProgress>(), x => x.Summary.Contains("Synthetic inspector unavailable."));
         Assert.Null(saved.LeaseToken);
     }

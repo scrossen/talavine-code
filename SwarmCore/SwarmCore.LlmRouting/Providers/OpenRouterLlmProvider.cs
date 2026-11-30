@@ -14,7 +14,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// such as <c>openai/gpt-5-mini</c> plus documented aliases like
 /// <c>~openai/gpt-latest</c>.
 /// </summary>
-public class OpenRouterLlmProvider : OpenAILlmProvider
+public partial class OpenRouterLlmProvider : OpenAILlmProvider, ILlmImageGenerationProvider, ILlmImagePricingProvider
 {
     private static readonly OpenRouterProviderPack Pack =
         ProviderPackCatalog.GetRequired("OpenRouter").OpenRouter!;
@@ -26,8 +26,11 @@ public class OpenRouterLlmProvider : OpenAILlmProvider
 
     public override async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var apiKey = await GetApiKeyAsync().ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         using var client = HttpClientFactory.CreateClient();
-        ApplyDefaultRequestHeaders(client, await GetApiKeyAsync().ConfigureAwait(false));
+        ApplyDefaultRequestHeaders(client, apiKey);
         // This endpoint retains the account's provider/privacy/guardrail preferences.
         using var response = await client.GetAsync($"{BaseUrl}/models/user", cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();

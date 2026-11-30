@@ -10,6 +10,7 @@ namespace SwarmCore.Agent.Continual;
 public sealed class InMemoryContinualObjectiveStore : IContinualObjectiveStore
 {
     public bool SupportsRetainedVerificationCandidates => true;
+    public bool SupportsRemainingWorkContinuation => true;
     private readonly object _gate = new();
     private readonly ConcurrentDictionary<Guid, ContinualObjectiveSnapshot> _rows = new();
     private readonly Dictionary<ObjectiveIdentity, Guid> _identity = new();
@@ -304,6 +305,16 @@ public sealed class InMemoryContinualObjectiveStore : IContinualObjectiveStore
         {
             if (!TryGetLeased(objectiveId, leaseToken, _time.GetUtcNow(), out var row))
                 return Task.FromResult(false);
+            if (transition.ContinueSettledWork && (row.Mission is not null
+                || row.VerificationCandidate?.Provenance != "execution-checkpoint"
+                || ContinualVerificationCandidatePolicy.RequiresCorrectionProvenance(row.VerificationCandidate)
+                || !ContinualVerificationCandidatePolicy.Matches(row, row.LastOutput ?? string.Empty)
+                || transition.ExpectedVerificationCandidate is null
+                || transition.ClearVerificationCandidate || transition.RetainVerificationCandidate
+                || transition.Status != ContinualObjectiveStatus.InProgress || transition.ReleaseLease
+                || transition.LastOutput != row.LastOutput
+                || row.Receipts.Any(r => ContinualReceiptResolutionPolicy.NeedsInspection(r, row.Receipts))))
+                return Task.FromResult(false);
             if (transition.RetainVerificationCandidate
                 && (transition.Status != ContinualObjectiveStatus.Uncertain
                     || transition.NextAttemptAtUtc is not null
@@ -323,9 +334,9 @@ public sealed class InMemoryContinualObjectiveStore : IContinualObjectiveStore
             {
                 Status = transition.Status,
                 VerificationHistory = transition.Verification is { } verification ? [.. row.VerificationHistory, verification] : row.VerificationHistory,
-                VerificationCandidatePending = !transition.ClearVerificationCandidate && (transition.RetainVerificationCandidate
+                VerificationCandidatePending = !transition.ClearVerificationCandidate && !transition.ContinueSettledWork && (transition.RetainVerificationCandidate
                     || transition.Status == ContinualObjectiveStatus.VerificationPending),
-                VerificationCandidate = transition.ClearVerificationCandidate ? null : row.VerificationCandidate,
+                VerificationCandidate = transition.ClearVerificationCandidate || transition.ContinueSettledWork ? null : row.VerificationCandidate,
                 HasPossibleSideEffects = !transition.ClearVerificationCandidate && row.HasPossibleSideEffects,
                 UpdatedAtUtc = transition.UpdatedAtUtc,
                 LastProgressAtUtc = transition.LastProgressAtUtc,

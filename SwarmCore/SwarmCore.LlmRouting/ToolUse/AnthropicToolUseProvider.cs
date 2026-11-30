@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
 using SwarmCore.LlmRouting.ProviderPacks;
@@ -14,35 +15,44 @@ namespace SwarmCore.LlmRouting.ToolUse;
 /// Anthropic tool-use translator. Speaks the <c>/v1/messages</c> endpoint
 /// with native <c>tool_use</c> / <c>tool_result</c> content blocks.
 /// </summary>
-public sealed class AnthropicToolUseProvider : IToolUseProvider
+public sealed class AnthropicToolUseProvider : IToolUseProvider, IInertTextTransport
 {
-    private const string MessagesUrl = "https://api.anthropic.com/v1/messages";
     private const string AnthropicApiVersion = "2023-06-01";
 
+    private readonly string _messagesUrl;
     private readonly ILlmApiKeyProvider _apiKeyProvider;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<AnthropicToolUseProvider> _logger;
 
+    public bool SupportsInertText(string model) => !string.IsNullOrWhiteSpace(model);
     public string ProviderName => "Claude";
 
     public AnthropicToolUseProvider(
         ILlmApiKeyProvider apiKeyProvider,
         IHttpClientFactory httpClientFactory,
         ILogger<AnthropicToolUseProvider> logger)
+        : this(apiKeyProvider, httpClientFactory, logger, null) { }
+
+    public AnthropicToolUseProvider(
+        ILlmApiKeyProvider apiKeyProvider,
+        IHttpClientFactory httpClientFactory,
+        ILogger<AnthropicToolUseProvider> logger,
+        IOptions<ClaudeProviderOptions>? options)
     {
         _apiKeyProvider = apiKeyProvider;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        var endpoint = options?.Value.Endpoint;
+        var baseUrl = string.IsNullOrWhiteSpace(endpoint) ? ProviderPackCatalog.GetRequired("Claude").DirectApi!.BaseUrl : endpoint.Trim();
+        _messagesUrl = $"{baseUrl.TrimEnd('/')}/messages";
     }
-
-    /// <summary>For testing — allows overriding the endpoint URL (e.g. via a fake HttpMessageHandler).</summary>
-    internal string EndpointOverride { get; init; } = MessagesUrl;
 
     public async Task<ChatToolUseResponse> ChatAsync(ChatToolUseRequest request, CancellationToken ct)
     {
         var model = request.Options?.OverrideModel ?? throw new InvalidOperationException(
             "AnthropicToolUseProvider requires LlmRouterOptions.OverrideModel to be set.");
 
+        if (request.RequireInertTextTransport) InertTextProtocol.ValidateCloudRequest(request, ProviderName);
         var apiKey = await _apiKeyProvider.GetApiKeyAsync("Claude");
         if (string.IsNullOrEmpty(apiKey))
         {
@@ -52,7 +62,7 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         var nameMap = BuildNameMap(request);
         var payload = BuildRequestPayload(request, model);
 
-        using var http = _httpClientFactory.CreateClient();
+        using var http = _httpClientFactory.CreateClient(request.RequireInertTextTransport ? LlmRouter.TaskBudgetHttpClient : string.Empty);
         // Disable HttpClient's default 100s timeout — the caller's CT (engine
         // HardTimeout, default 10 min) is authoritative. Large Claude Opus
         // tool-use responses can exceed 100s on their own.
@@ -61,9 +71,10 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         http.DefaultRequestHeaders.Add("anthropic-version", AnthropicApiVersion);
 
         using var response = await ToolUseHttpRetry.SendAsync(http,
-            () => new HttpRequestMessage(HttpMethod.Post, EndpointOverride) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
-            HttpCompletionOption.ResponseContentRead, _logger, "Anthropic", ct);
-        var body = await response.Content.ReadAsStringAsync(ct);
+            () => new HttpRequestMessage(HttpMethod.Post, _messagesUrl) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
+            request.RequireInertTextTransport ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
+            _logger, "Anthropic", ct, request.RequireInertTextTransport ? 1 : ToolUseHttpRetry.DefaultMaxAttempts);
+        var body = request.RequireInertTextTransport ? await InertTextProtocol.ReadBodyAsync(response, ct) : await response.Content.ReadAsStringAsync(ct);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -74,11 +85,12 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
                 response.StatusCode);
         }
 
-        return ParseResponse(body, model, nameMap);
+        return ParseResponse(body, model, nameMap, request.RequireInertTextTransport);
     }
 
     public async IAsyncEnumerable<ToolUseStreamEvent> StreamAsync(ChatToolUseRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
+        if (request.RequireInertTextTransport) throw new NotSupportedException("Tool-free edits require a single buffered response.");
         var model = request.Options?.OverrideModel ?? throw new InvalidOperationException(
             "AnthropicToolUseProvider requires LlmRouterOptions.OverrideModel to be set.");
 
@@ -101,7 +113,7 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         http.DefaultRequestHeaders.Add("anthropic-version", AnthropicApiVersion);
 
         using var response = await ToolUseHttpRetry.SendAsync(http,
-            () => new HttpRequestMessage(HttpMethod.Post, EndpointOverride) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
+            () => new HttpRequestMessage(HttpMethod.Post, _messagesUrl) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
             HttpCompletionOption.ResponseHeadersRead, _logger, "Anthropic", ct);
 
         if (!response.IsSuccessStatusCode)
@@ -125,30 +137,32 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         var textBuilder = new StringBuilder();
         var finalToolCalls = new List<ToolUsePart>();
         string? stopReason = null;
-        ChatUsage? usage = null;
+        var evidence = new ToolUseResponseEvidence();
+        int? inputTokens = null, outputTokens = null, cached = 0, created = 0;
+        var outputReportedByDelta = false;
+        var messageStopped = false;
 
         await foreach (var sse in SseParser.ParseAsync(body, ct))
         {
-            JsonNode? node;
-            try { node = JsonNode.Parse(sse.Data); }
-            catch (JsonException) { continue; }
-            if (node is not JsonObject evt) continue;
+            if (evidence.ReadFrame(sse.Data) is not { } evt) continue;
             var type = (string?)evt["type"];
 
             switch (type)
             {
                 case "message_start":
                     // Usage input tokens arrive here.
-                    if (evt["message"] is JsonObject ms && ms["usage"] is JsonObject startUsage)
+                    if (evt["message"] is JsonObject message)
                     {
-                        var input = (int?)startUsage["input_tokens"] ?? 0;
-                        var output = (int?)startUsage["output_tokens"] ?? 0;
-                        // Anthropic's input_tokens excludes cached and cache-written tokens; InputTokens is the
-                        // total the request carried, with the cache split kept alongside for accounting.
-                        var cached = (int?)startUsage["cache_read_input_tokens"] ?? 0;
-                        var created = (int?)startUsage["cache_creation_input_tokens"] ?? 0;
-                        usage = new ChatUsage(input + cached + created, output) { CachedInputTokens = cached, CacheCreationInputTokens = created };
+                        evidence.ObserveModel(message, "model");
+                        if (evidence.ReadUsageObject(message, "usage") is { } startUsage)
+                        {
+                            evidence.ObserveCumulativeCount(startUsage, "input_tokens", ref inputTokens);
+                            evidence.ObserveCumulativeCount(startUsage, "output_tokens", ref outputTokens);
+                            evidence.ObserveCumulativeCount(startUsage, "cache_read_input_tokens", ref cached, nullMeansNoUpdate: true);
+                            evidence.ObserveCumulativeCount(startUsage, "cache_creation_input_tokens", ref created, nullMeansNoUpdate: true);
+                        }
                     }
+                    else evidence.MarkAmbiguous();
                     break;
 
                 case "content_block_start":
@@ -156,6 +170,8 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
                     var index = (int?)evt["index"] ?? 0;
                     if (evt["content_block"] is not JsonObject cb) break;
                     var blockType = (string?)cb["type"];
+                    // This adapter does not opt into mixed-model server fallback accounting.
+                    if (blockType == "fallback") evidence.MarkAmbiguous();
                     var acc = new AnthropicBlockAccumulator { Type = blockType ?? "text" };
                     if (blockType == "tool_use")
                     {
@@ -226,11 +242,15 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
                         var sr = (string?)msgDelta["stop_reason"];
                         if (!string.IsNullOrEmpty(sr)) stopReason = sr;
                     }
-                    if (evt["usage"] is JsonObject deltaUsage)
+                    if (evidence.ReadUsageObject(evt, "usage") is { } deltaUsage)
                     {
-                        var outputTokens = (int?)deltaUsage["output_tokens"] ?? 0;
-                        // Keep the cache counters reported at message_start; the delta only carries output.
-                        usage = (usage ?? new ChatUsage(0, 0)) with { OutputTokens = outputTokens };
+                        evidence.ObserveCumulativeCount(deltaUsage, "input_tokens", ref inputTokens, nullMeansNoUpdate: true);
+                        evidence.ObserveCumulativeCount(deltaUsage, "cache_read_input_tokens", ref cached, nullMeansNoUpdate: true);
+                        evidence.ObserveCumulativeCount(deltaUsage, "cache_creation_input_tokens", ref created, nullMeansNoUpdate: true);
+                        outputReportedByDelta |= evidence.ObserveCumulativeCount(deltaUsage, "output_tokens", ref outputTokens);
+                        if (deltaUsage["iterations"] is JsonArray iterations
+                            && iterations.OfType<JsonObject>().Any(iteration => (string?)iteration["type"] == "fallback_message"))
+                            evidence.MarkAmbiguous();
                     }
                     break;
                 }
@@ -243,6 +263,8 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
                     throw ProviderErrorRecord.FromAnthropic(evt["error"], "stream");
 
                 case "message_stop":
+                    messageStopped = true;
+                    break;
                 case "ping":
                 default:
                     break;
@@ -267,7 +289,8 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
             ErrorMessage = RefusalMessage(stopReason, textBuilder.ToString()),
             Provider = "Claude",
             Model = model,
-            Usage = usage
+            ModelIdentity = evidence.ModelIdentity,
+            Usage = BuildUsage(inputTokens, outputTokens, cached, created, messageStopped && outputReportedByDelta && !evidence.UsageIsAmbiguous)
         });
     }
 
@@ -383,6 +406,11 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
             ["messages"] = messages
         };
 
+        if (request.RequireInertTextTransport)
+        {
+            if (systemText.Length > 0) payload["system"] = systemText.ToString();
+            return payload;
+        }
         var effort = SwarmCore.LlmRouting.Providers.ClaudeEffortSettings.Resolve(model,
             request.Options?.GenerationParameters, request.Options?.ExecutionSettings);
         if (effort is not null) payload["output_config"] = new JsonObject { ["effort"] = effort };
@@ -500,13 +528,26 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         return arr;
     }
 
-    private ChatToolUseResponse ParseResponse(string body, string model, IReadOnlyDictionary<string, string> nameMap)
+    private ChatToolUseResponse ParseResponse(string body, string model, IReadOnlyDictionary<string, string> nameMap, bool inert = false)
     {
-        using var doc = JsonDocument.Parse(body);
+        using var doc = inert ? InertTextProtocol.Parse(body) : JsonDocument.Parse(body);
         var root = doc.RootElement;
 
         string? text = null;
         var toolCalls = new List<ToolUsePart>();
+        var modelIsAmbiguous = ToolUseResponseEvidence.ReadUniqueField(root, "content") is null;
+        if (inert)
+        {
+            if (InertTextProtocol.String(root, "type") != "message" || InertTextProtocol.String(root, "role") != "assistant"
+                || InertTextProtocol.String(root, "stop_reason") is not ("end_turn" or "refusal")
+                || InertTextProtocol.HasData(root, "error") || InertTextProtocol.HasData(root, "container")
+                || InertTextProtocol.Field(root, "content") is not { ValueKind: JsonValueKind.Array } blocks
+                || blocks.EnumerateArray().Any(b => InertTextProtocol.String(b, "type") != "text"
+                    || InertTextProtocol.String(b, "text") is null || !InertTextProtocol.EmptyOrAbsentArray(b, "citations")
+                    || b.EnumerateObject().Any(field => field.Name is not ("type" or "text" or "citations")))
+                || InertTextProtocol.String(root, "stop_reason") == "end_turn" && blocks.GetArrayLength() == 0)
+                throw InertTextProtocol.InvalidReply();
+        }
 
         if (root.TryGetProperty("content", out var contentArr) && contentArr.ValueKind == JsonValueKind.Array)
         {
@@ -532,6 +573,9 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
                             : new JsonObject();
                         toolCalls.Add(new ToolUsePart(id, name, inputNode ?? new JsonObject()));
                         break;
+                    case "fallback":
+                        modelIsAmbiguous = true;
+                        break;
                     // Ignore other block types (thinking, etc.) for now.
                 }
             }
@@ -549,13 +593,17 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
         };
 
         ChatUsage? usage = null;
-        if (root.TryGetProperty("usage", out var usageEl))
+        if (ToolUseResponseEvidence.ReadUniqueField(root, "usage") is { ValueKind: JsonValueKind.Object } usageEl)
         {
-            var input = usageEl.TryGetProperty("input_tokens", out var it) ? it.GetInt32() : 0;
-            var output = usageEl.TryGetProperty("output_tokens", out var ot) ? ot.GetInt32() : 0;
-            var cached = usageEl.TryGetProperty("cache_read_input_tokens", out var cr) && cr.ValueKind == JsonValueKind.Number ? cr.GetInt32() : 0;
-            var created = usageEl.TryGetProperty("cache_creation_input_tokens", out var cc) && cc.ValueKind == JsonValueKind.Number ? cc.GetInt32() : 0;
-            usage = new ChatUsage(input + cached + created, output) { CachedInputTokens = cached, CacheCreationInputTokens = created };
+            var iterations = ToolUseResponseEvidence.ReadUniqueField(usageEl, "iterations");
+            modelIsAmbiguous |= iterations is null || iterations is { ValueKind: JsonValueKind.Array } array
+                && array.EnumerateArray().Any(iteration => ToolUseResponseEvidence.ReadUniqueField(iteration, "type")
+                    is { ValueKind: JsonValueKind.String } type && type.ValueEquals("fallback_message"));
+            usage = BuildUsage(ToolUseResponseEvidence.ReadCount(usageEl, "input_tokens"),
+                ToolUseResponseEvidence.ReadCount(usageEl, "output_tokens"),
+                ToolUseResponseEvidence.ReadCount(usageEl, "cache_read_input_tokens", missingValue: 0, nullMeansMissing: true),
+                ToolUseResponseEvidence.ReadCount(usageEl, "cache_creation_input_tokens", missingValue: 0, nullMeansMissing: true),
+                terminal: !modelIsAmbiguous);
         }
 
         return new ChatToolUseResponse
@@ -564,10 +612,25 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider
             ToolCalls = toolCalls,
             StopReason = stopReason,
             FailureCategory = RefusalCategory(stopReasonStr),
-            ErrorMessage = RefusalMessage(stopReasonStr, text),
+            ErrorMessage = RefusalMessage(stopReasonStr, inert ? null : text),
             Provider = "Claude",
             Model = model,
+            ModelIdentity = modelIsAmbiguous ? new(null) : ToolUseResponseEvidence.ReadModel(root, "model"),
             Usage = usage
+        };
+    }
+
+    private static ChatUsage? BuildUsage(int? input, int? output, int? cached, int? created, bool terminal)
+    {
+        // Anthropic input_tokens excludes cached and cache-written input.
+        if (input is null && output is null && cached is not > 0 && created is not > 0) return null;
+        var totalInput = (long)(input ?? 0) + (cached ?? 0) + (created ?? 0);
+        if (totalInput + (output ?? 0) > int.MaxValue) return null;
+        return new((int)totalInput, output ?? 0)
+        {
+            CachedInputTokens = cached ?? 0,
+            CacheCreationInputTokens = created ?? 0,
+            Estimated = !terminal || input is null || output is null || cached is null || created is null,
         };
     }
 

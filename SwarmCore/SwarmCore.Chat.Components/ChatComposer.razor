@@ -76,9 +76,11 @@
     [Parameter] public string SendLabel { get; set; } = "Send";
     [Parameter] public bool Disabled { get; set; }
     [Parameter] public bool HasAttachments { get; set; }
-    /// <summary>Invoked with the trimmed text when the user sends. The composer clears itself first.
+    /// <summary>Invoked with the trimmed text when the user sends.
     /// Also raised while running (hosts may queue or steer). ShowSendWhileRunning displays a send action alongside Stop.</summary>
     [Parameter] public EventCallback<string> OnSend { get; set; }
+    /// <summary>When set, submits the exact draft and lets the host clear the value after admission.</summary>
+    [Parameter] public EventCallback<string> OnSendDraft { get; set; }
     [Parameter] public EventCallback OnStop { get; set; }
     [Parameter] public RenderFragment? Toolbar { get; set; }
     [Parameter] public RenderFragment? Hint { get; set; }
@@ -247,6 +249,11 @@
 
         _slashDismissed = false;
         _slashBrowsing = false;
+        if (OnSendDraft.HasDelegate)
+        {
+            await OnSendDraft.InvokeAsync(_value);
+            return;
+        }
         await SetValueAsync(string.Empty);
         await OnSend.InvokeAsync(text);
     }

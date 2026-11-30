@@ -80,11 +80,19 @@ public static class ContinualVerificationCandidatePolicy
         objective.VerificationCandidate is null ? null : Identity(objective.VerificationCandidate),
         Hash(objective.LastOutput ?? string.Empty), AuthorityHash(objective));
     public static bool MatchesExpectation(ContinualObjectiveSnapshot objective, ContinualVerificationExpectation expected)
-        => Expect(objective) == expected;
+        => Expect(objective) == (expected with { ReceiptsSha256 = null })
+            && (expected.ReceiptsSha256 is null || expected.ReceiptsSha256 == ReceiptHash(objective));
+    public static string ReceiptHash(ContinualObjectiveSnapshot objective) => Hash(JsonSerializer.Serialize(objective.Receipts));
+    public static ContinualVerificationExpectation Expect(ContinualObjectiveSnapshot objective, string receiptsSha256)
+        => Expect(objective) with { ReceiptsSha256 = receiptsSha256 };
 }
 
 /// <summary>Exact retained audit baseline, not an authorization supplied by a model.</summary>
-public sealed record ContinualVerificationExpectation(string? CandidateSha256, string OutputSha256, string AuthoritySha256);
+public sealed record ContinualVerificationExpectation(string? CandidateSha256, string OutputSha256, string AuthoritySha256)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReceiptsSha256 { get; init; }
+}
 
 /// <summary>Host verification persistence crossed a commit boundary without an exact acknowledgment. Never treat this as executor failure or permission to replay.</summary>
 public class ContinualVerificationCommitUnknownException(Guid objectiveId)

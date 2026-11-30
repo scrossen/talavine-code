@@ -43,6 +43,9 @@ public sealed class CodingOptions
     /// <summary>Tool ids offered to the model. Empty means every tool the registrar published.</summary>
     public List<string> EnabledToolIds { get; set; } = [];
 
+    /// <summary>Optional positive output-token ceiling for each API-engine model request in a turn. Null preserves the provider's existing output policy.</summary>
+    public int? MaxOutputTokens { get; set; }
+
     /// <summary>Maximum engine iterations per turn (unattended turns only; user-requested turns are unbounded).</summary>
     public int MaxIterations { get; set; } = 60;
 

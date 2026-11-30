@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using SwarmCode.Hosting.Goals;
 using SwarmCore.Agent.Continual;
 using SwarmCore.Coding.Goals;
@@ -10,6 +11,26 @@ public sealed class FileCodingGoalStoreTests : TempDirTest
     private sealed class FixedTime : TimeProvider { public override DateTimeOffset GetUtcNow() => Now; }
 
     private FileCodingGoalStore Store() => new(Paths, new FixedTime());
+
+    [Fact]
+    public async Task Saved_goal_retains_local_verification_hold_after_session_relaxes_and_store_reopens()
+    {
+        var sessions = new WorkspaceSessionCatalog(Paths);
+        var session = await sessions.CreateAsync(Tmp);
+        await sessions.SetLocalInferenceOnlyAsync(session.Id, true, 0);
+        var goal = await Store().CreateOrJoinAsync(Start() with { ConversationId = session.Id }, Now);
+        await Store().RetainLocalInferenceOnlyAsync(goal.Id);
+        await sessions.SetLocalInferenceOnlyAsync(session.Id, false, 1);
+        var reopened = (await Store().GetAsync(goal.Id))!;
+        Assert.True(CodingGoalPayload.Read(reopened).LocalInferenceOnly);
+        var collection = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+        collection.AddSingleton(sessions);
+        using var services = collection.BuildServiceProvider();
+        var judge = new SwarmCodeGoalAcceptance(services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>());
+        var verdict = await judge.EvaluateAsync(new(goal.Id, "private-fixture-marker", "result", [], true) { Objective = reopened });
+        Assert.Equal(ContinualAcceptanceOutcome.VerificationUnavailable, verdict.Outcome);
+        Assert.True(verdict.EvaluationUnavailable);
+    }
 
     [Fact]
     public async Task Resume_clears_only_generated_pause_feedback_and_initializes_legacy_reference_defaults()

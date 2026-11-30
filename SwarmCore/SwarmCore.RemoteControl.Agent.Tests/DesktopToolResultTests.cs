@@ -37,6 +37,17 @@ public sealed class DesktopToolResultTests : IDisposable
     }
 
     [Fact]
+    public void FailedReadsAndSerializedRepliesCannotSupplyTrustedObservationProof()
+    {
+        var failed = Invoke(Tools(BigPage()), DesktopControlTools.InspectTool, new() { ["window"] = "missing-window" });
+        Assert.False(failed.Ok);
+        Assert.False(failed.ReadCompleted);
+        var reply = DesktopControlTools.ResultFromReply(DesktopControlTools.InspectTool, new(),
+            new() { ["ok"] = true, ["text"] = "claimed observation", ["readCompleted"] = true });
+        Assert.False(reply.ReadCompleted);
+    }
+
+    [Fact]
     public void CaptureExposesOnlyTheScaledImageAndItsCoordinateMapping()
     {
         var desktop = BigPage();
@@ -82,6 +93,10 @@ public sealed class DesktopToolResultTests : IDisposable
 
         Assert.True(result.Ok, result.Error);
         var rows = result.Text.Split('\n').Skip(1).Where(l => System.Text.RegularExpressions.Regex.IsMatch(l, @"^c\d+ ")).ToArray();
+        Assert.True(result.ReadCompleted);
+        Assert.True(result.NoPhysicalAction);
+        Assert.False(SwarmCore.Abstractions.Tools.ToolDispatchEvidence.WasNotExecuted(result, readOnly: true, failed: false));
+        Assert.DoesNotContain("readCompleted", JsonSerializer.Serialize(result, DesktopControlTools.Json));
         Assert.Equal(60, rows.Length);
         Assert.Equal(30, rows.Count(r => r.Contains(" button ")));
         Assert.Contains("40 more controls not shown; narrow with controlType or nameContains", result.Text);

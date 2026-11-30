@@ -45,6 +45,16 @@ public sealed class ProjectLifecycleTests
                 Assert.False(state.HasProject);
                 Assert.Equal("No project", state.ProjectName(state.RepositoryRoot));
                 Assert.Equal(project, Assert.Single(await state.Sessions.RecentRepositoriesAsync()));
+                state.Preferences.Update(p => { p.DefaultLane = "test"; p.DefaultModel = "chosen-model@high"; });
+                var chosen = await state.NewSessionAsync();
+                Assert.True(chosen.Selection!.UserSelected);
+                Assert.Equal("test", chosen.Selection.Route);
+                Assert.Equal("chosen-model@high", chosen.Selection.Model);
+                Assert.True(state.Preferences.Current.HandOffOnRefusal);
+                state.Preferences.Update(p => p.DefaultModel = null);
+                var providerDefault = await state.NewSessionAsync();
+                Assert.True(providerDefault.Selection!.UserSelected);
+                Assert.Equal("fixture", providerDefault.Selection.Model);
             }
             await using (var restarted = State())
             {

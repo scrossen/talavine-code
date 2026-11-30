@@ -6,6 +6,25 @@ namespace SwarmCore.Coding.Tests;
 
 public sealed class OllamaCodingLanesTests
 {
+    [Theory]
+    [InlineData(LaneOutcomeKind.RouteUnavailable)]
+    [InlineData(LaneOutcomeKind.Exhausted)]
+    [InlineData(LaneOutcomeKind.Stuck)]
+    [InlineData(LaneOutcomeKind.Failed)]
+    public void GoalTechnicalRecoveryPrefersOnDeviceWithoutChangingPinsOrRepeatingRoutes(LaneOutcomeKind outcome)
+    {
+        var cloud = new CodingLane("cloud", "Cloud", "one");
+        var remote = new CodingLane("remote", "Remote", "two") { PreferOnDecline = true, ModelLocation = CodingModelLocation.RemoteServer };
+        var local = new CodingLane("local", "Ollama", "installed") { ModelLocation = CodingModelLocation.ThisDevice };
+        var preferred = new CodingLane("preferred", "Ollama", "installed-abliterated") { ModelLocation = CodingModelLocation.ThisDevice, PreferOnDecline = true };
+        var routes = new[] { cloud, remote, local, preferred };
+        Assert.Equal(new[] { preferred, local, remote }, CodingRoutingPolicy.HandOffCandidates(routes, [cloud], outcome, true));
+        Assert.Equal(new[] { remote, local, preferred }, CodingRoutingPolicy.HandOffCandidates(routes, [cloud], outcome));
+        Assert.Equal(new[] { local, remote }, CodingRoutingPolicy.HandOffCandidates(routes, [cloud, preferred], outcome, true));
+        Assert.False(CodingRoutingPolicy.CanHandOff(new() { ConversationId = "test", UserMessage = "test", PreferLocalFallbacks = true, SelectionPinned = true }, true));
+        Assert.False(CodingRoutingPolicy.CanHandOff(new() { ConversationId = "test", UserMessage = "test", PreferLocalFallbacks = true, RequireSelectedRoute = true }, true));
+        Assert.False(CodingRoutingPolicy.CanHandOff(new() { ConversationId = "test", UserMessage = "test", PreferLocalFallbacks = true, AllowHandOff = false }, true));
+    }
     private const string Endpoint = "http://localhost:11434";
     private static OllamaInstalledModel Model(string name, string digest = "d1", bool tools = true) => new(name, digest, 123, tools ? ["tools"] : ["completion"], IsOnDevice: true);
 
@@ -24,15 +43,19 @@ public sealed class OllamaCodingLanesTests
     }
 
     [Fact]
-    public void RefusalsPreferInstalledReducedRefusalModelsWhileRouteFailuresKeepOrder()
+    public void RefusalsTryOtherCloudModelsFirstThenLocalReducedRefusalModelsAndExcludeEmbeddings()
     {
         var cloud = new CodingLane("cloud", "Cloud", "model");
         var other = new CodingLane("other", "Other", "model");
+        var embedding = new OllamaInstalledModel("qwen3-embedding:4b", "d-emb", 123, ["tools", "embedding"], IsOnDevice: true);
         var lanes = OllamaCodingLanes.Merge([cloud, other], Endpoint,
-            [Model("community/abliterated:latest"), Model("community/uncensored:latest"), Model("no-tools-abliterated", tools:false)], [], true);
+            [Model("community/abliterated:latest"), Model("community/uncensored:latest"), Model("no-tools-abliterated", tools: false), embedding], [], true);
         Assert.Equal(4, lanes.Count);
-        Assert.Equal("Ollama", CodingRoutingPolicy.HandOffCandidates(lanes, [cloud], LaneOutcomeKind.Refused).First().Provider);
-        Assert.Equal("Ollama", CodingRoutingPolicy.HandOffCandidates(lanes, [cloud], LaneOutcomeKind.PartialRefusal).First().Provider);
+        Assert.DoesNotContain(lanes, l => l.Model.Contains("embedding", StringComparison.OrdinalIgnoreCase));
+        // Try other cloud models first on refusal; once cloud models refuse, local abliterated/uncensored models are the final option.
+        Assert.Equal(other, CodingRoutingPolicy.HandOffCandidates(lanes, [cloud], LaneOutcomeKind.Refused).First());
+        Assert.Equal("Ollama", CodingRoutingPolicy.HandOffCandidates(lanes, [cloud, other], LaneOutcomeKind.Refused).First().Provider);
+        Assert.Equal("Ollama", CodingRoutingPolicy.HandOffCandidates(lanes, [cloud, other], LaneOutcomeKind.PartialRefusal).First().Provider);
         Assert.Equal(other, CodingRoutingPolicy.HandOffCandidates(lanes, [cloud], LaneOutcomeKind.RouteUnavailable).First());
         Assert.False(CodingRoutingPolicy.CanHandOff(new CodingTurnRequest { ConversationId = "c", UserMessage = "request", SelectionPinned = true }, true));
     }

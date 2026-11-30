@@ -67,6 +67,22 @@ public sealed class OwnHostProcessCompletionInspectorTests
         Assert.DoesNotContain("no effect", outcome.Evidence, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("swarmcode", "powershell", "powershell", "Access is denied.", true)]
+    [InlineData("other", "powershell", "powershell", "Access is denied.", false)]
+    [InlineData("swarmcode", "powershell", "other", "Access is denied.", false)]
+    [InlineData("swarmcode", "powershell", "powershell", "The wait operation timed out.", false)]
+    public void Legacy_denial_requires_exact_own_host_launch_identity(string server, string requested, string reported, string error, bool expected)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var input=JsonSerializer.Serialize(new {server,tool="shell_exec",arguments=new {fileName=requested,argumentList=new[]{"-NoProfile"}}});
+        var receipt=Receipt(inputJson:input,result:Relayed($"Win32Exception: An error occurred trying to start process '{reported}' with working directory 'C:\\work'. {error}"));
+        var result=new OwnHostProcessCompletionInspector().InspectLegacyDeniedLaunch(receipt,input);
+        Assert.Equal(expected,result is not null);
+        if(expected) Assert.Equal(ContinualReceiptResolutionOutcome.KnownNoEffect,result!.Outcome);
+        Assert.Null(new OwnHostProcessCompletionInspector().InspectLegacyDeniedLaunch(receipt with {WasDispatched=false},input));
+    }
+
     [Fact]
     public async Task The_inspector_never_dispatches_anything_and_honors_cancellation()
     {
@@ -119,8 +135,56 @@ public sealed class OwnHostProcessCompletionInspectorTests
         { "not-json", Receipt(result: "ExitCode 1 TimedOut false") },
         { "relayed-refusal-text", Receipt(result: Relayed("Unknown Talavine Code tool shell_exec.")) },
         { "relayed-pre-launch-exception", Receipt(result: Relayed("ArgumentException: Invalid or reserved command environment override.")) },
+        // The pre-launch refusal result (no exit code) in each transport's encoding: never an envelope the host observed an exit for.
+        { "relayed-refusal-envelope", Receipt(result: Relayed(RefusalEnvelope())) },
+        { "bridged-refusal-envelope", Receipt("mcp__swarmcode__shell_exec", """{"fileName":"python3","argumentList":["-c","pass"],"environment":{"PATH":"/usr/bin"}}""", RefusalEnvelope()) },
+        { "in-process-refusal-envelope", Receipt(ShellExecTool.ToolId, """{"fileName":"python3","argumentList":["-c","pass"],"environment":{"PATH":"/usr/bin"}}""", RefusalEnvelope()) },
+        { "refusal-members-with-exit-code", Receipt(result: Relayed("""{"Refused":true,"Error":"x","ExitCode":1,"Stdout":"","Stderr":"","TimedOut":false}""")) },
+        { "error-member-four-wide", Receipt(result: Relayed("""{"Error":"x","Stdout":"","Stderr":"","TimedOut":false}""")) },
         { "empty-input", Receipt(inputJson: null) },
     };
+
+    /// <summary>The tool's own refusal object as the bridge serializes it: Refused and Error travel, the exit code is the refusal sentinel.</summary>
+    internal static string RefusalEnvelope(string error = "Invalid or reserved command environment override.")
+        => JsonSerializer.Serialize(new ShellExecTool.Output { ExitCode = -1, Error = error, Stdout = "", Stderr = "", TimedOut = false, LocalProcessCompleted = false },
+            ToolUseAgentEngine.CreateToolJsonOptions());
+
+    [Fact]
+    public async Task The_real_shell_tool_refusal_is_never_held_and_the_inspector_declines_it_rather_than_settling_it()
+    {
+        // The attempt-82 hold: a PATH override refused before launch was recorded as a dispatched Exec error and parked the goal.
+        // The refusal is now a result with no physical action; through the bridge it is recorded as not dispatched, so the hold
+        // policy never asks this inspector about it, and the inspector would decline the envelope anyway: no exit was observed.
+        var root = Path.Combine(Path.GetTempPath(), "own-host-process-refusal-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var services = new ServiceCollection().BuildServiceProvider();
+            var tool = new ShellExecTool(new SandboxPathResolver(Options.Create(new SandboxOptions { Root = root })), services);
+            var input = new ShellExecTool.Input
+            {
+                FileName = "python3", ArgumentList = ["-B", "-c", "pass"], TimeoutSeconds = 60,
+                Environment = new Dictionary<string, string> { ["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin" },
+            };
+            var output = Assert.IsType<ShellExecTool.Output>(await tool.Descriptor.Invoke(input, CancellationToken.None));
+            Assert.True(output.Refused);
+            Assert.Contains("'PATH' is reserved", output.Error);
+            Assert.Equal(-1, output.ExitCode);
+            Assert.True(output.NoPhysicalAction);
+            Assert.False(output.LocalProcessCompleted);
+            var text = JsonSerializer.Serialize(output, ToolUseAgentEngine.CreateToolJsonOptions());
+            Assert.Equal(RefusalEnvelope(output.Error!), text);
+            var receipt = Receipt(inputJson: """{"server":"swarmcode","tool":"shell_exec","arguments":{"fileName":"python3","argumentList":["-B","-c","pass"],"environment":{"PATH":"/usr/bin:/bin"},"timeoutSeconds":60}}""",
+                result: Relayed(text), wasDispatched: false) with { LocalProcessCompleted = false };
+            Assert.False(MissionTransitions.NeedsInspection(receipt));
+            Assert.Null(new OwnHostProcessCompletionInspector().Inspect(receipt));
+            // The same text recorded as a dispatched failure (the attempt-82 shape) would be held, and still could not be settled here.
+            var held = receipt with { WasDispatched = true, LocalProcessCompleted = false };
+            Assert.True(MissionTransitions.NeedsInspection(held));
+            Assert.Null(new OwnHostProcessCompletionInspector().Inspect(held));
+        }
+        finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+    }
 
     [Theory]
     [MemberData(nameof(Unresolvable))]

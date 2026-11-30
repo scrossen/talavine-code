@@ -2,6 +2,8 @@ using System.Text;
 using SwarmCode.Hosting.Secrets;
 using SwarmCode.Hosting.Web;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Abstractions.LlmRouting.Decisions;
+using SwarmCore.Coding.Agents;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.Goals;
@@ -21,10 +23,12 @@ public sealed class Repl
     private readonly ILlmProviderRegistry _registry;
     private readonly SecretIntake? _secrets;
     private readonly PasswordCsvImporter? _passwordImporter;
-    private readonly string _repoRoot;
+    private readonly string _projectRoot;
     private string _conversationId = NewConversationId();
     private string? _lane;
     private bool _explicitLane;
+    private readonly bool _initialLaneExplicit;
+    private bool _sessionKnown;
     private CancellationTokenSource? _turnCts;
     private volatile bool _exitRequested;
     private DateTime _lastIdleInterrupt = DateTime.MinValue;
@@ -58,30 +62,46 @@ public sealed class Repl
         _runner = runner;
         _keys = keys;
         _registry = registry;
-        _repoRoot = repoRoot;
+        _projectRoot = repoRoot;
         _secrets = secrets;
         _passwordImporter = passwordImporter;
         _lane = initialLane ?? defaultLane ?? orchestrator.Lanes.FirstOrDefault()?.Name;
-        _explicitLane = initialLane is not null;
+        _explicitLane = initialLane is not null || !string.IsNullOrWhiteSpace(runner.ModelOverride);
+        _initialLaneExplicit = initialLane is not null;
     }
 
-    public async Task RunAsync()
+    public async Task<bool> RunAsync()
     {
         if (InitialConversationId is not null) _conversationId = InitialConversationId;
-        Console.WriteLine($"Talavine Code - repo: {_repoRoot}");
-        if (InitialConversationId is not null)
+        try
         {
-            var info = _runner.Sessions is { } catalog ? await catalog.GetAsync(_conversationId).ConfigureAwait(false) : null;
-            Console.WriteLine($"Resumed session {_conversationId[..Math.Min(8, _conversationId.Length)]}{(info is null ? "" : $" \"{info.Title}\"")} (last activity {info?.LastActivityUtc.ToLocalTime():g}).");
+            await _runner.SelectTaskAsync(_conversationId, requireSaved: InitialConversationId is not null, freshWorkspaceRoot: _projectRoot).ConfigureAwait(false);
+            Console.WriteLine($"Talavine Code - repo: {await CurrentRootAsync().ConfigureAwait(false)}");
+            if (InitialConversationId is not null)
+            {
+                using var owner = _runner.BindSelectedTask();
+                var info = _runner.Decisions is { } decisions
+                    ? await decisions.RestoreSelectionAsync(_conversationId).ConfigureAwait(false)
+                    : _runner.Sessions is { } catalog ? await catalog.GetAsync(_conversationId).ConfigureAwait(false) : null;
+                _sessionKnown = true;
+                if (info is null && _runner.Sessions is not null)
+                { Console.Error.WriteLine("This session is unavailable. Start a new session instead."); return false; }
+                if (!_initialLaneExplicit && (info?.Selection?.Route ?? info?.LaneName) is { } savedLane)
+                    _lane = savedLane;
+                Console.WriteLine($"Resumed session {_conversationId[..Math.Min(8, _conversationId.Length)]}{(info is null ? "" : $" \"{info.Title}\"")} (last activity {info?.LastActivityUtc.ToLocalTime():g}).");
+            }
+            // A saved session continued with --continue/--resume starts as "resume", like one-shot and /resume.
+            await RunSessionStartAsync(InitialConversationId is null ? "startup" : "resume").ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is SwarmCode.Hosting.TaskRecoveryRequiredException or TaskWorktreeUnavailableException)
+        {
+            Console.Error.WriteLine($"This session is unavailable. {ex.Message}");
+            return false;
+        }
+
         Console.WriteLine("Type a request, or /help. Ctrl+C cancels a running turn.");
         if (_orchestrator.Lanes.Count == 0)
             Console.WriteLine("No lanes configured. Install the Claude Code or Codex CLI, or set an API key with /key.");
-
-        await OfferRepositoryHooksAsync(onlyWhenPending: true).ConfigureAwait(false);
-        await OfferRepositoryPermissionsAsync(onlyWhenPending: true).ConfigureAwait(false);
-        // A saved session continued with --continue/--resume starts as "resume", like the one-shot path and /resume.
-        await RunSessionStartAsync(InitialConversationId is null ? "startup" : "resume").ConfigureAwait(false);
 
         Console.CancelKeyPress += OnCancelKeyPress;
         try
@@ -93,10 +113,13 @@ public sealed class Repl
                 if (line is null) break;
                 line = line.Trim();
                 if (line.Length == 0) continue;
+                using var owner = _runner.BindSelectedTask();
 
                 if (line.StartsWith('/'))
                 {
-                    if (!await HandleCommandAsync(line).ConfigureAwait(false)) break;
+                    try { if (!await HandleCommandAsync(line).ConfigureAwait(false)) break; }
+                    catch (Exception ex) when (ex is SwarmCode.Hosting.TaskOwnedElsewhereException or SwarmCode.Hosting.TaskRecoveryRequiredException or TaskWorktreeUnavailableException)
+                    { Console.WriteLine(ex.Message); }
                     continue;
                 }
 
@@ -110,6 +133,7 @@ public sealed class Repl
             // A console conversation ends with the process, and so does its undo.
             await _runner.ForgetConversationAsync(_conversationId).ConfigureAwait(false);
         }
+        return true;
     }
 
     /// <summary>
@@ -130,11 +154,18 @@ public sealed class Repl
     private Task<string?>? _pendingRead;
     private readonly TaskCompletionSource _exitSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private async Task<string> CurrentRootAsync()
+        => (await _runner.ReadSelectedWorkspaceAsync(_conversationId).ConfigureAwait(false))?.FullRoot
+            ?? throw new TaskWorktreeUnavailableException("The task's working folder is unavailable.");
+
     /// <summary>SessionStart hooks for the current conversation; their context rides on the next message.</summary>
     private async Task RunSessionStartAsync(string source)
     {
         if (Services is null) return;
-        var result = await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.SessionStartAsync(Services, _conversationId, source).ConfigureAwait(false);
+        using var owner = _runner.BindSelectedTask();
+        await OfferRepositoryHooksAsync(onlyWhenPending: true).ConfigureAwait(false);
+        await OfferRepositoryPermissionsAsync(onlyWhenPending: true).ConfigureAwait(false);
+        var result = await _runner.RunSessionStartHooksAsync(_conversationId, source).ConfigureAwait(false);
         foreach (var warning in result.Warnings) Console.Error.WriteLine($"[hooks] {warning}");
         if (result.Context is not null)
             _runner.PendingContext = _runner.PendingContext is null ? result.Context : _runner.PendingContext + "\n\n" + result.Context;
@@ -143,8 +174,7 @@ public sealed class Repl
     /// <summary>SessionEnd hooks for the current conversation (reason: exit or new). Informational.</summary>
     private async Task RunSessionEndAsync(string reason)
     {
-        if (Services is null) return;
-        foreach (var warning in await SwarmCode.Hosting.Extensions.SwarmCodeTurnHooks.SessionEndAsync(Services, _conversationId, reason).ConfigureAwait(false))
+        foreach (var warning in await _runner.RunSessionEndHooksAsync(_conversationId, reason).ConfigureAwait(false))
             Console.Error.WriteLine($"[hooks] {warning}");
     }
 
@@ -172,6 +202,12 @@ public sealed class Repl
         Console.CancelKeyPress += cancel;
         try
         {
+            if (!_sessionKnown && _runner.Sessions is not null)
+            {
+                await _runner.EnsureSelectedTaskAsync(_conversationId, cts.Token).ConfigureAwait(false);
+                _sessionKnown = true;
+            }
+            await _runner.ReadSelectedWorkspaceAsync(_conversationId, cts.Token).ConfigureAwait(false);
             Console.Error.WriteLine(judge is null
                 ? "[compare] Asking the models, then having them rank the answers blind. Ctrl+C cancels."
                 : $"[compare] Asking the models; they review each other's answers and may concede, and {judge} judges a disagreement. Ctrl+C cancels.");
@@ -180,6 +216,7 @@ public sealed class Repl
             Console.WriteLine(result.Summary);
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("[compare] Cancelled."); }
+        catch (InvalidOperationException ex) { Console.Error.WriteLine("[compare] " + ex.Message); }
         finally { Console.CancelKeyPress -= cancel; }
     }
 
@@ -207,12 +244,12 @@ public sealed class Repl
     /// <summary>/undo: shows the last turn's changed files and any that changed since, asks, then restores them.</summary>
     private async Task UndoLastTurnAsync()
     {
-        if (_runner.Checkpoints is not { } checkpoints || _runner.LastUndoable(_conversationId) is not { } record)
+        if (_runner.Checkpoints is null || _runner.LastUndoable(_conversationId) is not { } record)
         {
             Console.WriteLine("No turn in this conversation has file changes to undo.");
             return;
         }
-        var preview = await checkpoints.PreviewUndoAsync(record.RepositoryRoot, _conversationId, record.CheckpointId).ConfigureAwait(false);
+        var preview = await _runner.PreviewUndoAsync(_conversationId, record).ConfigureAwait(false);
         if (preview.Status is not (SwarmCore.Coding.Checkpoints.TurnUndoStatus.Undone or SwarmCore.Coding.Checkpoints.TurnUndoStatus.ConflictsNeedDecision))
         {
             Console.WriteLine(preview.Summary);
@@ -240,7 +277,7 @@ public sealed class Repl
             else if (answer is "s") mode = SwarmCore.Coding.Checkpoints.TurnUndoConflictMode.Skip;
             else { Console.WriteLine("Nothing changed."); return; }
         }
-        var outcome = await checkpoints.UndoAsync(record.RepositoryRoot, _conversationId, record.CheckpointId, mode).ConfigureAwait(false);
+        var outcome = await _runner.UndoAsync(_conversationId, record, mode).ConfigureAwait(false);
         Console.WriteLine(outcome.Summary);
         foreach (var kept in outcome.Kept) Console.WriteLine($"  kept {kept}");
         if (outcome.BackupRef is { } backup && outcome.Status == SwarmCore.Coding.Checkpoints.TurnUndoStatus.Undone)
@@ -296,6 +333,7 @@ public sealed class Repl
                 return;
             }
             lane = name;
+            if (!string.Equals(lane, _lane, StringComparison.OrdinalIgnoreCase)) _runner.ModelOverride = null;
             explicitLane = true;
         }
 
@@ -304,7 +342,10 @@ public sealed class Repl
         try
         {
             await _runner.RunAsync(_conversationId, message, lane, cts.Token, explicitLane).ConfigureAwait(false);
-            _explicitLane = false; // persisted selection now owns the preference, including later handoffs
+            _sessionKnown |= _runner.Sessions is { } catalog
+                && await catalog.GetAsync(_conversationId).ConfigureAwait(false) is not null;
+            if (_runner.LastSelectionConsumed)
+                _explicitLane = false; // persisted selection now owns the preference, including later handoffs
         }
         finally
         {
@@ -333,7 +374,7 @@ public sealed class Repl
 
             case "/help":
             case "/?":
-                PrintHelp();
+                await PrintHelpAsync().ConfigureAwait(false);
                 break;
 
             case "/lanes":
@@ -352,6 +393,7 @@ public sealed class Repl
                 else if (_orchestrator.ResolveLane(parts[1]) is { } lane)
                 {
                     _lane = lane.Name;
+                    _runner.ModelOverride = null;
                     _explicitLane = true;
                     Console.WriteLine($"Lane set to {lane.Name} ({lane.Provider}/{lane.Model}).");
                 }
@@ -415,7 +457,8 @@ public sealed class Repl
                 if (_passwordImporter is null) { Console.WriteLine("Password import is unavailable in this host."); break; }
                 if (parts.Length < 2) { Console.WriteLine("Usage: /import-passwords <path-to-export.csv>   (Chrome, Edge, Firefox, Bitwarden, 1Password, LastPass exports)"); break; }
                 var csvPath = line[parts[0].Length..].Trim().Trim('"');
-                var summary = await _passwordImporter.ImportFileAsync(Path.GetFullPath(csvPath, _repoRoot)).ConfigureAwait(false);
+                var importPath = Path.IsPathFullyQualified(csvPath) ? csvPath : Path.GetFullPath(csvPath, await CurrentRootAsync().ConfigureAwait(false));
+                var summary = await _passwordImporter.ImportFileAsync(importPath).ConfigureAwait(false);
                 Console.WriteLine(summary.Describe());
                 if (summary.Success && summary.Names.Count > 0)
                     Console.WriteLine("Logins: " + string.Join(", ", summary.Names.Take(20)) + (summary.Names.Count > 20 ? $" (+{summary.Names.Count - 20} more)" : ""));
@@ -433,11 +476,18 @@ public sealed class Repl
 
             case "/new":
             case "/clear":
-                await RunSessionEndAsync("new").ConfigureAwait(false);
-                await _runner.ForgetConversationAsync(_conversationId).ConfigureAwait(false);
-                _conversationId = NewConversationId();
+                var freshId = NewConversationId();
+                await _runner.SelectTaskAsync(freshId, finishPrevious: async () =>
+                {
+                    await RunSessionEndAsync("new").ConfigureAwait(false);
+                    await _runner.ForgetConversationAsync(_conversationId).ConfigureAwait(false);
+                }, freshWorkspaceRoot: _projectRoot).ConfigureAwait(false);
+                _conversationId = freshId;
                 _explicitLane = false;
+                _sessionKnown = false;
+                _runner.ModelOverride = null;
                 _runner.PendingContext = null;
+                _runner.ClearPlanApproval();
                 Console.WriteLine("Started a new conversation.");
                 await RunSessionStartAsync("new").ConfigureAwait(false);
                 break;
@@ -451,9 +501,13 @@ public sealed class Repl
                 { Console.WriteLine("Conversation forking is unavailable in this host."); break; }
                 try
                 {
+                    await _runner.ReadSelectedWorkspaceAsync(_conversationId).ConfigureAwait(false);
                     var fork = await Task.Run(() => forks.ForkAsync(_conversationId)).ConfigureAwait(false);
-                    await RunSessionEndAsync("fork").ConfigureAwait(false);
+                    await _runner.SelectTaskAsync(fork.Id, finishPrevious: () => RunSessionEndAsync("fork"), expectedSession: fork).ConfigureAwait(false);
                     _conversationId = fork.Id;
+                    _explicitLane = false;
+                    _sessionKnown = true;
+                    _runner.ModelOverride = null;
                     _runner.PendingContext = null;
                     _runner.ClearPlanApproval();
                     Console.WriteLine($"Forked into session {fork.Id}. Working files are shared with the original chat.");
@@ -490,6 +544,45 @@ public sealed class Repl
                 Console.WriteLine("The next message will compact the conversation's working context first (API lanes; native CLIs manage their own context).");
                 break;
 
+            case "/budget":
+                if (_runner.Sessions is not { } budgets) { Console.WriteLine("Task budget storage is unavailable."); return true; }
+                try
+                {
+                    if (!_sessionKnown) await _runner.EnsureSelectedTaskAsync(_conversationId).ConfigureAwait(false);
+                    var view = await budgets.ReadBudgetAsync(_conversationId).ConfigureAwait(false);
+                    if (parts.Length == 3 && parts[1].Equals("account", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var identity = parts[2].Split(':');
+                        if (identity.Length != 2 || !long.TryParse(identity[0], out var revision) || !Guid.TryParseExact(identity[1], "N", out var attempt))
+                        { Console.WriteLine("Use the exact /budget account command shown for the outstanding charge."); return true; }
+                        view = await budgets.AccountUncertainAsync(_conversationId, view.RootTaskId, revision, attempt).ConfigureAwait(false);
+                    }
+                    else if (parts.Length > 1)
+                    {
+                        if (parts.Length != 2) { Console.WriteLine("Usage: /budget <USD amount|off>"); return true; }
+                        decimal? cap = null;
+                        if (!parts[1].Equals("off", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (parts.Length != 2 || !decimal.TryParse(parts[1], System.Globalization.NumberStyles.AllowDecimalPoint,
+                                    System.Globalization.CultureInfo.InvariantCulture, out var value) || value < 0)
+                            { Console.WriteLine("Usage: /budget <USD amount|off>"); return true; }
+                            cap = value;
+                        }
+                        view = await budgets.SetBudgetAsync(_conversationId, view.RootTaskId, view.Revision, cap).ConfigureAwait(false);
+                    }
+                    Console.WriteLine($"Provider USD cap {view.LimitUsd?.ToString() ?? "off"}; committed {view.CommittedUsd}; held {view.HeldUsd}; remaining {view.RemainingUsd?.ToString() ?? "unlimited"}.");
+                    Console.WriteLine("Scope: model requests from this computer, including local children and reviews. Existing remote peer jobs can continue with separate costs. A capped task cannot assign new remote work.");
+                    if (view.TaskId != view.RootTaskId) Console.WriteLine($"Inherited from root task {view.RootTaskId}.");
+                    if (view.LimitUsd is null) Console.WriteLine("Charges outside capped periods are unknown.");
+                    if (view.ConservativelyAccountedUsd > 0) Console.WriteLine($"Committed includes {view.ConservativelyAccountedUsd} USD accounted at the full ceiling.");
+                    if (view.HoldReason is not null) Console.WriteLine(view.HoldReason);
+                    foreach (var pending in view.UncertainCharges)
+                        Console.WriteLine($"{pending.Provider}/{pending.Model} · {pending.CeilingUsd} USD held · To account the full amount on the root task: /budget account {view.Revision}:{pending.Attempt:N}");
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or TimeoutException or InvalidOperationException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                { Console.WriteLine($"Task budget unavailable: {ex.Message}"); }
+                return true;
+
             case "/cost":
                 await PrintCostAsync().ConfigureAwait(false);
                 break;
@@ -510,11 +603,32 @@ public sealed class Repl
                 await ExportAsync(parts.Length < 2 ? null : line[parts[0].Length..].Trim().Trim('"')).ConfigureAwait(false);
                 break;
 
+            case "/local-only":
+                if (_runner.Sessions is not { } destinations) { Console.WriteLine("Saved task settings are unavailable."); break; }
+                if (parts.Length > 2 || parts.Length == 2 && parts[1] is not ("on" or "off"))
+                { Console.WriteLine("Usage: /local-only [on|off]"); break; }
+                try
+                {
+                    if (!_sessionKnown) await _runner.EnsureSelectedTaskAsync(_conversationId).ConfigureAwait(false);
+                    var session = await destinations.GetAsync(_conversationId).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException("This task was deleted. Start a new task.");
+                    _sessionKnown = true;
+                    var required = session.LocalInferenceOnly;
+                    if (parts.Length == 2)
+                    {
+                        required = parts[1] == "on";
+                        await destinations.SetLocalInferenceOnlyAsync(_conversationId, required, session.DestinationRevision).ConfigureAwait(false);
+                    }
+                    Console.WriteLine(required ? "Local inference only is on." : "Local inference only is off.");
+                }
+                catch (InvalidOperationException ex) { Console.WriteLine(ex.Message); }
+                break;
+
             case "/model":
-                if (parts.Length < 2) { Console.WriteLine($"Model override: {_runner.ModelOverride ?? "none (the lane's configured model)"}. Usage: /model <id> or /model auto"); break; }
+                if (parts.Length < 2) { await PrintModelAsync().ConfigureAwait(false); break; }
                 if (string.Equals(parts[1], "auto", StringComparison.OrdinalIgnoreCase) || string.Equals(parts[1], "none", StringComparison.OrdinalIgnoreCase))
-                { _runner.ModelOverride = null; Console.WriteLine("Model override cleared."); break; }
-                _runner.ModelOverride = parts[1].Trim();
+                { if (await SelectModelAsync(null).ConfigureAwait(false)) Console.WriteLine("Model override cleared."); break; }
+                if (!await SelectModelAsync(parts[1].Trim()).ConfigureAwait(false)) break;
                 Console.WriteLine($"Model set to {_runner.ModelOverride} for lane {_lane ?? "none"} (the lane's provider stays).");
                 break;
 
@@ -531,7 +645,7 @@ public sealed class Repl
             case "/auto":
                 if (_runner.Sessions is { } sessions)
                 {
-                    await sessions.EnsureAsync(_conversationId, _repoRoot);
+                    await _runner.EnsureSelectedTaskAsync(_conversationId).ConfigureAwait(false);
                     await sessions.RequestReassessmentAsync(_conversationId);
                     _explicitLane = false;
                     Console.WriteLine("Automatic selection will reassess the next prompt when enabled in Settings.");
@@ -547,7 +661,7 @@ public sealed class Repl
                 break;
 
             default:
-                if (FindCustomCommand(command[1..]) is { } custom)
+                if (CustomCommandCatalog.Find(await CustomCommandsAsync().ConfigureAwait(false), command[1..]) is { } custom)
                 {
                     var arguments = line.Length > parts[0].Length ? line[parts[0].Length..].Trim() : "";
                     await RunMessageAsync(SwarmCore.Coding.Extensions.CustomCommandExpander.Expand(custom, arguments)).ConfigureAwait(false);
@@ -581,7 +695,14 @@ public sealed class Repl
         _turnCts = cts;
         try
         {
-            await _runner.RunGoalAsync(command, _conversationId, _lane, _runner.PermissionMode, null, _runner.ModelOverride, cts.Token).ConfigureAwait(false);
+            var started = await _runner.RunGoalAsync(command, _conversationId, _lane, _runner.PermissionMode, null, _runner.ModelOverride,
+                cts.Token, explicitLane: _explicitLane).ConfigureAwait(false);
+            if (started)
+            {
+                _explicitLane = false;
+                _sessionKnown |= _runner.Sessions is { } catalog
+                    && await catalog.GetAsync(_conversationId).ConfigureAwait(false) is not null;
+            }
         }
         finally { _turnCts = null; }
         _lastIdleInterrupt = DateTime.MinValue;
@@ -591,7 +712,7 @@ public sealed class Repl
     private async Task<IReadOnlyList<SwarmCode.Hosting.WorkspaceSessionInfo>> RecentSessionsAsync()
     {
         if (_runner.Sessions is not { } catalog) return [];
-        var sessions = await catalog.ListAsync(_repoRoot).ConfigureAwait(false);
+        var sessions = await catalog.ListAsync(_projectRoot).ConfigureAwait(false);
         return sessions.Where(s => s.ParentSessionId is null).OrderByDescending(s => s.LastActivityUtc).Take(15).ToList();
     }
 
@@ -615,7 +736,7 @@ public sealed class Repl
         if (int.TryParse(selector, out var index) && index >= 1 && index <= sessions.Count) target = sessions[index - 1];
         else
         {
-            var all = _runner.Sessions is { } catalog ? await catalog.ListAsync(_repoRoot).ConfigureAwait(false) : [];
+            var all = _runner.Sessions is { } catalog ? await catalog.ListAsync(_projectRoot).ConfigureAwait(false) : [];
             var matches = all.Where(s => s.Id.StartsWith(selector, StringComparison.OrdinalIgnoreCase)).ToList();
             if (matches.Count == 1) target = matches[0];
             else if (matches.Count > 1) { Console.WriteLine($"'{selector}' matches {matches.Count} sessions; give more of the id."); return; }
@@ -624,11 +745,18 @@ public sealed class Repl
         if (target.Id == _conversationId) { Console.WriteLine("That is the current session."); return; }
         // Same lifecycle as /new and --resume: the old conversation ends, and context gathered for it never rides
         // on the resumed conversation's first message.
-        await RunSessionEndAsync("resume").ConfigureAwait(false);
-        await _runner.ForgetConversationAsync(_conversationId).ConfigureAwait(false);
+        // Claim the destination before changing the current task or running destination hooks.
+        await _runner.SelectTaskAsync(target.Id, finishPrevious: async () =>
+        {
+            await RunSessionEndAsync("resume").ConfigureAwait(false);
+            await _runner.ForgetConversationAsync(_conversationId).ConfigureAwait(false);
+        }, expectedSession: target).ConfigureAwait(false);
         _runner.PendingContext = null;
         _conversationId = target.Id;
         _explicitLane = false;
+        _sessionKnown = true;
+        _runner.ModelOverride = null;
+        _runner.ClearPlanApproval();
         if (target.LaneName is { } lane && _orchestrator.ResolveLane(lane) is not null) _lane = lane;
         Console.WriteLine($"Resumed session {target.Id[..Math.Min(8, target.Id.Length)]} \"{target.Title}\" (last activity {target.LastActivityUtc.ToLocalTime():g}). The earlier transcript is restored for the next message.");
         if (target.Temporary) Console.WriteLine("This session is temporary: memory is off for it.");
@@ -661,7 +789,7 @@ public sealed class Repl
     private async Task PrintStatusAsync()
     {
         var info = _runner.Sessions is { } catalog ? await catalog.GetAsync(_conversationId).ConfigureAwait(false) : null;
-        Console.WriteLine($"Repository:  {_repoRoot}");
+        Console.WriteLine($"Repository:  {await CurrentRootAsync().ConfigureAwait(false)}");
         Console.WriteLine($"Session:     {_conversationId}{(info is null ? " (not saved yet)" : $"  \"{info.Title}\"")}");
         Console.WriteLine($"Lane:        {_lane ?? "none"}{(_runner.ModelOverride is { } m ? $"  model {m}" : "")}");
         Console.WriteLine($"Permissions: {SwarmCore.Coding.Permissions.CodingPermissionPolicy.Name(_runner.PermissionMode)}");
@@ -715,26 +843,21 @@ public sealed class Repl
 
     private async Task ExportAsync(string? path)
     {
-        if (Services?.GetService(typeof(SwarmCore.Agent.ToolUseEngine.IAgentSessionStore)) is not SwarmCore.Agent.ToolUseEngine.IAgentSessionStore store)
+        if (_runner.Sessions is not { } catalog
+            || Services?.GetService(typeof(SwarmCore.Agent.ToolUseEngine.IAgentSessionStore)) is not SwarmCore.Agent.ToolUseEngine.IAgentSessionStore store)
         { Console.WriteLine("Export is unavailable in this host."); return; }
-        var messages = await store.LoadAsync(_conversationId).ConfigureAwait(false);
-        if (messages.Count == 0) { Console.WriteLine("Nothing to export yet."); return; }
-        var info = _runner.Sessions is { } catalog ? await catalog.GetAsync(_conversationId).ConfigureAwait(false) : null;
-        var markdown = SwarmCore.Coding.Prompting.TranscriptExporter.ToMarkdown(messages, info?.Title, includeReasoning: false);
-        string target;
-        if (!string.IsNullOrWhiteSpace(path)) target = Path.GetFullPath(path, _repoRoot);
-        else
-        {
-            var folder = DataPaths is null ? _repoRoot : Path.Combine(DataPaths.RootDirectory, "exports");
-            target = Path.Combine(folder, SwarmCore.Coding.Prompting.TranscriptExporter.SuggestFileName(info?.Title));
-        }
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            await File.WriteAllTextAsync(target, markdown).ConfigureAwait(false);
-            Console.WriteLine($"Exported {messages.Count} messages to {target}");
+            if (!_sessionKnown && await catalog.GetAsync(_conversationId).ConfigureAwait(false) is null)
+            { Console.WriteLine("Nothing to export yet."); return; }
+            var folder = DataPaths is { } paths ? Path.Combine(paths.RootDirectory, "exports")
+                : string.IsNullOrWhiteSpace(path) ? await CurrentRootAsync().ConfigureAwait(false) : null;
+            var export = await SwarmCode.Hosting.SessionTranscriptExport.WriteAsync(catalog, store, _conversationId, path, folder,
+                ct => _runner.ReadSelectedWorkspaceAsync(_conversationId, ct)).ConfigureAwait(false);
+            Console.WriteLine(export is null ? "Nothing to export yet." : $"Exported {export.MessageCount} messages to {export.Path}");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Console.WriteLine($"Could not write the export: {ex.Message}"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        { Console.WriteLine($"Could not write the export: {ex.Message}"); }
     }
 
     private static string Truncate(string text, int max)
@@ -801,11 +924,8 @@ public sealed class Repl
         }
     }
 
-    private IReadOnlyList<SwarmCore.Coding.Extensions.CustomCommand> CustomCommands()
-        => SwarmCore.Coding.Extensions.CustomCommandCatalog.Discover(_repoRoot, DataPaths?.RootDirectory, BuiltInCommands);
-
-    private SwarmCore.Coding.Extensions.CustomCommand? FindCustomCommand(string name)
-        => SwarmCore.Coding.Extensions.CustomCommandCatalog.Find(CustomCommands(), name);
+    private async Task<IReadOnlyList<CustomCommand>> CustomCommandsAsync()
+        => CustomCommandCatalog.Discover(await CurrentRootAsync().ConfigureAwait(false), DataPaths?.RootDirectory, BuiltInCommands);
 
     /// <summary>Shows the repository's hooks.json and asks once per content hash before any of it may run.</summary>
     private async Task OfferRepositoryHooksAsync(bool onlyWhenPending)
@@ -816,7 +936,8 @@ public sealed class Repl
             if (!onlyWhenPending) Console.WriteLine("Hooks are unavailable in this host.");
             return;
         }
-        var inspection = await source.InspectRepositoryAsync(_repoRoot).ConfigureAwait(false);
+        var root = await CurrentRootAsync().ConfigureAwait(false);
+        var inspection = await source.InspectRepositoryAsync(root).ConfigureAwait(false);
         if (inspection is null || !inspection.Exists)
         {
             if (!onlyWhenPending) Console.WriteLine("This repository has no .swarmcode/hooks.json. User hooks live in settings.json under Coding:Hooks.");
@@ -834,7 +955,8 @@ public sealed class Repl
         var answer = Console.ReadLine()?.Trim();
         if (string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase) || string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase))
         {
-            await approvals.ApproveAsync(_repoRoot, inspection.Sha256!).ConfigureAwait(false);
+            await CurrentRootAsync().ConfigureAwait(false);
+            await approvals.ApproveAsync(root, inspection.Sha256!).ConfigureAwait(false);
             Console.WriteLine("Repository hooks allowed for this content. Any change to the file asks again.");
         }
         else Console.WriteLine("Repository hooks stay off. Type /hooks to decide later.");
@@ -851,7 +973,8 @@ public sealed class Repl
             if (!onlyWhenPending) Console.WriteLine("Repository permission rules are unavailable in this host.");
             return;
         }
-        var inspection = await SwarmCode.Hosting.SwarmCodePermissions.InspectRepositoryAsync(Services, _repoRoot).ConfigureAwait(false);
+        var root = await CurrentRootAsync().ConfigureAwait(false);
+        var inspection = await SwarmCode.Hosting.SwarmCodePermissions.InspectRepositoryAsync(Services, root).ConfigureAwait(false);
         if (!inspection.Exists)
         {
             if (!onlyWhenPending) Console.WriteLine("This repository has no .swarmcode/settings.json or .claude/settings.json with permission rules. Your own rules live in settings.json under Coding:Permissions.");
@@ -875,13 +998,72 @@ public sealed class Repl
         }
         if (string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase) || string.Equals(answer, "yes", StringComparison.OrdinalIgnoreCase))
         {
-            await approvals.ApproveAsync(_repoRoot, inspection.Sha256!).ConfigureAwait(false);
+            await CurrentRootAsync().ConfigureAwait(false);
+            await approvals.ApproveAsync(root, inspection.Sha256!).ConfigureAwait(false);
             Console.WriteLine("Repository allow rules apply from the next message. Any change to the files asks again.");
         }
         else Console.WriteLine("Repository allow rules stay off (deny rules still apply). Type /permissions to decide later.");
     }
 
-    private void PrintHelp()
+    private async Task PrintModelAsync()
+    {
+        SwarmCode.Hosting.WorkspaceSessionInfo? current;
+        try
+        {
+            current = _runner.Decisions is { } decisions
+                ? await decisions.RestoreSelectionAsync(_conversationId).ConfigureAwait(false)
+                : _runner.Sessions is { } sessions ? await sessions.GetAsync(_conversationId).ConfigureAwait(false) : null;
+        }
+        catch (InvalidOperationException)
+        {
+            Console.WriteLine("This session changed or is unavailable. Use /resume to reopen it or /new to start again.");
+            return;
+        }
+        if (current is null && _sessionKnown)
+        { Console.WriteLine("This session is unavailable. Use /new before choosing a model."); return; }
+        var target = _explicitLane ? _lane : current?.Selection?.Route ?? current?.LaneName ?? _lane;
+        if (_orchestrator.ResolveLane(target) is not { } selected)
+        { Console.WriteLine($"Lane '{target}' is unavailable. Use /lanes, then /lane <name>."); return; }
+        // Match the next request without caching this observation as a new user choice.
+        var model = _explicitLane ? _runner.ModelOverride ?? selected.Model
+            : current?.Selection?.Model ?? current?.ModelChoices.GetValueOrDefault(selected.Name) ?? selected.Model;
+        Console.WriteLine($"Current model: {model} for lane {selected.Name} ({selected.Provider}). Usage: /model <id> or /model auto");
+    }
+
+    private async Task<bool> SelectModelAsync(string? model)
+    {
+        if (_runner.Sessions is { } sessions)
+        {
+            var current = await sessions.GetAsync(_conversationId).ConfigureAwait(false);
+            if (current is null && !_sessionKnown)
+            {
+                await _runner.EnsureSelectedTaskAsync(_conversationId).ConfigureAwait(false);
+                current = await sessions.GetAsync(_conversationId).ConfigureAwait(false);
+            }
+            if (current is null)
+            { Console.WriteLine("This session is unavailable. Use /new before choosing a model."); return false; }
+            _sessionKnown = true;
+            current = _runner.Decisions is { } decisions
+                ? await decisions.RestoreSelectionAsync(_conversationId).ConfigureAwait(false)
+                : await sessions.RestoreLegacySelectionAsync(_conversationId, null, null).ConfigureAwait(false);
+            if (current?.Selection is not { } state)
+            { Console.WriteLine("This session changed. Choose the model again."); return false; }
+            // A pending /lane wins; otherwise target the saved route the next request would use.
+            var target = _explicitLane ? _lane : state.Route ?? current.LaneName ?? _lane;
+            if (_orchestrator.ResolveLane(target) is not { } selected)
+            { Console.WriteLine($"Lane '{target}' is unavailable. Use /lanes, then /lane <name>."); return false; }
+            if (!await sessions.TrySetSelectionAsync(_conversationId, state.Revision,
+                ModelSelectionPolicy.UserChoice(state, selected.Name, model ?? selected.Model)).ConfigureAwait(false))
+            { Console.WriteLine("This session changed. Choose the model again."); return false; }
+            _lane = selected.Name;
+            _explicitLane = false; // Already saved: later requests must not replay this choice.
+        }
+        else _explicitLane = true;
+        _runner.ModelOverride = model;
+        return true;
+    }
+
+    private async Task PrintHelpAsync()
     {
         Console.WriteLine("""
             Commands:
@@ -902,6 +1084,7 @@ public sealed class Repl
                                        send one prompt to several models (lane or lane:model); with a judge they review
                                        each other and may concede, and the judge settles a disagreement (/review = same)
               /model [id|auto]         run the lane with an exact model id (auto = the lane's configured model)
+              /local-only [on|off]     require verified local inference for this task
               /mode [auto|ask-risky|ask] permission mode: ask before risky or every side effect
               /plan                    toggle plan mode (investigate read-only, propose a plan); /approve implements it
               /goal <objective>        keep working toward a verified goal across turns
@@ -926,7 +1109,7 @@ public sealed class Repl
             the value is injected when the tool runs and never shown to a model.
             Add your own /commands as markdown in .swarmcode/commands/ (also .claude/commands) or commands/ in the Talavine Code data folder.
             """);
-        var custom = CustomCommands();
+        var custom = await CustomCommandsAsync().ConfigureAwait(false);
         if (custom.Count > 0)
         {
             Console.WriteLine("Custom commands:");

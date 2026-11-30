@@ -66,7 +66,13 @@ public sealed record ServiceHttpRequest(
     byte[]? BodyBytes = null,
     string? ContentType = null);
 
-public sealed record ServiceHttpResponse(int Status, string Body, bool Ok);
+public sealed record ServiceHttpResponse(int Status, string Body, bool Ok)
+{
+    /// <summary>Transport-observed response bytes, before decoding text. Null means unavailable.</summary>
+    public long? ByteCount { get; init; }
+    public string? BodySha256 { get; init; }
+    public string? ContentType { get; init; }
+}
 
 /// <summary>HTTP transport seam for the Http service adapter (host supplies an HttpClient-backed impl).</summary>
 public interface IServiceHttpClient

@@ -1,0 +1,36 @@
+@namespace SwarmCode.App.Components.Shared
+@using SwarmCore.Coding.Agents
+@using SwarmCore.Coding.Observability
+@using SwarmCode.App.Services
+<li class="sc-team-branch">
+@{
+                        var agent = Node.Agent;
+                        }
+<div class="sc-team-node-slot"  @key="agent.Id">
+                            <button type="button" class="sc-team-node sc-team-node--@TeamMapView.Tone(agent) @(SelectedId == agent.Id ? "sc-team-node--selected" : "")"
+                                    aria-pressed="@(SelectedId == agent.Id ? "true" : "false")" @onclick="() => Select.InvokeAsync(agent.Id)">
+                                <span class="sc-team-node__head"><span class="sc-team-avatar" aria-hidden="true">@Initials(agent.Title)</span><strong>@GoalProgressView.Text(agent.Title, 160)</strong></span>
+                                <span class="sc-team-node__status"><span class="sc-team-status-dot" aria-hidden="true"></span>@TeamMapView.Status(agent)</span>
+                                @if (Node.ContextOnly) { <span class="sc-team-node__context">Team context</span> }
+                                @if (agent.RuntimeStatus?.NeedsInputReason is { } reason) { <span class="sc-team-node__activity">@GoalProgressView.Text(reason, 180)</span> }
+                                else if (agent.State == AgentState.Running && agent.RuntimeStatus?.Activity == AgentActivity.Working && !string.IsNullOrWhiteSpace(agent.Activity)) { <span class="sc-team-node__activity">@GoalProgressView.Text(agent.Activity, 180)</span> }
+                                @if (agent.RuntimeStatus?.ModelRoutes.LastOrDefault() is { } route)
+                                { <span class="sc-team-node__model">@GoalProgressView.Text(route.Model, 100) · @TeamMapView.LocationLabel(route.Location)</span> }
+                                else if (!string.IsNullOrWhiteSpace(agent.Model)) { <span class="sc-team-node__model">Starting model: @GoalProgressView.Text(agent.Model, 100)</span> }
+                            </button>
+                        </div>
+@if (Nodes.Any(n => n.ParentAgentId == agent.Id))
+{
+    <ul class="sc-team-children" aria-label="Agents started by @GoalProgressView.Text(agent.Title, 160)">
+    @foreach (var child in Nodes.Where(n => n.ParentAgentId == agent.Id))
+    { <TeamMapBranch Node="child" Nodes="Nodes" SelectedId="@SelectedId" Select="Select" @key="child.Agent.Id" /> }
+    </ul>
+}
+</li>
+@code {
+    [Parameter, EditorRequired] public TeamMapNode Node { get; set; } = null!;
+    [Parameter] public IReadOnlyList<TeamMapNode> Nodes { get; set; } = [];
+    [Parameter] public string? SelectedId { get; set; }
+    [Parameter] public EventCallback<string> Select { get; set; }
+    private static string Initials(string title) => string.Concat(title.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(2).Select(s => s[0])).ToUpperInvariant();
+}

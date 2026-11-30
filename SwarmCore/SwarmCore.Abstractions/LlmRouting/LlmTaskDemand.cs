@@ -14,6 +14,15 @@ public enum LlmTaskComplexity
     HighStakes = 3,
 }
 
+/// <summary>Host-owned task stage, independent of provider and model names.</summary>
+public enum LlmTaskPurpose
+{
+    Unspecified = 0,
+    Summarization = 1,
+    Assembly = 2,
+    Reasoning = 3,
+}
+
 /// <summary>
 /// The kind of surface a call serves. Hosts map their own views onto these
 /// generic kinds; SwarmCore never names a host page.
@@ -38,6 +47,7 @@ public enum LlmWorkSurface
 /// </summary>
 public sealed record LlmTaskDemand
 {
+    public LlmTaskPurpose Purpose { get; init; }
     public LlmTaskComplexity Complexity { get; init; }
     public LlmWorkSurface Surface { get; init; }
 
@@ -69,6 +79,7 @@ public sealed record LlmTaskDemand
         if (right is null) return left;
         return new LlmTaskDemand
         {
+            Purpose = (LlmTaskPurpose)Math.Max((int)left.Purpose, (int)right.Purpose),
             Complexity = (LlmTaskComplexity)Math.Max((int)left.Complexity, (int)right.Complexity),
             Surface = left.Surface == LlmWorkSurface.EvidenceWorkspace || right.Surface == LlmWorkSurface.EvidenceWorkspace
                 ? LlmWorkSurface.EvidenceWorkspace
@@ -131,7 +142,7 @@ public sealed record LlmResolvedTaskDemand(
 /// </summary>
 public static class LlmTaskDemandPolicy
 {
-    public const string Version = "demand-v1";
+    public const string Version = "demand-v2-task-purpose";
     public const int MaximumSignals = 8;
 
     /// <summary>A prompt this large is complex synthesis, not a quick exchange.</summary>

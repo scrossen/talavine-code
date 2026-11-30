@@ -5,6 +5,14 @@ namespace SwarmCore.Coding.Routing;
 /// <summary>One user request to the coding harness.</summary>
 public sealed record CodingTurnRequest
 {
+    [System.Text.Json.Serialization.JsonIgnore] public ContextAttemptObservation? ContextObservation { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<ContextSourceView> SuppliedContext { get; init; } = [];
+    [System.Text.Json.Serialization.JsonIgnore] public Func<CancellationToken, Task<string?>>? CheckContextCheckoutAsync { get; init; }
+    /// <summary>An isolated supplied-context inspection has a private transcript and inherits its owning task's model policy.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] internal string? InspectionOwnerTask { get; init; }
+    internal string ModelPolicyTask => ReadOnlyInspection && PlanMode && ReviewOnly && InspectionOwnerTask is { } owner ? owner : ConversationId;
+    [System.Text.Json.Serialization.JsonIgnore] public SwarmCore.Agent.Runtime.AgentRouteSwitch? RouteSwitch { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public CodingSelectionEdit? SelectionEdit { get; init; }
     /// <summary>Host execution fence: retain the selected route without asserting that the user pinned it.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool RequireSelectedRoute { get; init; }
@@ -17,6 +25,8 @@ public sealed record CodingTurnRequest
     public Guid? GoalId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? GoalMessageLeaseToken { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IHostToolCompletionBarrier? HostCompletionBarrier { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public SwarmCore.Agent.Communication.IGoalMailbox? GoalMailbox { get; init; }
     /// <summary>Trusted host provenance of an exact execution route; automatic selection must not become a user pin.</summary>
@@ -31,6 +41,9 @@ public sealed record CodingTurnRequest
     /// <summary>Host-authenticated original, before continuation or evidence augmentation; runtime only.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? AuthenticatedOriginalUserMessage { get; init; }
+    /// <summary>Host-supplied standing operating instructions appended to the system prompt on every spin-up.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? SystemPromptSupplement { get; init; }
     /// <summary>Value-free host intake evidence; never model-authored metadata.</summary>
     public SwarmCore.Coding.Secrets.CredentialIntakeReceipt? CredentialIntake { get; init; }
 
@@ -43,6 +56,9 @@ public sealed record CodingTurnRequest
 
     /// <summary>Overrides the lane source's <see cref="CodingLaneSet.HandOffOnRefusal"/> for this request when set.</summary>
     public bool? AllowHandOff { get; init; }
+    public bool LocalInferenceOnly { get; init; }
+    /// <summary>Prefer admitted on-device alternatives after technical failure; never overrides hand-off or route pins.</summary>
+    public bool PreferLocalFallbacks { get; init; }
 
     /// <summary>The user explicitly chose this route. Never substitute another lane, including on startup failure.</summary>
     public bool SelectionPinned { get; init; }
@@ -195,7 +211,10 @@ public interface ITranscriptRewriter
 }
 
 /// <summary>Emitted before a lane's turn starts.</summary>
-public sealed record CodingLaneSelected(string TurnId, CodingLane Lane, int Attempt) : TurnEvent(TurnId);
+public sealed record CodingLaneSelected(string TurnId, CodingLane Lane, int Attempt) : TurnEvent(TurnId)
+{
+    public bool AwaitingSwitchConfirmation { get; init; }
+}
 
 /// <summary>Emitted when the orchestrator moves the request to another lane.</summary>
 public sealed record CodingLaneHandOff(string TurnId, CodingLane From, CodingLane To, string Reason) : TurnEvent(TurnId)
@@ -216,6 +235,8 @@ public sealed record CodingLaneNotice(string TurnId, string Lane, string Message
 /// <summary>Emitted when every eligible lane declined or failed.</summary>
 public sealed record CodingLanesExhausted(string TurnId, string Reason) : TurnEvent(TurnId)
 {
+    public bool Refused { get; init; }
+    public bool HeldForInferenceDestination { get; init; }
     /// <summary>A refusal is terminal, not a request to reassess the model on the next prompt.</summary>
     public bool ReassessModel { get; init; } = true;
 }

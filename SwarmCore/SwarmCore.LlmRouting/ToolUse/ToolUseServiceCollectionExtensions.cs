@@ -27,13 +27,14 @@ public static class ToolUseServiceCollectionExtensions
         // OpenAI — reuses ILlmApiKeyProvider for the bearer token.
         services.AddSingleton<IToolUseProvider>(sp =>
         {
-            var endpoint = sp.GetRequiredService<IOptions<OpenAIProviderOptions>>().Value.Endpoint;
+            var opts = sp.GetRequiredService<IOptions<OpenAIProviderOptions>>().Value;
+            var endpoint = opts.Endpoint;
             var baseUrl = string.IsNullOrWhiteSpace(endpoint)
                 ? ProviderPacks.ProviderPackCatalog.GetRequired("OpenAI").DirectApi!.BaseUrl
                 : endpoint.Trim().TrimEnd('/');
             return OpenAIStyleToolUseProvider.ForOpenAICompatible("OpenAI", $"{baseUrl}/chat/completions",
                 sp.GetRequiredService<ILlmApiKeyProvider>(), sp.GetRequiredService<IHttpClientFactory>(),
-                sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(), maxRetries: opts.MaxRetries);
         });
 
         // Anthropic (Claude).
@@ -61,7 +62,8 @@ public static class ToolUseServiceCollectionExtensions
                 chatCompletionsUrl: $"{baseUrl}/chat/completions",
                 authFactory: _ => Task.FromResult<System.Net.Http.Headers.AuthenticationHeaderValue?>(null),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
+                maxRetries: opts.MaxRetries);
         });
 
         // Grok (xAI) — OpenAI-compatible.
@@ -76,7 +78,8 @@ public static class ToolUseServiceCollectionExtensions
                 chatCompletionsUrl: $"{baseUrl}/chat/completions",
                 apiKeyProvider: sp.GetRequiredService<ILlmApiKeyProvider>(),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
+                maxRetries: opts.MaxRetries);
         });
 
         // DeepSeek — OpenAI-compatible.
@@ -91,7 +94,8 @@ public static class ToolUseServiceCollectionExtensions
                 chatCompletionsUrl: $"{baseUrl}/chat/completions",
                 apiKeyProvider: sp.GetRequiredService<ILlmApiKeyProvider>(),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
+                maxRetries: opts.MaxRetries);
         });
 
         // OpenRouter — OpenAI-compatible.
@@ -104,7 +108,8 @@ public static class ToolUseServiceCollectionExtensions
                 chatCompletionsUrl: $"{baseUrl}/chat/completions",
                 apiKeyProvider: sp.GetRequiredService<ILlmApiKeyProvider>(),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
+                maxRetries: opts.MaxRetries);
         });
 
         // Hugging Face Inference Router — OpenAI-compatible.
@@ -119,7 +124,8 @@ public static class ToolUseServiceCollectionExtensions
                 chatCompletionsUrl: $"{baseUrl}/chat/completions",
                 apiKeyProvider: sp.GetRequiredService<ILlmApiKeyProvider>(),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
-                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>());
+                logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
+                maxRetries: opts.MaxRetries);
         });
 
         // Venice AI — OpenAI-compatible.
@@ -135,7 +141,8 @@ public static class ToolUseServiceCollectionExtensions
                 apiKeyProvider: sp.GetRequiredService<ILlmApiKeyProvider>(),
                 httpClientFactory: sp.GetRequiredService<IHttpClientFactory>(),
                 logger: sp.GetRequiredService<ILoggerFactory>().CreateLogger<OpenAIStyleToolUseProvider>(),
-                streamRequiredToolCalls: false);
+                streamRequiredToolCalls: false,
+                maxRetries: opts.MaxRetries);
         });
 
         // Gemini — native generateContent translator with functionCall /
@@ -152,6 +159,8 @@ public static class ToolUseServiceCollectionExtensions
             services.AddSingleton<IToolUseProvider, ClaudeCodeToolUseProvider>();
         if (services.Any(d => d.ServiceType == typeof(SwarmCore.LlmRouting.Providers.CodexCliLlmProvider)))
             services.AddSingleton<IToolUseProvider, CodexCliToolUseProvider>();
+        if (services.Any(d => d.ServiceType == typeof(SwarmCore.LlmRouting.Providers.GeminiCliLlmProvider)))
+            services.AddSingleton<IToolUseProvider, GeminiCliToolUseProvider>();
 
         // Registry that resolves providers by name.
         services.TryAddSingleton<IToolUseProviderRegistry, ToolUseProviderRegistry>();

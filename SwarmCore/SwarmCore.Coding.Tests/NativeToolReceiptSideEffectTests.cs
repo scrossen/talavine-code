@@ -28,7 +28,7 @@ public sealed class NativeToolReceiptSideEffectTests
     {
         var events = Channel.CreateUnbounded<TurnEvent>();
         List<ChatMessage> transcript = [];
-        Dictionary<string, (string Name, DateTime Started)> names = [];
+        Dictionary<string, (string Name, DateTime Started, JsonObject? Input)> names = [];
         var assistant = new JsonObject { ["message"] = new JsonObject { ["content"] = new JsonArray(
             new JsonObject { ["type"] = "tool_use", ["id"] = "call", ["name"] = name, ["input"] = new JsonObject() }) } };
         ClaudeCodeNativeLaneRunner.HandleAssistant(assistant, "t", events.Writer, transcript, names);

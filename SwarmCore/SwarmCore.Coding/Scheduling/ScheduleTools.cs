@@ -170,7 +170,7 @@ public static class ScheduleTools
 }
 
 /// <summary>Publishes the <c>schedules.*</c> tools for engine lanes when the host registered a <see cref="CodingScheduler"/>.</summary>
-public sealed class ScheduleToolRegistration(IServiceProvider services) : IHostedService
+public sealed class ScheduleToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

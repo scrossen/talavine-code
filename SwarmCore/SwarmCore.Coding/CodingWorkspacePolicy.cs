@@ -212,7 +212,12 @@ internal static class WindowsFileIdentity
     {
         if (!OperatingSystem.IsWindows()) return null;
         using var handle = Open(path);
-        if (handle is null || handle.IsInvalid) return null;
+        return handle is null ? null : TryCanonicalize(handle);
+    }
+
+    public static string? TryCanonicalize(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+    {
+        if (!OperatingSystem.IsWindows() || handle.IsInvalid) return null;
         var buffer = new System.Text.StringBuilder(1024);
         var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
         if (length == 0 || length >= buffer.Capacity) return null;
@@ -229,6 +234,10 @@ internal static class WindowsFileIdentity
         if (handle is null || handle.IsInvalid || !GetFileInformationByHandle(handle, out var info)) return null;
         return new FileId(info.VolumeSerialNumber, ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow);
     }
+
+    internal static bool HasOneLink(Microsoft.Win32.SafeHandles.SafeFileHandle handle)
+        => OperatingSystem.IsWindows() && !handle.IsInvalid
+            && GetFileInformationByHandle(handle, out var info) && info.NumberOfLinks == 1;
 
     /// <summary>Identities of the folder and each existing ancestor, the folder first.</summary>
     public static List<FileId> Chain(string path)

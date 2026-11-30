@@ -183,6 +183,7 @@ public sealed record LlmUsageCompletion(
     bool WasDurablyRecorded,
     bool MeasurementComplete = false)
 {
+    public decimal? ProviderReportedCostUsd { get; init; }
     public long? UsageId { get; init; }
     public Guid? PhysicalCallId { get; init; }
     public string? RoutingAuditCorrelationId { get; init; }
@@ -291,6 +292,14 @@ public static class LlmReservedExecutionSettings
 public class LlmRouterOptions
 {
     /// <summary>
+    /// Treat a model's refusal as an unsuccessful answer and try an admitted
+    /// alternate using the existing bounded fallback policy. Disable for tasks
+    /// that intentionally collect refusal text. Does not override DisableFallback,
+    /// exact route authority, privacy, quality, or spend constraints.
+    /// </summary>
+    public bool RecoverModelRefusals { get; set; } = true;
+
+    /// <summary>
     /// Shallow copy for a side call that must route like the original request (pins,
     /// identity, generation settings) without sharing its per-turn callbacks.
     /// </summary>
@@ -326,6 +335,9 @@ public class LlmRouterOptions
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public LlmProviderExecutionStartCallback? ProviderExecutionStartCallback { get; set; }
+    /// <summary>Live model-check stages, scoped to this invocation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Action<ModelScoutProgress, int?>? ModelScoutProgress { get; set; }
     public string? UserId { get; set; }
     public string? SessionId { get; set; }
     /// <summary>
@@ -501,6 +513,8 @@ public class LlmRouterOptions
     /// the router to a local provider; cloud models are skipped.
     /// </summary>
     public LlmPrivacyClass PrivacyClass { get; set; } = LlmPrivacyClass.Unspecified;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public LocalInferenceRoute? LocalInferenceRoute { get; set; }
 
     /// <summary>
     /// How aggressively to spend on this call. <see cref="LlmUrgency.Unspecified"/> (default)
@@ -568,6 +582,13 @@ public class LlmModelSelection
     /// </summary>
     public ModelScoutRuntimeDecisionReceipt? ModelScoutDecisionReceipt { get; set; }
     public ModelScoutConstraintAdmission? ModelScoutConstraintAdmission { get; set; }
+    /// <summary>Transient exact workload for fresh admission after a queue wait.
+    /// Never serialize prompts into selection audits, saved preferences or diagnostics.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ExecutionAdmissionPrompt { get; set; }
+    /// <summary>Original exact selection authority, before provider dispatch options are rewritten.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public (string? Provider, string? Model, LlmOverrideProvenance Provenance)? ExecutionAdmissionOverride { get; set; }
     public ModelScoutRuntimeDecisionReceipt? FallbackModelScoutDecisionReceipt { get; set; }
     /// <summary>Non-negotiable per-call capability floor carried from a matched policy.</summary>
     public decimal? MinimumCapabilityScore { get; set; }
@@ -661,6 +682,10 @@ public sealed record LlmModelValidationResult(
 /// </summary>
 public interface ILlmRouter
 {
+    /// <summary>Generate one native raster through an exact user/profile route, without automatic replay.</summary>
+    Task<LlmImageGenerationResult> GenerateImageAsync(LlmImageGenerationRequest request, LlmRouterOptions? options = null)
+        => throw new NotSupportedException("This router does not support image generation.");
+
     /// <summary>
     /// Generates a response using the optimal model for the specified function
     /// </summary>

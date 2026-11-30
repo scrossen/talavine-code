@@ -56,6 +56,20 @@ public partial class LlmRouter
     private async Task<LlmModelSelection> SelectOptimalModelInternalAsync(string functionType, string prompt,
         LlmRouterOptions? options = null, bool requiresVision = false)
     {
+        LocalInferenceTaskScope.RequireBoundCall(options?.LocalInferenceRoute);
+        if (options?.LocalInferenceRoute is { } local)
+        {
+            if (!local.Matches(options.OverrideProvider, options.OverrideModel)
+                || options.PrivacyClass != LlmPrivacyClass.LocalOnly || !options.DisableFallback)
+                throw new InvalidOperationException(LocalInferenceTaskScope.HoldReason);
+            // Auxiliary ranking/advice may inspect only the route and capabilities.
+            // The actual prompt remains on the separately checked tool transport.
+            options = CloneRouterOptions(options);
+            options.RoutingUserText = "";
+            options.RoutingAvailableToolIds = [];
+            options.RoutingCompletedToolIds = [];
+            prompt = "Select the specified local tool-capable model.";
+        }
         functionType = CanonicalizeRoutingFunctionType(functionType);
         if (options?.ModelRequest is not null) options = CloneRouterOptions(options);
         var intrinsicVision = ModelScoutFunctionRequirements.RequiresVision(functionType);
@@ -95,6 +109,7 @@ public partial class LlmRouter
                 options).ConfigureAwait(false);
             selection = await AdmitScoutSelectionAsync(
                 functionType, prompt, selection, options, effectiveRequiresVision).ConfigureAwait(false);
+            selection.ExecutionAdmissionPrompt = prompt;
             ValidateModelRequestRoute(functionType, options, selection.Provider, selection.Model);
             // A Model Scout decision already has a durable recommendation receipt.
             // Reuse its correlation so recommendation → selection → execution/usage
@@ -452,7 +467,7 @@ public partial class LlmRouter
         var automaticModelScoutSelectionEnabled =
             await IsAutomaticModelScoutSelectionEnabledAsync().ConfigureAwait(false);
         var configuredPreferenceIsExact =
-            isUserPinnedPreference || !automaticModelScoutSelectionEnabled;
+            isUserPinnedPreference || (!automaticModelScoutSelectionEnabled && options?.ModelRequest is null);
         var requireCurrentWorkloadSizing = options?.RequireCurrentWorkloadSizing == true
                                            && automaticModelScoutSelectionEnabled
                                            && !isUserPinnedPreference;
@@ -528,7 +543,10 @@ public partial class LlmRouter
         // Every automatic ordinary request is decided by Scout. Its host-owned
         // evidence cache is the serving cache; a saved preference is not an
         // independent model selector or permission to bypass current policy.
-        if (!isUserPinnedPreference && automaticModelScoutSelectionEnabled)
+        // A request-scoped model choice is deliberate selection, not automatic
+        // optimization of saved preferences. Scout must still qualify/admit it
+        // when automatic optimization is disabled. An explicit saved pin wins.
+        if (!isUserPinnedPreference && (automaticModelScoutSelectionEnabled || options?.ModelRequest is not null))
         {
             var decision = await TryGetScoutPolicySelectionAsync(
                 functionType, prompt, context, preference, requiresVision, options, trace).ConfigureAwait(false);
@@ -1040,7 +1058,8 @@ public partial class LlmRouter
         LlmCallContext context,
         bool requiresVision,
         LlmRouterOptions? options,
-        LlmModelSelection? policySource = null)
+        LlmModelSelection? policySource = null,
+        bool retryStalledCandidateEvidence = false)
     {
         var cancellationToken = options?.RequestCancellationToken ?? CancellationToken.None;
         // Hosts without Model Scout (SwarmCode) reach this from advisor fallbacks; there is no Scout
@@ -1070,7 +1089,7 @@ public partial class LlmRouter
                 context.Urgency,
                 context.Interactivity,
                 zeroMarginalCostLane: false);
-            var decision = await _modelScout!.RecommendAsync(new ModelScoutRecommendationRequest
+            var request = new ModelScoutRecommendationRequest
             {
                 ModelRequest = options?.ModelRequest?.Snapshot(),
                 PreferredModelConnection = policy?.PreferredModelConnection ?? ModelScoutConnectionPreference.SubscriptionFirst,
@@ -1105,11 +1124,20 @@ public partial class LlmRouter
                         policy.ModelScoutCostWeight),
                 AuditSessionId = options?.SessionId,
                 AuditTurnId = options?.TurnId,
+                Progress = GetModelCheckProgress(options),
                 PersistAudit = false,
                 RequireCurrentFunctionEvidence = strictCurrentFunctionEvidence,
                 MaintainCurrentFunctionEvidenceRecovery = true,
                 MaintainServingInventory = true,
-            }, cancellationToken).ConfigureAwait(false);
+            };
+            var decision = await RecommendForRoutingAsync(
+                request, cancellationToken, retryStalledCandidateEvidence).ConfigureAwait(false);
+            if (retryStalledCandidateEvidence && decision is { Selected: null, Failure:
+                ModelScoutRecommendationFailure.CandidateEvidenceStalled or ModelScoutRecommendationFailure.CandidateEvidenceStalledCanRetry })
+            {
+                throw new LlmRouteSelectionBlockedException(
+                    "Model Scout model check stopped making progress before a model could be selected.");
+            }
             if (string.IsNullOrWhiteSpace(decision.AuditCorrelationId))
             {
                 _logger.LogWarning(
@@ -1180,6 +1208,7 @@ public partial class LlmRouter
             {
                 Provider = selected.Provider,
                 Model = selected.Ranked.Candidate.Model,
+                ExecutionAdmissionPrompt = prompt,
                 AllowPreferenceMaterialization = options?.ModelRequest is null,
                 FallbackProvider = fallback.Ranked is null ? null : fallback.Provider,
                 FallbackModel = fallback.Ranked?.Candidate.Model,
@@ -1229,12 +1258,52 @@ public partial class LlmRouter
             throw;
         }
         catch (LlmModelRequestUnavailableException) { throw; }
+        catch (LlmRouteTemporarilyUnavailableException) { throw; }
+        catch (LlmRouteSelectionBlockedException) when (retryStalledCandidateEvidence) { throw; }
         catch (Exception ex)
         {
             _logger.LogWarning(ex,
                 "Model Scout recommendation failed for {FunctionType}; no automatic route will be inferred",
                 functionType);
             return null;
+        }
+    }
+
+    private Action<ModelScoutProgress, int?>? GetModelCheckProgress(LlmRouterOptions? options)
+    {
+        if (options?.ModelScoutProgress is not { } observer)
+            return null;
+
+        return (stage, completedChecks) =>
+        {
+            try { observer(stage, completedChecks); }
+            catch (Exception ex) { _logger.LogDebug(ex, "Could not report live model-check progress."); }
+        };
+    }
+
+    private async Task<ModelScoutRecommendationDecision> RecommendForRoutingAsync(
+        ModelScoutRecommendationRequest request,
+        CancellationToken cancellationToken,
+        bool retryStalledCandidateEvidence = false)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        request.Progress?.Invoke(ModelScoutProgress.CheckingModelAvailability, null);
+        try
+        {
+            var decision = await _modelScout!.RecommendAsync(request, cancellationToken).ConfigureAwait(false);
+            if (retryStalledCandidateEvidence && decision is
+                { Selected: null, Failure: ModelScoutRecommendationFailure.CandidateEvidenceStalledCanRetry })
+            {
+                // Repeat only the drained check under the same constraints.
+                cancellationToken.ThrowIfCancellationRequested();
+                request.Progress?.Invoke(ModelScoutProgress.RetryingModelCheck, null);
+                return await _modelScout.RecommendAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+            return decision;
+        }
+        finally
+        {
+            request.Progress?.Invoke(ModelScoutProgress.Finished, null);
         }
     }
 
@@ -1365,6 +1434,7 @@ public partial class LlmRouter
         List<ModelRouteRejection>? executionRejections = null)
     {
         var executable = new List<(ModelScoutRankedCandidate Ranked, string Provider)>();
+        LlmRouteTemporarilyUnavailableException? deferred = null;
         executionRejections?.Clear();
         foreach (var ranked in decision.Candidates.Where(candidate =>
                      candidate.IsEligible
@@ -1401,10 +1471,21 @@ public partial class LlmRouter
                 Reject("the provider is not registered or does not advertise this exact model; check the configured connection");
                 continue;
             }
-            if (!await IsProviderAvailableAsync(
+            bool available;
+            try
+            {
+                available = await IsProviderAvailableAsync(
                     providerName,
                     options?.RequestCancellationToken ?? CancellationToken.None,
-                    waitForDeferredCapacity: true).ConfigureAwait(false))
+                    waitForDeferredCapacity: true,
+                    reportDeferredCapacity: options?.ModelRequest is not null).ConfigureAwait(false);
+            }
+            catch (LlmRouteTemporarilyUnavailableException ex)
+            {
+                deferred = ex;
+                continue;
+            }
+            if (!available)
             {
                 Reject("the provider is unavailable; check connection, sign-in, quota and cooldown status");
                 continue;
@@ -1443,6 +1524,9 @@ public partial class LlmRouter
             executable.Add((ranked, providerName));
         }
 
+        // Still consider other qualified candidates; an unfinished probe is
+        // retryable only when no admissible route can serve this request yet.
+        if (executable.Count == 0 && deferred is not null) throw deferred;
         return executable;
     }
 
@@ -1519,6 +1603,7 @@ public partial class LlmRouter
                 .ConfigureAwait(false);
             if (survivalSelection is not null)
             {
+                survivalSelection.ExecutionAdmissionPrompt = prompt;
                 return survivalSelection;
             }
 
@@ -1530,7 +1615,7 @@ public partial class LlmRouter
             var policy = _routingPolicyStore is null
                 ? null
                 : await _routingPolicyStore.GetAsync(cancellationToken).ConfigureAwait(false);
-            var decision = await _modelScout.RecommendAsync(new ModelScoutRecommendationRequest
+            var decision = await RecommendForRoutingAsync(new ModelScoutRecommendationRequest
             {
                 ModelRequest = options?.ModelRequest?.Snapshot(),
                 PreferredModelConnection = policy?.PreferredModelConnection ?? ModelScoutConnectionPreference.SubscriptionFirst,
@@ -1563,6 +1648,7 @@ public partial class LlmRouter
                         policy.ModelScoutCostWeight),
                 AuditSessionId = options?.SessionId,
                 AuditTurnId = options?.TurnId,
+                Progress = GetModelCheckProgress(options),
                 PersistAudit = strictCurrentFunctionEvidence,
                 RequireCurrentFunctionEvidence = strictCurrentFunctionEvidence,
                 MaintainCurrentFunctionEvidenceRecovery = true,
@@ -1690,6 +1776,7 @@ public partial class LlmRouter
             {
                 Provider = provider,
                 Model = model,
+                ExecutionAdmissionPrompt = prompt,
                 IsDefault = false,
                 Reason = strictCurrentFunctionEvidence
                     ? $"{reason}; exact route re-admitted by current Model Scout proof"
@@ -1810,6 +1897,7 @@ public partial class LlmRouter
         target.BlockWeakerPolicyFallback = source.BlockWeakerPolicyFallback;
         target.RequireCurrentFunctionEvidence = source.RequireCurrentFunctionEvidence;
         target.AllowPreferenceMaterialization = source.AllowPreferenceMaterialization;
+        target.ExecutionAdmissionPrompt ??= source.ExecutionAdmissionPrompt;
         target.FallbackModelScoutDecisionReceipt = source.FallbackModelScoutDecisionReceipt;
         if (promoteConfiguredFallback)
         {
@@ -3637,7 +3725,8 @@ public partial class LlmRouter
         bool waitForDeferredCapacity = false,
         bool bypassCooldownGate = false,
         bool honorPinWithoutDiscovery = false,
-        bool honorConfiguredRouteWithoutDiscovery = false)
+        bool honorConfiguredRouteWithoutDiscovery = false,
+        bool reportDeferredCapacity = false)
     {
         // Cooldown gate first — a provider that hit its rate limit ten
         // minutes ago is "available" by any other measure but every call
@@ -3681,7 +3770,7 @@ public partial class LlmRouter
             if (await HasAvailableProviderModelsAsync(
                 providerName,
                 cancellationToken,
-                waitForDeferredCapacity))
+                waitForDeferredCapacity, reportDeferredCapacity))
             {
                 return true;
             }
@@ -3720,14 +3809,14 @@ public partial class LlmRouter
             return await HasAvailableProviderModelsAsync(
                 providerName,
                 cancellationToken,
-                waitForDeferredCapacity);
+                waitForDeferredCapacity, reportDeferredCapacity);
         }
 
         // Credential-free providers (approved compute nodes, an operator's model server) have no key to find.
         if (_providerRegistry.GetProvider(providerName) is ICredentialFreeLlmProvider)
         {
             if (honorConfiguredRouteWithoutDiscovery || honorPinWithoutDiscovery) return true;
-            return await HasAvailableProviderModelsAsync(providerName, cancellationToken, waitForDeferredCapacity);
+            return await HasAvailableProviderModelsAsync(providerName, cancellationToken, waitForDeferredCapacity, reportDeferredCapacity);
         }
 
         // Subscription CLI providers do not use Talavine-held API keys.
@@ -3744,7 +3833,7 @@ public partial class LlmRouter
             if (await HasAvailableProviderModelsAsync(
                     providerName,
                     cancellationToken,
-                    waitForDeferredCapacity))
+                    waitForDeferredCapacity, reportDeferredCapacity))
             {
                 return true;
             }
@@ -3818,7 +3907,8 @@ public partial class LlmRouter
     private async Task<bool> HasAvailableProviderModelsAsync(
         string providerName,
         CancellationToken cancellationToken = default,
-        bool waitForDeferredCapacity = false)
+        bool waitForDeferredCapacity = false,
+        bool reportDeferredCapacity = false)
     {
         var provider = _providerRegistry.GetProvider(providerName);
         if (provider is null)
@@ -3838,6 +3928,8 @@ public partial class LlmRouter
                 var remaining = ProviderDiscoveryTimeout - elapsed;
                 if (remaining <= TimeSpan.Zero)
                 {
+                    if (reportDeferredCapacity)
+                        throw new LlmRouteTemporarilyUnavailableException($"Provider {providerName} discovery is still pending; retry shortly.");
                     return false;
                 }
 
@@ -3852,6 +3944,9 @@ public partial class LlmRouter
                 {
                     return catalog.Models.Count > 0;
                 }
+
+                if (reportDeferredCapacity && catalog.Deferred)
+                    throw new LlmRouteTemporarilyUnavailableException($"Provider {providerName} discovery is waiting for capacity or completion; retry shortly.");
 
                 if (!waitForDeferredCapacity || !catalog.Deferred)
                 {
@@ -3876,6 +3971,7 @@ public partial class LlmRouter
         {
             throw;
         }
+        catch (LlmRouteTemporarilyUnavailableException) when (reportDeferredCapacity) { throw; }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Provider {Provider} did not report available models", providerName);

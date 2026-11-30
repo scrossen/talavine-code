@@ -20,7 +20,12 @@ public static class DesktopToolChoice
         + "desktop.* tools for native apps, dialogs, file pickers, system UI, any window (including the user's own browser when no browser bridge is connected) "
         + "and whenever you need control names or values; pixel computer tools only for custom-drawn surfaces with no readable controls. "
         + "The families mix freely within one task (open a page with browser tools, then finish its native Save dialog with desktop.act), "
-        + "but ids belong to their family: browser tab and observation ids never work in desktop tools, and desktop wN/cN ids never work in browser tools.";
+        + "but ids belong to their family: browser tab and observation ids never work in desktop tools, and desktop wN/cN ids never work in browser tools. "
+        + "For rich web editors, accessibility set can change the displayed value without updating the page's editor state. "
+        + "Prefer clicking the observed empty editor and typing the complete text with desktop.input. Never add a dummy character to enable Submit. "
+        + "If input needs repair, focus and select all in that editor, replace the full text, and inspect again. "
+        + "After the final input action, compare the complete editor text with the intended text and confirm Submit is enabled before submitting once. "
+        + "Verify the resulting published content; an editor readback alone is not proof of publication.";
 
     /// <summary>The one-sentence choice rule appended to each desktop tool's own description, keyed by tool id.</summary>
     public static IReadOnlyDictionary<string, string> ChoiceSentences { get; } = new Dictionary<string, string>(StringComparer.Ordinal)

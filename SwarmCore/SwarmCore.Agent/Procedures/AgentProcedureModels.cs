@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace SwarmCore.Agent.Procedures;
 
@@ -20,17 +21,30 @@ public sealed record AgentProcedureStep(string ToolId, JsonObject Arguments,
 /// <summary>Receipt issued by the host verifier, never by the model. Contains no tool payloads or credentials.</summary>
 public sealed record AgentProcedureVerification(string VerifierId, string EvidenceHash, DateTimeOffset VerifiedAt)
 {
+    /// <summary>Optional identifier for the host's separately retained evidence artifact.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? EvidenceId { get; init; }
+    /// <summary>Optional host-observed planning provenance. Executable revisions never store generated answers.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public AgentProcedurePlannerRoute? StartingRoute { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public AgentProcedurePlannerRoute? ActualRoute { get; init; }
     /// <summary>Optional host-owned baseline fingerprint for consumers requiring exact-current-state adoption.</summary>
     public string? PreconditionsFingerprint { get; init; }
     /// <summary>Optional host-owned policy fingerprint binding authority, privacy, delivery, and no-send invariants.</summary>
     public string? SafetyFingerprint { get; init; }
 }
 
+public sealed record AgentProcedurePlannerRoute(string Lane, string Provider, string Model);
+
 /// <summary>Plan, fingerprints, parent and creation time are immutable across all stored snapshots.</summary>
 public sealed record AgentProcedureRevision(Guid Id, Guid? ParentRevisionId, string BindingFingerprint,
     string ToolFingerprint, IReadOnlyList<AgentProcedureStep> Steps, DateTimeOffset CreatedAt,
     AgentProcedureRevisionState State = AgentProcedureRevisionState.Candidate,
-    AgentProcedureVerification? Verification = null, string? FailureCode = null);
+    AgentProcedureVerification? Verification = null, string? FailureCode = null)
+{
+    /// <summary>Optional host key used to inspect an interrupted physical operation.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? InspectionId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? InspectionLabel { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public AgentProcedureVerification? EffectInspection { get; init; }
+}
 
 public sealed record AgentProcedureHistory(AgentProcedureKey Key, long Version, Guid? ActiveRevisionId,
     IReadOnlyList<AgentProcedureRevision> Revisions);
@@ -49,7 +63,11 @@ public interface IAgentProcedureStore
 public sealed record AgentProcedureToolReceipt(string ToolId, JsonObject Arguments, JsonNode? Result,
     bool IsError, bool WasDispatched, bool MayHaveSideEffects,
     bool HostCompletionVerified = false, string? FormattedResult = null, bool? OutcomeUncertain = null,
-    string? InvocationId = null);
+    string? InvocationId = null)
+{
+    /// <summary>Host-issued verification of this specific physical dispatch, independent of whole-procedure success.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public AgentProcedureVerification? EffectInspection { get; init; }
+}
 
 /// <summary>Optional physical adapter proof distinguishing a confirmed failed outcome from an unknown one.</summary>
 public interface IAgentProcedureEffectEvidence : Catalog.IToolExecutionEvidence

@@ -10,6 +10,20 @@ namespace SwarmCore.Coding.Tests;
 
 public sealed class RepeatedToolCallGuardTests
 {
+    [Fact]
+    public async Task Identical_successful_empty_commands_require_readback_but_fresh_inspection_resets_recovery()
+    {
+        var transcript = TranscriptWith(3, asErrors: false);
+        for (var i = 0; i < 3; i++) transcript[2 + i * 2] = new(ChatRole.Tool,
+            [new ToolResultPart($"call-{i}", "{\"ExitCode\":0,\"Stdout\":\"\",\"Stderr\":\"\"}", false)]);
+        var decision = await Guard().InspectAsync(Request(transcript));
+        Assert.True(decision.IsRecoveryRedirect); Assert.False(decision.RequiresApproval);
+        Assert.Contains("Inspect the actual files", decision.BlockReason);
+        Assert.True((await Guard().InspectAsync(new("shell.exec", ToolSideEffect.ReadOnly, new Input { Command = "dotnet build" }, "c", transcript))).Allowed);
+        transcript.Add(new(ChatRole.Assistant, [new ToolUsePart("check", "fs.read_file", new JsonObject { ["path"] = "result.txt" })]));
+        transcript.Add(new(ChatRole.Tool, [new ToolResultPart("check", "The current result", false)]));
+        Assert.True((await Guard().InspectAsync(Request(transcript))).Allowed);
+    }
     private sealed class Input { public string Command { get; set; } = ""; public int? TimeoutSeconds { get; set; } }
 
     private static RepeatedToolCallGuard Guard(int limit = 3) => new(Options.Create(new CodingOptions { RepeatedCallLimit = limit }));

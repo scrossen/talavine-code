@@ -22,7 +22,7 @@ public static class BackgroundShellServiceCollectionExtensions
         {
             var options = sp.GetRequiredService<IOptionsMonitor<BackgroundShellOptions>>();
             return new BackgroundShellManager(() => options.CurrentValue, () => sp.GetService<ICredentialStore>(),
-                sp.GetService<ILogger<BackgroundShellManager>>());
+                sp.GetService<ILogger<BackgroundShellManager>>(), sp.GetService<RuntimeWorkAdmission>(), sp.GetService<BackgroundShellOwnership>());
         });
         if (!services.Any(d => d.ImplementationType == typeof(BackgroundShellToolRegistration)))
             services.AddHostedService<BackgroundShellToolRegistration>();

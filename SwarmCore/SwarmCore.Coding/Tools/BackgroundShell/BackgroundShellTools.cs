@@ -142,7 +142,7 @@ public static class BackgroundShellTools
 /// Publishes the <c>shell.background.*</c> tools for API lanes: the owner is the current turn's conversation and the
 /// working directory resolves through the sandbox (the turn's workspace root, with its relative-path fence).
 /// </summary>
-public sealed class BackgroundShellToolRegistration(IServiceProvider services) : IHostedService
+public sealed class BackgroundShellToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

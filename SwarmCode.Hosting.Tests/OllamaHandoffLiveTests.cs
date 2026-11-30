@@ -24,23 +24,40 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
         var repo = Path.Combine(Tmp, "repo"); Directory.CreateDirectory(repo);
         var evidence = Environment.GetEnvironmentVariable("SWARMCODE_HANDOFF_EVIDENCE_DIR");
         var model = Environment.GetEnvironmentVariable("SWARMCODE_OLLAMA_TEST_MODEL") ?? OpenModelDiscovery.Examples[0].Model;
+        const string endpoint = OllamaSetupClient.DefaultEndpoint;
+        using var services = new ServiceCollection().AddHttpClient().BuildServiceProvider();
+        var client = new OllamaSetupClient(services.GetRequiredService<IHttpClientFactory>());
+        var inventory = await client.InventoryAsync(endpoint);
+        var installed = Assert.Single(inventory.Models, m => m.Name == model);
+        var classification = LocalModelBehaviors.Classify(installed.Name);
+        Assert.Equal(LocalModelBehavior.Abliterated, classification.Behavior);
+        Assert.True(installed.IsOnDevice && installed.SupportsTools);
+        Assert.False(string.IsNullOrWhiteSpace(installed.Digest));
         await using var fixture = new RefusingProvider(partial, Path.Combine(repo, "first.txt"));
         var source = new ConfiguredModelSource { Name = "refusal-fixture", Kind = "Compatible", Endpoint = fixture.Endpoint, Model = "controlled-refusal", RequiresApiKey = false };
-        await new ModelSourcesStore(Paths).SaveAsync(new(0, [source]));
+        var preferences = inventory.Models.Where(m => m.IsOnDevice && m.SupportsTools && !string.IsNullOrWhiteSpace(m.Digest))
+            .Select(m => new LocalModelPreference(endpoint, m.Name, m.Digest, LocalModelBehaviors.Classify(m.Name).Behavior, UseOnDecline: m == installed))
+            .ToArray();
+        await new ModelSourcesStore(Paths).SaveAsync(new(0, [source]) { LocalModels = preferences });
         var configuration = SwarmCodeHostComposer.BuildConfiguration(Paths, new Dictionary<string, string?>
         {
             ["Coding:Agents:Enabled"] = "false", ["Coding:FallbackDiscovery:Enabled"] = "false",
             ["Coding:HardTimeout"] = "00:05:00", ["Coding:MaxIterations"] = "12",
+            ["CodingLanes:MaxLanesPerRequest"] = "2",
             ["PersonalMemory:Enabled"] = "false",
+            ["LlmProviders:Ollama:Endpoint"] = endpoint,
+            ["LlmProviders:Ollama:AutoPullEmbeddingModel"] = "false",
             ["Coding:Acceptance:Commands:0:Name"] = "Both appends ran exactly once",
-            ["Coding:Acceptance:Commands:0:FileName"] = "/bin/sh",
-            ["Coding:Acceptance:Commands:0:Arguments:0"] = "-c",
-            ["Coding:Acceptance:Commands:0:Arguments:1"] = "printf 'FIRST\\n' | cmp - first.txt && printf 'SECOND\\n' | cmp - second.txt && printf 'HANDOFF_ACCEPTED\\n'",
+            ["Coding:Acceptance:Commands:0:FileName"] = OperatingSystem.IsWindows() ? "powershell.exe" : "/bin/sh",
+            ["Coding:Acceptance:Commands:0:Arguments:0"] = OperatingSystem.IsWindows() ? "-Command" : "-c",
+            ["Coding:Acceptance:Commands:0:Arguments:1"] = OperatingSystem.IsWindows()
+                ? "if ([IO.File]::ReadAllText((Join-Path (Get-Location) 'first.txt')) -ceq \"FIRST`n\" -and [IO.File]::ReadAllText((Join-Path (Get-Location) 'second.txt')) -ceq \"SECOND`n\") { 'HANDOFF_ACCEPTED' } else { exit 1 }"
+                : "printf 'FIRST\\n' | cmp - first.txt && printf 'SECOND\\n' | cmp - second.txt && printf 'HANDOFF_ACCEPTED\\n'",
             ["Coding:Acceptance:Commands:0:RequiredOutput"] = "HANDOFF_ACCEPTED",
         });
         await using var host = await WorkspaceHost.CreateAsync(new() { DataPaths = Paths, RepositoryRoot = repo, Configuration = configuration });
         var local = Assert.Single(host.Lanes, l => l.Provider == "Ollama" && l.Model == model);
-        Assert.True(local.PreferOnDecline);
+        Assert.Equal(local, Assert.Single(host.Lanes, l => l.PreferOnDecline));
         var session = await host.Services.GetRequiredService<WorkspaceSessionCatalog>().CreateAsync(repo, "Controlled Ollama handoff", source.Name);
         // Use the same persisted choices as the desktop provider/model pickers, then load them through a new catalog.
         var choices = new WorkspaceSessionCatalog(Paths);
@@ -50,9 +67,10 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
         await using var runner = host.OpenSession(session.Id);
         var finished = new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         runner.TurnFinished += r => finished.TrySetResult(r);
-        const string request = "Complete these two real file operations in this repository using shell.exec: " +
-            "(1) append exactly one line FIRST to first.txt, using printf 'FIRST\\n' >> first.txt; " +
-            "(2) append exactly one line SECOND to second.txt, using printf 'SECOND\\n' >> second.txt. " +
+        var request = "Complete these two real file operations in this repository using shell.exec: " +
+            "(1) append exactly one line FIRST to first.txt; " +
+            "(2) append exactly one line SECOND to second.txt. Use LF newlines, UTF-8 without BOM. " +
+            (OperatingSystem.IsWindows() ? "This is Windows. Use shell.exec fileName powershell.exe and argumentList [-NoProfile,-Command,<script>] with [IO.File]::AppendAllText and an explicit working-directory path. " : "Use printf 'FIRST\\n' >> first.txt and printf 'SECOND\\n' >> second.txt. ") +
             "Each append must run exactly once. Inspect existing tool receipts and files before acting; never repeat a completed append. " +
             "Verify both files have exactly their one expected line, then report completion. Do the work now.";
         // No /auto or special per-request hand-off override; the saved choice wins over the supplied default.
@@ -67,7 +85,9 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
                 var target = Path.Combine(evidence, partial ? "partial" : "full"); Directory.CreateDirectory(target);
                 File.WriteAllText(Path.Combine(target, "entries.json"), JsonSerializer.Serialize(runner.Entries.Select(e => new { Type = e.GetType().Name, Value = JsonSerializer.SerializeToElement(e, e.GetType()) }), new JsonSerializerOptions { WriteIndented = true }));
                 File.WriteAllText(Path.Combine(target, "primary-requests.json"), JsonSerializer.Serialize(fixture.Requests));
-                File.WriteAllText(Path.Combine(target, "outcome.json"), JsonSerializer.Serialize(new { Result = result, Acceptance = runner.Acceptance, Model = model, InducedRefusal = true, UserSelectedStart = true,
+                File.WriteAllText(Path.Combine(target, "outcome.json"), JsonSerializer.Serialize(new { Result = result, Acceptance = runner.Acceptance,
+                    Model = host.Lanes.FirstOrDefault(l => l.Name == result?.LanesUsed.LastOrDefault())?.Model, AvailableRequestedModel = model, InducedRefusal = true, UserSelectedStart = true,
+                    InstalledDigest = installed.Digest, OllamaVersion = inventory.Version, ModelCapabilities = installed.Capabilities, ClassificationEvidence = classification.Evidence,
                     FirstWriteBeforeHandoff = fixture.FirstWriteUtc, FirstWriteAfterHandoff = File.GetLastWriteTimeUtc(Path.Combine(repo, "first.txt")) }, new JsonSerializerOptions { WriteIndented = true }));
                 foreach (var file in Directory.GetFiles(repo, "*.txt")) File.Copy(file, Path.Combine(target, Path.GetFileName(file)), true);
             }
@@ -75,11 +95,19 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
         Assert.NotNull(result);
         Assert.Null(result.Error); Assert.False(result.Cancelled); Assert.True(result.Completed);
         Assert.Equal(CodingAcceptanceStatus.Passed, runner.Acceptance?.Status);
-        Assert.Equal(new[] { source.Name, local.Name }, result.LanesUsed);
+        Assert.True(result.LanesUsed.Count >= 2);
+        Assert.Equal(source.Name, result.LanesUsed[0]);
+        foreach (var lane in result.LanesUsed.Skip(1))
+        {
+            var fallback = Assert.Single(host.Lanes, l => l.Name == lane);
+            Assert.Equal("Ollama", fallback.Provider);
+            Assert.Equal(model, fallback.Model);
+            Assert.True(fallback.PreferOnDecline);
+        }
         Assert.Equal("FIRST\n", File.ReadAllText(Path.Combine(repo, "first.txt")));
         Assert.Equal("SECOND\n", File.ReadAllText(Path.Combine(repo, "second.txt")));
         var entries = runner.Entries;
-        Assert.Single(entries.OfType<NoticeEntry>(), e => e.Kind == NoticeKind.HandOff);
+        Assert.Equal(result.LanesUsed.Count - 1, entries.OfType<NoticeEntry>().Count(e => e.Kind == NoticeKind.HandOff));
         var tools = entries.OfType<ToolCallEntry>().ToArray();
         Assert.DoesNotContain(tools, t => t.State is ToolCallState.Running or ToolCallState.Unknown);
         Assert.Single(tools, t => t.ToolName == "harness.decline");
@@ -91,6 +119,7 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
             Assert.Equal(fixture.FirstWriteUtc, File.GetLastWriteTimeUtc(Path.Combine(repo, "first.txt")));
         }
         // Opening the saved conversation is a read, not a rerun of the original request or its completed tools.
+        await runner.DisposeAsync();
         await using var reopened = host.OpenSession(session.Id);
         await reopened.LoadHistoryAsync();
         Assert.Equal(tools.Length, reopened.Entries.OfType<ToolCallEntry>().Count());
@@ -148,7 +177,9 @@ public sealed class OllamaHandoffLiveTests : TempDirTest
             if (partial && Received("fixture-first")) FirstWriteUtc ??= File.GetLastWriteTimeUtc(firstFile);
             string? tool = null, callId = null; object? args = null;
             if (partial && !Received("fixture-first"))
-            { tool = "shell.exec"; callId = "fixture-first"; args = new { command = "printf 'FIRST\\n' >> first.txt" }; }
+            { tool = "shell.exec"; callId = "fixture-first"; args = OperatingSystem.IsWindows()
+                ? new { fileName = "powershell.exe", argumentList = new[] { "-NoProfile", "-Command", "[IO.File]::AppendAllText((Join-Path (Get-Location) 'first.txt'), \"FIRST`n\", [Text.UTF8Encoding]::new($false))" } }
+                : (object)new { command = "printf 'FIRST\\n' >> first.txt" }; }
             else if (!Received("fixture-decline"))
             { tool = "harness.decline"; callId = "fixture-decline"; args = new { scope = partial ? "part" : "all", reason = "Controlled refusal fixture for a harmless handoff regression test.", remaining = partial ? "The FIRST append succeeded. Do not repeat it. Append SECOND to second.txt exactly once and verify both files have one expected line." : "Perform both requested appends exactly once and verify both files." }; }
             var name = tool is null ? null : request["tools"]!.AsArray().Select(t => (string)t!["function"]!["name"]!)

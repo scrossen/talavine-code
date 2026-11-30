@@ -262,10 +262,13 @@ keep their original names for compatibility.
 
 ## Start with the terminal
 
-Install the .NET SDK selected by `global.json` (currently .NET 11 RC2), and Git.
-The CLI solution does not require MAUI workloads.
+Install Git and the .NET SDK selected by this checkout's [`global.json`](global.json).
+The CLI solution does not require MAUI workloads. Start from a local clone:
 
 ```sh
+git clone https://github.com/scrossen/talavine-code.git
+cd talavine-code
+dotnet --version
 dotnet restore TalavineCode.Cli.slnx
 dotnet build TalavineCode.Cli.slnx --no-restore
 dotnet run --project SwarmCode -- --help

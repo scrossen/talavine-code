@@ -14,6 +14,8 @@ namespace SwarmCode.Hosting.Goals;
 /// </summary>
 public sealed class FileGoalResults(SwarmCodeDataPaths paths, FileCodingGoalStore goals, TimeProvider? time = null) : IGoalResultLedger
 {
+    public Task<int> DeleteForGoalsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+        => Access((doc, _) => doc.Results.RemoveAll(r => ids.Contains(r.GoalId)), true, ct);
     // Kinds and states are stored by name so the owner's file reads as written.
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
     private readonly string _path = Path.Combine(paths.RootDirectory, "goals", "results.json");

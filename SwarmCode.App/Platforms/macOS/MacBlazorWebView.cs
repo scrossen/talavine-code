@@ -68,9 +68,9 @@ public sealed class MacBlazorWebView : IAsyncDisposable
         WebView.UIDelegate = _dialogs;
     }
 
-    public void Start()
+    public void Start(Type? rootComponent = null)
     {
-        _ = _manager.AddRootComponentAsync(typeof(Components.Routes), "#app", ParameterView.Empty);
+        _ = _manager.AddRootComponentAsync(rootComponent ?? typeof(Components.Routes), "#app", ParameterView.Empty);
         Navigate("/");
     }
     public void Navigate(string path) => _manager.Navigate(path);
@@ -192,14 +192,14 @@ public sealed class MacBlazorWebView : IAsyncDisposable
     {
         public override void RunJavaScriptAlertPanel(WKWebView webView, string message, WKFrameInfo frame, Action completed)
         {
-            using var alert = new NSAlert { MessageText = "Talavine Code", InformativeText = message };
+            using var alert = new NSAlert { MessageText = DesktopHost.ApplicationTitle, InformativeText = message };
             alert.AddButton("OK");
             alert.RunModal();
             completed();
         }
         public override void RunJavaScriptConfirmPanel(WKWebView webView, string message, WKFrameInfo frame, Action<bool> completed)
         {
-            using var alert = new NSAlert { MessageText = "Talavine Code", InformativeText = message };
+            using var alert = new NSAlert { MessageText = DesktopHost.ApplicationTitle, InformativeText = message };
             alert.AddButton("OK");
             alert.AddButton("Cancel");
             completed(alert.RunModal() == 1000);

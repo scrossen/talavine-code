@@ -8,10 +8,24 @@ public sealed class SwarmCodeDataPaths
 {
     public const string HomeEnvironmentVariable = "SWARMCODE_HOME";
 
-    public SwarmCodeDataPaths(string? rootDirectory = null)
+    public SwarmCodeDataPaths(string? rootDirectory = null) : this(rootDirectory, true) { }
+
+    /// <summary>Read/control an explicitly existing profile without resurrecting deleted data directories.</summary>
+    public static SwarmCodeDataPaths OpenExisting(string rootDirectory)
     {
-        RootDirectory = Path.GetFullPath(string.IsNullOrWhiteSpace(rootDirectory) ? ResolveDefaultRoot() : rootDirectory);
-        Directory.CreateDirectory(RootDirectory);
+        if (string.IsNullOrWhiteSpace(rootDirectory) || !Path.IsPathFullyQualified(rootDirectory)) throw new ArgumentException("An existing absolute profile path is required.");
+        return new(rootDirectory, false);
+    }
+    private SwarmCodeDataPaths(string? rootDirectory, bool create)
+    {
+        var configured = Path.GetFullPath(string.IsNullOrWhiteSpace(rootDirectory) ? ResolveDefaultRoot() : rootDirectory);
+        if (create) Directory.CreateDirectory(configured);
+        RootDirectory = SwarmCore.Abstractions.Processes.PhysicalPathIdentity.Resolve(configured);
+        if (!create)
+        {
+            if (!Directory.Exists(RootDirectory)) throw new DirectoryNotFoundException("The requested profile was removed.");
+            return;
+        }
         Directory.CreateDirectory(SessionsDirectory);
         Directory.CreateDirectory(LogsDirectory);
     }

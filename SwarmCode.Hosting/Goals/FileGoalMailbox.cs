@@ -22,6 +22,17 @@ public sealed class FileGoalMailbox(SwarmCodeDataPaths paths, FileCodingGoalStor
     private static readonly Regex Handle = new("^[a-z][a-z0-9_-]{0,39}$", RegexOptions.CultureInvariant);
     private readonly string _path = Path.Combine(paths.RootDirectory, "goals", "messages.json");
     private readonly TimeProvider _time = time ?? TimeProvider.System;
+    public Task<int> DeleteForGoalsAsync(IReadOnlyCollection<Guid> ids, CancellationToken ct = default)
+        => Access((doc, _) =>
+        {
+            doc.Names.RemoveAll(x => ids.Contains(x.GoalId));
+            doc.Commands.RemoveAll(x => ids.Contains(x.GoalId));
+            doc.Replies.RemoveAll(x => ids.Contains(x.GoalId));
+            doc.StatusNotices.RemoveAll(x => ids.Contains(x.GoalId));
+            doc.Deliveries.RemoveAll(x => ids.Contains(x.GoalId));
+            foreach (var id in ids) doc.AcceptanceProofs.Remove(id);
+            return doc.Messages.RemoveAll(x => ids.Contains(x.GoalId));
+        }, true, ct);
 
     public Task<GoalMailboxIdentity> GetIdentityAsync(CancellationToken ct = default)
         => Access((document, _) => new GoalMailboxIdentity(document.InstanceId, "Talavine Code"), true, ct);
@@ -380,6 +391,10 @@ public sealed class FileGoalMailbox(SwarmCodeDataPaths paths, FileCodingGoalStor
         var document = ReadDocument(Path.Combine(paths.RootDirectory, "goals", "messages.json"));
         return Pending(document, goalId);
     }
+
+    /// <summary>Called only under the coding inventory lock, which also serializes inbox writers.</summary>
+    internal static bool HasOnlyInitialInstructionSource(SwarmCodeDataPaths paths, ContinualObjectiveSnapshot goal)
+        => Instructions(ReadDocument(Path.Combine(paths.RootDirectory, "goals", "messages.json")), goal).Sources.Count == 1;
 
     public Task<bool> HasPendingAsync(Guid goalId, CancellationToken ct = default)
         => Access((document, rows) => { RequireGoal(rows, goalId); return Pending(document, goalId); }, false, ct);

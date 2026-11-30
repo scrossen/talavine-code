@@ -30,19 +30,17 @@ public partial class Session
         await LoadModelFavoritesAsync();
     }
 
-    private async Task SelectModelFavoriteAsync(ModelFavorite favorite)
+    private async Task SelectModelFavoriteAsync(ModelFavorite favorite, long observedRevision)
     {
         if (!FavoriteAvailable(favorite)) throw new InvalidOperationException("This provider is unavailable.");
         var sessionId = SessionId;
-        var catalog = App.Sessions;
         _favoriteBusy = true;
         try
         {
             // Persist provider and exact model together, using the existing user-selection lane.
-            await catalog.SetUserLaneAsync(sessionId, favorite.RouteName!, favorite.Model);
+            if (!await SaveStartingChoiceAsync(sessionId, favorite.RouteName!, favorite.Model, observedRevision)) return;
             if (_disposed || SessionId != sessionId) return;
-            _session = await catalog.GetAsync(sessionId) ?? throw new InvalidOperationException("The conversation no longer exists.");
-            if (_disposed || SessionId != sessionId) return;
+            if (!await RefreshSessionRecordAsync(sessionId)) return;
             _lane = favorite.RouteName!;
             await LoadModelsAsync();
         }

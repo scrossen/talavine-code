@@ -92,7 +92,7 @@ public sealed class GoalHeldInputRecoveryTests : TempDirTest
                 var replies = selected.Select(m => new { deliveryId = m.DeliveryId, messageId = m.Id,
                     text = mode == "read-reference" ? "Received the supplied reference; no file inspection or new instruction is inferred."
                         : "I inspected and incorporated the retained instruction without replaying its action.",
-                    disposition = mode == "read-reference" ? "Read" : "Incorporated" });
+                    disposition = mode == "read-reference" || mode == "read-then-incorporate" && Inspections.Count == 1 ? "Read" : "Incorporated" });
                 var output = mode == "none" ? "I looked at the messages, but supplied no explicit acknowledgement."
                     : "Inspection finished.\n" + GoalFinalReplies.OpenMarker + JsonSerializer.Serialize(new { goalId = request.GoalId, replies }) + GoalFinalReplies.CloseMarker;
                 if (mode == "malformed") output += "Invalid trailing material";
@@ -147,6 +147,17 @@ public sealed class GoalHeldInputRecoveryTests : TempDirTest
         Assert.Equal(1, result.Goal.Receipts.Count(r => r.ToolCallId == "original-effect"));
         Assert.All(result.Inner.Batches.SelectMany(b => b.Messages), m => Assert.Equal(seeded.Messages.Single().Text, m.Text));
     }
+    [Fact]
+    public async Task Read_only_acknowledgement_is_repaired_without_asking_user_or_replaying_work()
+    {
+        var result = await Run(await Seed(GoalDeliveryState.Delivered), "read-then-incorporate");
+        Assert.Equal(ContinualObjectiveStatus.Completed, result.Goal.Status);
+        Assert.Equal(2, result.Inner.Inspections.Count);
+        Assert.Equal(1, result.Inner.OrdinaryCalls);
+        Assert.Equal(1, result.Inner.PhysicalActionCounter);
+        Assert.All(result.Inner.Inspections, request => Assert.Contains("use disposition Incorporated", request.UserMessage));
+    }
+
     [Fact]
     public async Task Held_inspection_does_not_override_the_hosts_explicit_native_lane_prohibition()
     {

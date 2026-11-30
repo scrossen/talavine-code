@@ -50,7 +50,7 @@ public sealed class AgentSettingsTests : TempDirTest
         Assert.Equal("object", tools.Single(t => t.ToolId == "settings.update").InputSchema!["properties"]!["changes"]!["type"]!.GetValue<string>());
         Assert.Contains("settings_read", bridge.Keys); Assert.Contains("settings_update", bridge.Keys); Assert.Contains("settings_use_current_defaults", bridge.Keys);
         var docs = await p.GetRequiredService<IAgentSettingsHost>().ReadAsync(null, default);
-        foreach (var id in new[] { "preferences", "work", "verification", "computer", "attachments", "fallback", "lanes", "permissions", "connectors", "memory", "hooks", "model-sources", "automatic-selection", "connections", "credentials" })
+        foreach (var id in new[] { "preferences", "work", "verification", "computer", "attachments", "fallback", "lanes", "permissions", "connectors", "memory", "hooks", "model-sources", "automatic-selection", "apps", "connections", "credentials" })
             Assert.Contains(docs, d => d.Id == id && d.Schema["properties"] is not null);
         Assert.Contains("settings.use_current_defaults", p.GetRequiredService<IOptions<CodingOptions>>().Value.AdditionalInstructions);
     }
@@ -83,6 +83,19 @@ public sealed class AgentSettingsTests : TempDirTest
         Assert.Equal("dark", p.GetRequiredService<AppPreferencesStore>().Current.Theme);
         await Set(host, await Read(host, "computer"), """{"enabled":false}""");
         Assert.False(new UserSettingsFile(Paths).ReadCodingSection<SwarmCore.Coding.Computer.CodingComputerOptions>("Computer").Enabled);
+    }
+
+    [Fact]
+    public async Task Settings_tool_permission_edits_advance_editor_control_baseline_even_after_reverting()
+    {
+        await using var provider = Provider();
+        await UserAsync(provider);
+        var settings = provider.GetRequiredService<IAgentSettingsHost>();
+        var store = new AppPreferencesStore(Paths);
+        var before = store.Current.ControlRevision;
+        await Set(settings, await Read(settings, "preferences"), """{"permissionMode":"ask"}""");
+        await Set(settings, await Read(settings, "preferences"), """{"permissionMode":"auto"}""");
+        Assert.Equal(before + 2, store.Current.ControlRevision);
     }
 
     [Fact]
@@ -198,5 +211,36 @@ public sealed class AgentSettingsTests : TempDirTest
         Assert.Equal("synthetic-private-value", (string)saved["mcpServers"]!["one"]!["env"]!["TOKEN"]!);
         Assert.NotNull(saved["mcpServers"]!["two"]);
         await Assert.ThrowsAsync<InvalidOperationException>(() => Set(host, doc, """{"servers":{"two":null}}"""));
+    }
+
+    [Fact]
+    public async Task Favorites_goal_history_and_invitation_preferences_are_prompt_configurable()
+    {
+        await using var p = Provider(); await UserAsync(p); var host = p.GetRequiredService<IAgentSettingsHost>();
+        var doc = await Read(host, "preferences");
+        foreach (var key in new[] { "favoriteModels", "compactGoalReceipts", "gitHubStarInvitationDismissed" })
+            Assert.True(doc.Schema["properties"]!.AsObject().ContainsKey(key), key);
+        await Set(host, doc, """{"favoriteModels":[{"provider":"OpenAI","model":"synthetic-settings-model","routeName":"settings-fixture"}],"compactGoalReceipts":true,"gitHubStarInvitationDismissed":true}""");
+        var fresh = new AppPreferencesStore(Paths).Current;
+        Assert.Equal(new SwarmCore.Abstractions.LlmRouting.ModelFavorite("OpenAI", "synthetic-settings-model", "settings-fixture"), Assert.Single(fresh.FavoriteModels));
+        Assert.True(fresh.CompactGoalReceipts); Assert.True(fresh.GitHubStarInvitationDismissed);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await Set(host, await Read(host, "preferences"), """{"favoriteModels":[{"provider":"","model":"x"}]}"""));
+        Assert.Single(new AppPreferencesStore(Paths).Current.FavoriteModels);
+    }
+
+    [Fact]
+    public async Task Apps_folder_is_prompt_configurable_and_rejects_missing_or_stale_folders()
+    {
+        await using var p = Provider(); await UserAsync(p); var host = p.GetRequiredService<IAgentSettingsHost>();
+        var folder = Directory.CreateDirectory(Path.Combine(Tmp, "my-apps")).FullName;
+        var doc = await Read(host, "apps");
+        await Set(host, doc, $$"""{"appsFolder":{{System.Text.Json.JsonSerializer.Serialize(folder)}}}""");
+        Assert.Equal(SwarmCore.Coding.Projects.CodingAppPaths.Normalize(folder), new Projects.CodingAppLibraryStore(Paths).Read().AppsFolder);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Set(host, doc, """{"appsFolder":"relative"}"""));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await Set(host, await Read(host, "apps"), """{"appsFolder":"relative"}"""));
+        await Assert.ThrowsAsync<DirectoryNotFoundException>(async () => await Set(host, await Read(host, "apps"), $$"""{"appsFolder":{{System.Text.Json.JsonSerializer.Serialize(Path.Combine(Tmp, "missing"))}}}"""));
+        var other = Directory.CreateDirectory(Path.Combine(Tmp, "other")).FullName;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Set(host, doc, $$"""{"appsFolder":{{System.Text.Json.JsonSerializer.Serialize(other)}}}"""));
+        Assert.Equal(SwarmCore.Coding.Projects.CodingAppPaths.Normalize(folder), new Projects.CodingAppLibraryStore(Paths).Read().AppsFolder);
     }
 }

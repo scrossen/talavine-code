@@ -13,6 +13,44 @@ namespace SwarmCode.Hosting.Tests;
 public sealed class DecisionSelectionTests : TempDirTest
 {
     private static readonly CodingLane[] Lanes = [new("fast", "test", "small"), new("strong", "test", "large@high")];
+
+    [Fact]
+    public async Task Explicit_starting_default_survives_automatic_selection_failure_and_reopen()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp, laneName: "fast", model: "small", userSelected: true);
+        var provider = new Fake();
+        var coordinator = await CoordinatorAsync(provider, catalog);
+        var selection = await coordinator.PrepareAsync(session.Id, "hard", "fast", "small", Lanes, false, default);
+        await coordinator.MarkFailedAsync(session.Id, selection.Revision, default);
+        var reopened = new DecisionSessionCoordinator(new(Paths), new(Paths), new([provider]));
+        selection = await reopened.PrepareAsync(session.Id, "continue", "fast", "small", Lanes, false, default);
+        Assert.Equal("fast", selection.Lane);
+        Assert.Equal("small", selection.Model);
+        Assert.Equal(0, provider.Calls);
+        Assert.Equal(LlmOverrideProvenance.User, selection.Provenance);
+        Assert.Null(await reopened.ObserveAsync(session.Id, selection.Revision, Lanes[1], true, default));
+        Assert.Equal("fast", (await new WorkspaceSessionCatalog(Paths).GetAsync(session.Id))!.LaneName);
+        Assert.True(CodingRoutingPolicy.CanHandOff(new()
+            { ConversationId = session.Id, UserMessage = "continue", AllowHandOff = true }, true));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Broken_decision_settings_do_not_stop_the_starting_model(bool userSelected)
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp, laneName: "fast", model: "small", userSelected: userSelected);
+        var provider = new Fake();
+        var coordinator = await CoordinatorAsync(provider, catalog);
+        await File.WriteAllTextAsync(Path.Combine(Paths.RootDirectory, "decision-selection.json"), "{broken");
+        var selection = await coordinator.PrepareAsync(session.Id, "hard", "fast", "small", Lanes, false, default);
+        Assert.Equal("fast", selection.Lane);
+        Assert.Equal("small", selection.Model);
+        Assert.Equal(0, provider.Calls);
+        Assert.Equal("{broken", await File.ReadAllTextAsync(Path.Combine(Paths.RootDirectory, "decision-selection.json")));
+    }
     private async Task<DecisionSessionCoordinator> CoordinatorAsync(IChoiceDecisionProvider provider, WorkspaceSessionCatalog catalog)
     {
         var store = new DecisionSettingsStore(Paths);
@@ -39,6 +77,28 @@ public sealed class DecisionSelectionTests : TempDirTest
     }
 
     [Fact]
+    public async Task Failed_automatic_continuation_reassesses_once_and_preserves_a_later_user_choice()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp, laneName: "fast", model: "small");
+        var provider = new Fake(); var coordinator = await CoordinatorAsync(provider, catalog);
+        var selected = await coordinator.PrepareAsync(session.Id, "task", "fast", "small", Lanes, false, default);
+        await coordinator.MarkFailedAsync(session.Id, selected.Revision, default);
+        provider.Choice = _ => "fast";
+        var recovered = await coordinator.PrepareAsync(session.Id, "saved task", "strong", "large@high", Lanes, true, default);
+        Assert.Equal("fast", recovered.Lane); Assert.Equal(2, provider.Calls);
+        await coordinator.PrepareAsync(session.Id, "saved task", "strong", "large@high", Lanes, true, default);
+        Assert.Equal(2, provider.Calls);
+        await coordinator.MarkFailedAsync(session.Id, recovered.Revision, default);
+        provider.Before = () => new WorkspaceSessionCatalog(Paths).SetModelAsync(session.Id, "strong", "user-model");
+        var raced = await coordinator.PrepareAsync(session.Id, "saved task", "fast", "small", Lanes, true, default);
+        Assert.Equal("user-model", raced.Model);
+        await coordinator.MarkFailedAsync(session.Id, raced.Revision, default);
+        await coordinator.PrepareAsync(session.Id, "saved task", "fast", "small", Lanes, true, default);
+        Assert.Equal(3, provider.Calls);
+    }
+
+    [Fact]
     public async Task ExplicitSameModelSkipsDecision()
     {
         var catalog = new WorkspaceSessionCatalog(Paths);
@@ -51,6 +111,34 @@ public sealed class DecisionSelectionTests : TempDirTest
         var reopened = await new WorkspaceSessionCatalog(Paths).GetAsync(session.Id);
         Assert.Equal("small", reopened!.Selection!.Model);
         Assert.Equal(ModelSelectionOrigin.User, reopened.Selection.Origin);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_goal_with_unavailable_selector_uses_only_the_configured_starting_route(bool userSelected)
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp, laneName: "fast", model: "small", userSelected: userSelected);
+        var provider = new Fake { Before = () => throw new HttpRequestException("unavailable") };
+        var coordinator = await CoordinatorAsync(provider, catalog);
+        var result = await coordinator.PrepareAsync(session.Id, "saved work", "strong", "large@high", Lanes, true, default,
+            failedGoalContinuation: true);
+        Assert.Equal(userSelected ? "fast" : "strong", result.Lane);
+        Assert.Equal(userSelected ? 0 : 1, provider.Calls);
+        Assert.Equal(userSelected, (await catalog.GetAsync(session.Id))!.Selection!.UserSelected);
+    }
+
+    [Fact]
+    public async Task Continuation_with_fallback_disabled_keeps_the_failed_route()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Tmp, laneName: "fast", model: "small");
+        var provider = new Fake(); var coordinator = await CoordinatorAsync(provider, catalog);
+        await coordinator.MarkFailedAsync(session.Id, session.Selection!.Revision, default);
+        var result = await coordinator.PrepareAsync(session.Id, "saved work", "strong", "large@high", Lanes, true, default,
+            failedGoalContinuation: true, allowContinuationRecovery: false);
+        Assert.Equal("fast", result.Lane); Assert.Equal(0, provider.Calls);
     }
 
     [Fact]

@@ -38,6 +38,22 @@ public static class SourceLinks
     public static readonly string[] RecordKinds = ["document", "note", "contact", "task", "calendar", "matter", "memory", "fact"];
     public static string MessageId(Guid account, Guid message) => $"{account:N}.{message:N}";
     public static string AttachmentId(Guid account, Guid message, Guid attachment) => $"attachment.{account:N}.{message:N}.{attachment:N}";
+    public static string AttachmentEvidenceId(Guid account, Guid attachment) => $"attachment:{account:N}:{attachment:N}";
+
+    /// <summary>An attachment citation keeps the file identity separate from its carrier.
+    /// Every supplied coordinate must agree; a file id must never become a message id.</summary>
+    public static bool TryReadAttachmentReference(string? sourceId, string? recordId, Guid? accountId,
+        string? sourceUri, out SourceLink link)
+    {
+        link = null!;
+        if (!Uri.TryCreate(sourceUri, UriKind.Absolute, out var uri)
+            || !TryReadUri(uri, out var candidate) || candidate.Kind != "attachment"
+            || candidate.AccountId != accountId || !Guid.TryParse(recordId, out var record)
+            || candidate.RecordId != record
+            || sourceId != AttachmentEvidenceId(accountId!.Value, record)) return false;
+        link = candidate;
+        return true;
+    }
     public static string ConnectionQuery(Guid? connection) => connection is { } id ? $"?connection={id:N}" : "";
 
     /// <summary>

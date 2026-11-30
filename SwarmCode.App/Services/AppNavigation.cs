@@ -5,6 +5,9 @@ public static class AppNavigation
 {
     public static string SessionUrl(string sessionId) => $"/session/{Uri.EscapeDataString(sessionId)}";
 
+    public static string RepositorySearchUrl(string? taskId = null)
+        => taskId is null ? "/repository/search" : $"/repository/search?task={Uri.EscapeDataString(taskId)}";
+
     /// <summary>Extracts the session id from a relative URL like "session/abc", or null.</summary>
     public static string? SessionIdFrom(string relativeUrl)
     {

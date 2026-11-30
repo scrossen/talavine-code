@@ -48,6 +48,7 @@ public static class ModelScoutCandidateRanker
         var materialized = candidates.ToList();
         var workload = LlmWorkloadPolicy.Resolve(request.Workload, request.Interactivity, request.FunctionType);
         var demand = ResolveDemand(request);
+        var purpose = ModelScoutTaskPurposePolicy.Resolve(request);
         var preferQuality = request.Weights is null
                             && LlmWorkloadPolicy.PrefersHighQuality(workload, request.Tier);
         var weights = NormalizeWeights(request.Weights ?? DefaultWeights(request));
@@ -101,6 +102,7 @@ public static class ModelScoutCandidateRanker
                 Candidate = candidate,
                 RejectionReason = rejection,
                 RankingNote = BuildRankingNote(request, demand, candidate, quota, load)
+                    + (purpose == LlmTaskPurpose.Unspecified ? "" : $" Task stage: {purpose}; cheapest qualified route in its quality group.")
                     + (candidate.FunctionPerformance is { } measured && measured.Matches(request, candidate)
                         ? $" Function probe score {measured.Score:0.###} ({measured.CaseCount} cases; suite {measured.SuiteSha256})." : ""),
                 Score = new ModelScoutScoreBreakdown(
@@ -129,6 +131,15 @@ public static class ModelScoutCandidateRanker
         // routes that can start now. Speed normalization is relative, so this
         // cannot be left to the score alone.
         .ThenBy(c => QueueFactor(c.Candidate, Projected(c.Candidate), demand, load) <= BusyNodeQueueFactor ? 1 : 0)
+        // Do not turn a short waiting task into a long wait just to save cost.
+        // Compare measured projections, never provider names or guessed speed.
+        .ThenBy(c => purpose != LlmTaskPurpose.Unspecified && demand.IsUserWaiting
+            && projectedLatencies.Count > 0 && Projected(c.Candidate) > projectedLatencies.Min() * 2 ? 1 : 0)
+        .ThenBy(c => ModelScoutTaskPurposePolicy.QualityOrder(purpose, c.Candidate))
+        .ThenBy(c => purpose != LlmTaskPurpose.Unspecified
+            ? ModelScoutCostPolicy.RoutineOrder(c.Candidate.Provider, c.Candidate.Model,
+                c.Candidate.IsLocal, c.Candidate.EstimatedCostUsd)
+            : (0, 0m))
         // Quality is a preference group, not another pass/fail gate. If no
         // preferred route survives hard gates, the best admissible route serves.
         .ThenByDescending(c => preferQuality && HasPreferredQualityEvidence(c.Candidate))
@@ -397,6 +408,7 @@ public static class ModelScoutCandidateRanker
             && string.IsNullOrWhiteSpace(request.ExactModel)
             && ModelScoutModelRequests.PreferenceIndex(request.ModelRequest, candidate.Provider, candidate.Model) == int.MaxValue
             && request.Tier != ModelScoutTier.Frontier
+            && ModelScoutTaskPurposePolicy.Resolve(request) != LlmTaskPurpose.Reasoning
             && ProviderPackCatalog.ResolveSubscriptionCapacityWeight(candidate.Provider, candidate.Model)
             >= AutomaticReservedSubscriptionCapacityWeight)
         {

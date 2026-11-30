@@ -21,6 +21,7 @@ public sealed class GitStatusTool
         [Description("Two-character porcelain status code, e.g. \" M\", \"A \", \"??\".")]
         public required string Status { get; init; }
         public required string Path { get; init; }
+        public string? OriginalPath { get; init; }
     }
 
     public sealed class Output : IToolExecutionEvidence
@@ -50,16 +51,26 @@ public sealed class GitStatusTool
         cost: ToolCostClass.Cheap,
         sideEffect: ToolSideEffect.ReadOnly,
         keywords: ["git", "status", "changes", "branch", "repository"],
-        invoke: async (input, ct) =>
+        invoke: (input, ct) => ReadAsync(input, includeUserIgnoreRules: false, ct));
+
+    internal async Task<Output> ReadAsync(Input input, bool includeUserIgnoreRules, CancellationToken ct)
+    {
+        var dir = _sandbox.Resolve(string.IsNullOrWhiteSpace(input.Path) ? "." : input.Path, SwarmCore.Agent.Continual.MissionEffect.Inspect);
+        await MissionPrimitiveFence.ValidateAsync(ct);
+        var timeout = TimeSpan.FromSeconds(30);
+        string[] args = ["status", "--porcelain=v1", "-b", "-z"];
+        if (includeUserIgnoreRules)
         {
-            var dir = _sandbox.Resolve(string.IsNullOrWhiteSpace(input.Path) ? "." : input.Path, SwarmCore.Agent.Continual.MissionEffect.Inspect);
-            await MissionPrimitiveFence.ValidateAsync(ct);
-            var (exit, stdout, stderr) = await GitProcess.RunAsync(
-                dir, ["status", "--porcelain=v1", "-b", "-z"], TimeSpan.FromSeconds(30), ct);
-            if (exit != 0)
-                return new Output { Error = GitProcess.ErrorText(exit, stdout, stderr), LocalProcessCompleted = exit != -1 };
-            return Parse(stdout);
-        });
+            var (configExit, config, configError) = await GitProcess.RunAsync(dir, GitIgnoreRules.ConfigQuery, timeout, ct);
+            if (configExit is not (0 or 1))
+                return new Output { Error = GitProcess.ErrorText(configExit, config, configError), LocalProcessCompleted = configExit != -1 };
+            args = ["--no-optional-locks", "-c", GitIgnoreRules.Override(config), .. args, "--untracked-files=all"];
+        }
+        var (exit, stdout, stderr) = await GitProcess.RunAsync(dir, args, timeout, ct);
+        if (exit != 0)
+            return new Output { Error = GitProcess.ErrorText(exit, stdout, stderr), LocalProcessCompleted = exit != -1 };
+        return Parse(stdout);
+    }
 
     internal static Output Parse(string stdout)
     {
@@ -95,9 +106,9 @@ public sealed class GitStatusTool
             }
             if (p.Length < 4) continue;
             var status = p[..2];
-            entries.Add(new Entry { Status = status, Path = p[3..] });
             // Rename/copy entries carry the original path as the next NUL-separated field.
-            if (status[0] is 'R' or 'C' || status[1] is 'R' or 'C') i++;
+            var original = (status[0] is 'R' or 'C' || status[1] is 'R' or 'C') && i + 1 < parts.Length ? parts[++i] : null;
+            entries.Add(new Entry { Status = status, Path = p[3..], OriginalPath = original });
         }
         return new Output
         {

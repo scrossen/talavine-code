@@ -1,0 +1,380 @@
+@implements IDisposable
+
+@if (_observation is { } observation)
+{
+    var state = _state;
+    var activity = _activity;
+    var running = IsRunning(activity);
+    var project = Folder(observation.Source.RelativeDirectory);
+    var selected = _selected;
+    <section class="checkout-preparation" aria-label="Prepare checkout">
+        <strong>Prepare checkout</strong>
+        <p>Use saved build and test commands for <bdi>@project</bdi>.</p>
+        @if (_readError is not null)
+        {
+            <p role="alert">@_readError</p>
+        }
+        else if (state is null)
+        {
+            <p role="status">Checking setup…</p>
+        }
+        @if (_activityError is not null) { <p role="alert">@_activityError</p> }
+        @if (activity is not null)
+        {
+            <div role="status" aria-live="polite">
+                <p><bdi>@Folder(activity.RelativeDirectory)</bdi> · @PhaseLabel(activity)</p>
+                @if (running && activity.TotalSteps > 0)
+                {
+                    <p>Step @activity.Step of @activity.TotalSteps</p>
+                    <progress max="@activity.TotalSteps" value="@activity.Step" aria-label="Setup steps"></progress>
+                }
+                @if (!string.IsNullOrWhiteSpace(activity.Message))
+                {
+                    <p>@activity.Message</p>
+                }
+                @if (activity.Result is { } result)
+                {
+                    <p>@(result.Replayed ? "Saved steps reused." : "New setup verified and saved.")</p>
+                    <p>@result.ReportKind report · @result.Passed passed · @result.Skipped skipped</p>
+                    @if (!result.Replayed && result.ActualRoute is { } actual)
+                    {
+                        <p>Plan learned by <bdi title="@actual.Provider">@ModelLabel(actual)</bdi></p>
+                        @if (result.StartingRoute is { } starting && starting != actual)
+                        {
+                            <p>Starting choice <bdi title="@starting.Provider">@ModelLabel(starting)</bdi></p>
+                        }
+                    }
+                }
+            </div>
+        }
+        <div class="checkout-preparation__actions">
+            @if (running && activity is not null)
+            {
+                <button type="button" class="@ButtonClass" @onclick="() => StopAsync(observation, activity.RunId)">Stop setup</button>
+            }
+            else if (_activityError is null && state is { NeedsInspection: false })
+            {
+                <button type="button" class="@PrimaryButtonClass" @onclick="() => StartAsync(observation, state.Version)">
+                    @(HasCompatibleSetup(state) ? "Run saved setup" : "Prepare checkout")
+                </button>
+            }
+            else if (_activityError is null && state is { NeedsInspection: true, CanInspect: true })
+            {
+                <button type="button" class="@ButtonClass" @onclick="() => InspectAsync(observation, state.Version)">Check saved results</button>
+            }
+            <button type="button" class="@ButtonClass" @onclick="() => RefreshAsync(observation)">Refresh setup</button>
+        </div>
+        @if (state is not null)
+        {
+            @if (state.NeedsInspection)
+            {
+                <p role="status">A previous setup needs inspection.</p>
+                @if (state.PendingCommand is { } pending)
+                {
+                    <p>Check the result of <strong>@pending.Label</strong>.</p>
+                    @if (pending.CommandRunId is not null && OpenCommandRun is not null)
+                    {
+                        <div class="checkout-preparation__actions">
+                            <button type="button" class="@ButtonClass" @onclick="() => OpenCommandRunAsync(observation, state.Version, pending)">Open command run</button>
+                        </div>
+                    }
+                    <details>
+                        <summary>Command evidence</summary>
+                        <p>Run reference <code>@pending.InvocationId</code></p>
+                    </details>
+                }
+                else
+                {
+                    <p>Check the last setup command in this task’s command runs.</p>
+                }
+                @if (state.CanInspect)
+                {
+                    <p>Checking saved results uses existing evidence without rerunning commands.</p>
+                }
+            }
+            else if (!running && state.Revisions.Count == 0)
+            {
+                <p>Setup requires a saved test command with a TRX or JUnit report. For .NET build and test commands, use <code>--no-restore</code>.</p>
+            }
+            else if (!running && !HasCompatibleSetup(state))
+            {
+                <p>Saved setup needs a fresh check. Review and save any changed commands first.</p>
+            }
+            @if (state.Revisions.Count > 0)
+            {
+                <details>
+                    <summary>Setup history</summary>
+                    <div class="checkout-preparation__actions">
+                        <label>Verified version
+                            <select class="@InputClass" value="@(selected == Guid.Empty ? "" : selected.ToString())" @onchange="args => Select(observation, args)">
+                                <option value="">Choose a version</option>
+                                @if (_selected != Guid.Empty && !state.Revisions.Any(revision => revision.Id == _selected))
+                                {
+                                    <option value="@_selected">Previously selected version · Unavailable</option>
+                                }
+                                @foreach (var revision in state.Revisions.OrderByDescending(revision => revision.VerifiedAt))
+                                {
+                                    <option @key="revision.Id" value="@revision.Id" title="@revision.ActualRoute?.Provider">@RevisionLabel(state, revision)</option>
+                                }
+                            </select>
+                        </label>
+                        @if (!running && !state.NeedsInspection)
+                        {
+                            <button type="button" class="@ButtonClass" @onclick="() => RestoreAsync(observation, state.Version, selected)">Use selected setup</button>
+                        }
+                    </div>
+                    @if (state.Revisions.FirstOrDefault(revision => revision.Id == (selected == Guid.Empty ? state.ActiveRevisionId : selected))
+                        is { StartingRoute: { } origin, ActualRoute: { } learnedBy } && origin != learnedBy)
+                    {
+                        <p>Original starting choice <bdi title="@origin.Provider">@ModelLabel(origin)</bdi></p>
+                    }
+                </details>
+            }
+        }
+        @if (_busy is not null) { <p role="status">@_busy</p> }
+        @if (_notice is not null) { <p role="status">@_notice</p> }
+        @if (_actionError is not null) { <p role="alert">@_actionError</p> }
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public ICheckoutPreparationSource Source { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<bool> IsCurrent { get; set; } = default!;
+    [Parameter] public bool Active { get; set; }
+    [Parameter] public string ButtonClass { get; set; } = "sm-btn sc-btn";
+    [Parameter] public string PrimaryButtonClass { get; set; } = "sm-btn sc-btn";
+    [Parameter] public string InputClass { get; set; } = "sc-input";
+    [Parameter] public Func<CheckoutPreparationPendingCommandView, CancellationToken, Task<bool>>? OpenCommandRun { get; set; }
+
+    private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(600);
+    private Observation? _observation;
+    private ICheckoutPreparationSource? _selectionSource;
+    private CheckoutPreparationView? _state;
+    private CheckoutPreparationActivityView? _activity;
+    private Guid _selected;
+    private string? _readError, _activityError, _actionError, _busy, _notice;
+    private bool _disposed;
+
+    protected override void OnParametersSet()
+    {
+        if (_disposed) return;
+        if (!ReferenceEquals(_selectionSource, Source))
+        {
+            _selectionSource = Source;
+            _selected = Guid.Empty;
+        }
+        if (!Active || !IsCurrent()) { ClearObservation(); return; }
+        if (ReferenceEquals(_observation?.Source, Source)) return;
+        ClearObservation();
+        var observation = _observation = new(Source);
+        _ = PollAsync(observation);
+    }
+
+    private bool IsLive(Observation observation) => !_disposed && Active && IsCurrent()
+        && ReferenceEquals(_observation, observation) && ReferenceEquals(Source, observation.Source);
+
+    private async Task PollAsync(Observation observation)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(Interval);
+            await InvokeAsync(() => RefreshAsync(observation));
+            while (await timer.WaitForNextTickAsync(observation.Token).ConfigureAwait(false))
+                await InvokeAsync(() => RefreshActivityAsync(observation));
+        }
+        catch (Exception ex) when (observation.Token.IsCancellationRequested && ex is OperationCanceledException or ObjectDisposedException) { }
+    }
+
+    private async Task RefreshAsync(Observation observation)
+    {
+        if (!IsLive(observation) || _busy is not null || observation.FullRequest is not null) return;
+        var request = ++observation.Request;
+        observation.FullRequest = request;
+        try
+        {
+            var state = await Task.Run(() => observation.Source.ReadAsync(observation.Token), observation.Token);
+            if (!IsLive(observation) || request != observation.Request) return;
+            if (_readError is null && _activityError is null && _activity == state.Activity && SameState(_state, state)) return;
+            _state = state;
+            _activity = state.Activity;
+            _readError = _activityError = null;
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            if (!IsLive(observation) || request != observation.Request) return;
+            var message = SafeMessage(ex, "Setup could not be checked. Reopen the task or choose the folder again.");
+            if (_readError == message) return;
+            _state = null;
+            _readError = message;
+            StateHasChanged();
+        }
+        finally { if (observation.FullRequest == request) observation.FullRequest = null; }
+    }
+
+    private async Task RefreshActivityAsync(Observation observation)
+    {
+        if (!IsLive(observation) || _busy is not null || observation.FullRequest is not null) return;
+        var request = ++observation.Request;
+        CheckoutPreparationActivityView? activity;
+        try { activity = await Task.Run(() => observation.Source.ReadActivityAsync(observation.Token), observation.Token); }
+        catch (Exception ex)
+        {
+            if (!IsLive(observation) || request != observation.Request) return;
+            var message = SafeMessage(ex, "The current setup run could not be checked.");
+            if (_activityError == message) return;
+            _activity = null;
+            _activityError = message;
+            StateHasChanged();
+            return;
+        }
+        if (!IsLive(observation) || request != observation.Request || _activityError is null && _activity == activity) return;
+        var finished = activity is not null && !IsRunning(activity) && activity != _activity;
+        _activity = activity;
+        _activityError = null;
+        if (finished) _state = null;
+        StateHasChanged();
+        if (finished) await RefreshAsync(observation);
+    }
+
+    private Task StartAsync(Observation observation, long version) =>
+        CanChange(observation) && HasVersion(version) && _state is { NeedsInspection: false } && !IsRunning(_activity)
+            ? ChangeAsync(observation, "Starting setup…", "The start could not be confirmed. Check the current setup before trying again.",
+                () => observation.Source.StartAsync(version)) : Task.CompletedTask;
+
+    private Task StopAsync(Observation observation, Guid runId) =>
+        CanChange(observation) && _activity is { } activity && activity.RunId == runId && IsRunning(activity)
+            ? ChangeAsync(observation, "Stopping setup…", "The stop could not be confirmed. Check the current setup.",
+                () => observation.Source.StopAsync(runId)) : Task.CompletedTask;
+
+    private Task InspectAsync(Observation observation, long version) =>
+        CanChange(observation) && HasVersion(version) && _state is { NeedsInspection: true, CanInspect: true } && !IsRunning(_activity)
+            ? ChangeAsync(observation, "Inspecting the last command…", "The last command could not be verified. Setup stays on hold.",
+                () => observation.Source.InspectAsync(version), "Last command verified.") : Task.CompletedTask;
+
+    private async Task OpenCommandRunAsync(Observation observation, long version, CheckoutPreparationPendingCommandView pending)
+    {
+        if (!CanChange(observation) || !HasVersion(version) || _state is not { NeedsInspection: true } state
+            || state.PendingCommand != pending || OpenCommandRun is not { } open) return;
+        try
+        {
+            if (await open(pending, observation.Token)) return;
+            if (IsLive(observation)) _actionError = "This command is no longer in the task console. Its reference is under Command evidence.";
+        }
+        catch (Exception ex)
+        {
+            if (IsLive(observation)) _actionError = SafeMessage(ex, "The command run could not be opened. Check Command evidence for its reference.");
+        }
+    }
+
+    private Task RestoreAsync(Observation observation, long version, Guid selected)
+    {
+        if (!CanChange(observation) || !HasVersion(version) || _state is not { } state || selected != _selected) return Task.CompletedTask;
+        if (state.NeedsInspection || IsRunning(_activity) || selected == state.ActiveRevisionId
+            || !state.Revisions.Any(revision => revision.Id == selected && revision.Compatible))
+        {
+            _actionError = "Choose a compatible previous setup when no setup is running or needs inspection.";
+            return Task.CompletedTask;
+        }
+        return ChangeAsync(observation, "Restoring setup…", "The saved setup could not be restored. Review the latest setup history.",
+            () => observation.Source.RestoreAsync(version, selected), "Selected setup restored.");
+    }
+
+    private bool CanChange(Observation observation) => IsLive(observation) && _busy is null && _activityError is null;
+
+    private bool HasVersion(long version)
+    {
+        if (_state?.Version == version) return true;
+        _actionError = "Setup changed. Review the latest setup before trying again.";
+        return false;
+    }
+
+    private async Task ChangeAsync(Observation observation, string pending, string fallback, Func<Task> action, string? notice = null)
+    {
+        ++observation.Request;
+        observation.FullRequest = null;
+        _busy = pending;
+        _actionError = _notice = null;
+        try
+        {
+            // The host owns an admitted run. View cancellation is only for status reads.
+            await Task.Run(action);
+            if (IsLive(observation)) _notice = notice;
+        }
+        catch (Exception ex)
+        {
+            if (IsLive(observation)) _actionError = SafeMessage(ex, fallback);
+        }
+        finally
+        {
+            if (IsLive(observation))
+            {
+                _busy = null;
+                await RefreshAsync(observation);
+            }
+        }
+    }
+
+    private void Select(Observation observation, ChangeEventArgs args)
+    {
+        if (!IsLive(observation)) return;
+        _selected = Guid.TryParse(args.Value?.ToString(), out var id) ? id : Guid.Empty;
+        _notice = _actionError = null;
+    }
+
+    private static bool SameState(CheckoutPreparationView? current, CheckoutPreparationView next) => current is not null
+        && current.Version == next.Version && current.ActiveRevisionId == next.ActiveRevisionId
+        && current.NeedsInspection == next.NeedsInspection && current.CanInspect == next.CanInspect
+        && current.PendingCommand == next.PendingCommand && current.Revisions.SequenceEqual(next.Revisions);
+
+    private static bool HasCompatibleSetup(CheckoutPreparationView state) =>
+        state.Revisions.Any(revision => revision.Id == state.ActiveRevisionId && revision.Compatible);
+
+    private static string SafeMessage(Exception ex, string fallback) => ex is InvalidOperationException and not ObjectDisposedException
+        && !string.IsNullOrWhiteSpace(ex.Message) ? ex.Message : fallback;
+
+    private static bool IsRunning(CheckoutPreparationActivityView? activity) => activity?.Phase is "planning" or "checking" or "running";
+    private static string Folder(string relativeDirectory) => relativeDirectory == "." ? "checkout root" : relativeDirectory;
+    private static string PhaseLabel(CheckoutPreparationActivityView activity) => activity.Phase switch
+    {
+        "planning" => "Planning setup",
+        "running" => "Running commands",
+        "checking" => "Checking setup",
+        "passed" => "Setup passed",
+        "failed" => "Setup failed",
+        "stopped" => "Setup stopped",
+        _ => "Setup status unavailable"
+    };
+
+    private static string RevisionLabel(CheckoutPreparationView state, CheckoutPreparationRevisionView revision)
+    {
+        var status = revision.Id == state.ActiveRevisionId ? "Current" : revision.Compatible ? "Compatible" : "Unavailable";
+        var provenance = revision.ActualRoute is { } route ? $" · Learned by {ModelLabel(route)}" : "";
+        return $"{revision.VerifiedAt.ToLocalTime():G} · {status}{provenance}";
+    }
+
+    private static string ModelLabel(CheckoutPreparationRouteView route) => $"{route.Lane} / {route.Model}";
+
+    private void ClearObservation()
+    {
+        var old = _observation;
+        _observation = null;
+        old?.Dispose();
+        _state = null;
+        _activity = null;
+        _busy = _readError = _activityError = _actionError = _notice = null;
+    }
+
+    public void Dispose() { _disposed = true; ClearObservation(); }
+
+    private sealed class Observation : IDisposable
+    {
+        private readonly CancellationTokenSource _cancel = new();
+        public Observation(ICheckoutPreparationSource source) => (Source, Token) = (source, _cancel.Token);
+        public ICheckoutPreparationSource Source { get; }
+        public CancellationToken Token { get; }
+        public long Request { get; set; }
+        public long? FullRequest { get; set; }
+        public void Dispose() { _cancel.Cancel(); _cancel.Dispose(); }
+    }
+}

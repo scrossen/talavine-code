@@ -22,13 +22,14 @@ public sealed class FileToolSchedulerFactory(Func<AgentSession, string> director
     {
         var directory = directoryFor(session);
         Directory.CreateDirectory(directory);
-        var store = new FileScheduledToolStore(directory, protector);
+        var store = new FileScheduledToolStore(directory, protector,
+            userInitiated: session.TurnContext?.CommunicationScopeUserInitiated == true);
         var key = Path.GetFullPath(directory);
         var now = DateTimeOffset.UtcNow;
         if (!LastSwept.TryGetValue(key, out var last) || now - last >= SweepInterval)
         {
             LastSwept[key] = now;
-            _ = SweepAsync(store, now - _options.JournalRetention);
+            _ = SweepAsync(new FileScheduledToolStore(directory, protector), now - _options.JournalRetention);
         }
         return new DurableToolScheduler(store, _options, ImmediateAdmission.Instance, capacity: _capacity);
     }

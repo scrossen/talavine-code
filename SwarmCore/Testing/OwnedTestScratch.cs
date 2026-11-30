@@ -21,6 +21,7 @@ public static class OwnedTestScratch
     private static FileStream? _lease;
     private static int _initialized;
     private const string ProcessTempName = "process-temp";
+    private const string TemporaryEnvironmentName = "tmp";
     private const string IsolationOptOutVariable = "TALAVINE_TEST_TEMP_ISOLATION";
     private static readonly string[] TempVariables = OperatingSystem.IsWindows() ? ["TMP", "TEMP"] : ["TMPDIR"];
     private static Dictionary<string, string?>? _originalTemp;
@@ -34,7 +35,7 @@ public static class OwnedTestScratch
     public static IDisposable IsolateTemporaryEnvironment()
     {
         Initialize();
-        var directory = Path.Combine(RunRoot, "tmp");
+        var directory = Path.Combine(RunRoot, TemporaryEnvironmentName);
         Directory.CreateDirectory(directory);
         return new TemporaryEnvironment(directory);
     }
@@ -245,22 +246,30 @@ public static class OwnedTestScratch
         RejectLink(root);
         BeforeDelete?.Invoke(root);
         RestoreProcessTemp();
-        // A straggler (for example a still-exiting child process) can hold a file in the redirected
-        // temp folder. That must not fail the assembly; the owner marker keeps the run recoverable.
-        var processTemp = Path.Combine(root, ProcessTempName);
-        var processTempRemains = Directory.Exists(processTemp) && !TryDeleteTree(processTemp);
         Dictionary<string, Owner> retained;
         lock (RetainedChildren)
             retained = RetainedChildren.Where(p => OwnerMayBeAlive(p.Value)).ToDictionary(p => p.Key, p => p.Value);
-        DeletePayload(root, retained.Keys.ToHashSet(OperatingSystem.IsWindows()
-            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal));
-        if (retained.Count > 0 || processTempRemains)
+        var preserved = retained.Keys.ToHashSet(OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        // A straggler (for example a still-exiting compiler or child process) can hold a file in
+        // either redirected temp folder. Preserve only the folder whose bounded delete failed;
+        // the owner marker makes it recoverable after this test host exits.
+        foreach (var name in new[] { ProcessTempName, TemporaryEnvironmentName })
+        {
+            var temporaryPath = Path.Combine(root, name);
+            if (!preserved.Contains(temporaryPath)
+                && Directory.Exists(temporaryPath)
+                && !TryDeleteTree(temporaryPath))
+                preserved.Add(temporaryPath);
+        }
+        DeletePayload(root, preserved);
+        if (preserved.Count > 0)
         {
             using var process = Process.GetCurrentProcess();
             WriteOwner(root, new Owner(process.Id, process.StartTime.ToUniversalTime().Ticks, retained.Values.ToArray()));
         }
         _lease?.Dispose();
-        if (retained.Count == 0 && !processTempRemains)
+        if (preserved.Count == 0)
         {
             File.Delete(Path.Combine(root, ".owner-lease"));
             File.Delete(Path.Combine(root, ".owner.json"));
@@ -304,7 +313,6 @@ public static class OwnedTestScratch
         foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
         {
             if (entry.Name is ".owner.json" or ".owner-lease") continue;
-            if (retained is not null && entry.Name == ProcessTempName && Directory.Exists(entry.FullName)) continue;
             if (retained?.Contains(entry.FullName) == true) continue;
             if (entry is DirectoryInfo) DeleteTree(entry.FullName);
             else File.Delete(entry.FullName);

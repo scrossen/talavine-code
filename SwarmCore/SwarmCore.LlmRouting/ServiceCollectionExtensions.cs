@@ -41,6 +41,9 @@ public static class ServiceCollectionExtensions
         Action<SwarmCoreLlmRoutingOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
+        services.AddHttpClient(LlmRouter.TaskBudgetHttpClient)
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false });
+        LocalRuntime.OllamaSetupClient.ConfigureHttpClient(services);
 
         var options = new SwarmCoreLlmRoutingOptions();
         configure(options);

@@ -81,11 +81,14 @@ public sealed record LlmGenerationParameters
 public sealed record LlmRequestControl
 {
     private LlmPhysicalRequestBudget? _physicalRequestBudget;
+    private LlmProviderInvocationBudget? _providerInvocationBudget;
     public LlmRequestControl() { }
     private LlmRequestControl(LlmRequestControl original)
     {
         MaxPhysicalRequests = original.MaxPhysicalRequests;
         _physicalRequestBudget = original.PhysicalRequestBudget;
+        MaxProviderInvocations = original.MaxProviderInvocations;
+        _providerInvocationBudget = original.ProviderInvocationBudget;
         CancellationToken = original.CancellationToken;
         RequireExactModel = original.RequireExactModel;
         ExpectedArtifactDigest = original.ExpectedArtifactDigest;
@@ -117,6 +120,34 @@ public sealed record LlmRequestControl
             return Interlocked.CompareExchange(ref _physicalRequestBudget, created, null) ?? created;
         }
     }
+    /// <summary>
+    /// Maximum router-visible calls to provider adapters, including router retries, repairs and
+    /// fallback. This does not bound transport retries or model turns performed inside an adapter
+    /// or native CLI; use MaxPhysicalRequests when that stronger guarantee is required.
+    /// </summary>
+    public int? MaxProviderInvocations { get; init; }
+    public LlmProviderInvocationBudget? ProviderInvocationBudget
+    {
+        get
+        {
+            if (MaxProviderInvocations is not { } maximum)
+            {
+                if (Volatile.Read(ref _providerInvocationBudget) is not null)
+                    throw new InvalidOperationException("A provider invocation budget cannot be removed from a copied control.");
+                return null;
+            }
+            if (maximum < 1) throw new ArgumentOutOfRangeException(nameof(MaxProviderInvocations));
+            var existing = Volatile.Read(ref _providerInvocationBudget);
+            if (existing is not null)
+            {
+                if (existing.MaximumInvocations != maximum)
+                    throw new InvalidOperationException("A provider invocation budget cannot change its limit in a copied control.");
+                return existing;
+            }
+            var created = new LlmProviderInvocationBudget(maximum);
+            return Interlocked.CompareExchange(ref _providerInvocationBudget, created, null) ?? created;
+        }
+    }
     public CancellationToken CancellationToken { get; init; }
     public bool RequireExactModel { get; init; }
     public string? ExpectedArtifactDigest { get; init; }
@@ -124,6 +155,27 @@ public sealed record LlmRequestControl
     public LlmInteractivity Interactivity { get; init; } = LlmInteractivity.Unspecified;
     public LlmUrgency Urgency { get; init; } = LlmUrgency.Unspecified;
 }
+
+/// <summary>Request-owned count of router calls into provider adapters, shared by every request copy.</summary>
+public sealed class LlmProviderInvocationBudget(int maximumInvocations)
+{
+    private int _consumed;
+    public int MaximumInvocations { get; } = maximumInvocations > 0 ? maximumInvocations : throw new ArgumentOutOfRangeException(nameof(maximumInvocations));
+    public int ConsumedInvocations => Volatile.Read(ref _consumed);
+    public bool Exhausted => ConsumedInvocations >= MaximumInvocations;
+    public bool TryConsume()
+    {
+        while (true)
+        {
+            var before = Volatile.Read(ref _consumed);
+            if (before >= MaximumInvocations) return false;
+            if (Interlocked.CompareExchange(ref _consumed, before + 1, before) == before) return true;
+        }
+    }
+}
+
+public sealed class LlmProviderInvocationLimitException()
+    : InvalidOperationException("The request provider invocation limit is exhausted; no additional provider call was started.");
 
 /// <summary>One request-owned budget shared by adapter retries and router copies. Never serialized into vendor payloads.</summary>
 public sealed class LlmPhysicalRequestBudget(int maximumRequests)

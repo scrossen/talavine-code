@@ -36,7 +36,7 @@ public static class ToolUseHttpRetry
     /// response, a successful response, or the last failing response once attempts or the wait
     /// budget are exhausted. Non-retryable transport exceptions propagate.
     /// </summary>
-    public static async Task<HttpResponseMessage> SendAsync(
+    public static Task<HttpResponseMessage> SendAsync(
         HttpClient http,
         Func<HttpRequestMessage> createRequest,
         HttpCompletionOption completion,
@@ -46,53 +46,68 @@ public static class ToolUseHttpRetry
         int maxAttempts = DefaultMaxAttempts,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
         TimeSpan? totalWaitBudget = null)
+        => SendAsync(http, createRequest, completion, logger, providerName, ct,
+            new ToolUseHttpRetryBudget(Math.Max(1, maxAttempts)), delay, totalWaitBudget);
+
+    // A caller with a distinct request repair (for example an affordable output
+    // cap) shares this invocation-owned budget instead of starting a new retry loop.
+    internal static async Task<HttpResponseMessage> SendAsync(
+        HttpClient http,
+        Func<HttpRequestMessage> createRequest,
+        HttpCompletionOption completion,
+        ILogger logger,
+        string providerName,
+        CancellationToken ct,
+        ToolUseHttpRetryBudget attempts,
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        TimeSpan? totalWaitBudget = null)
     {
-        maxAttempts = Math.Max(1, maxAttempts);
         delay ??= Task.Delay;
         var budget = totalWaitBudget ?? DefaultTotalWaitBudget;
-        var waited = TimeSpan.Zero;
-        HttpResponseMessage? last = null;
-        for (var attempt = 1; ; attempt++)
+        while (true)
         {
             ct.ThrowIfCancellationRequested();
             HttpResponseMessage response;
             try
             {
                 using var request = createRequest();
+                // Charge immediately before dispatch. Failed/uncertain sends are
+                // never refunded, and cancellation cannot replenish the budget.
+                attempts.StartAttempt();
                 response = await http.SendAsync(request, completion, ct).ConfigureAwait(false);
             }
-            catch (HttpRequestException ex) when (attempt < maxAttempts && IsRetryableTransport(ex) && Fits(waited, Backoff(attempt, null), budget, out var wait))
+            catch (HttpRequestException ex) when (attempts.CanAttempt && IsRetryableTransport(ex) && Fits(attempts.Waited, Backoff(attempts.BackoffAttempt, null), budget, out var wait))
             {
-                logger.LogWarning(ex, "{Provider} call failed to send (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, attempt, maxAttempts, wait.TotalSeconds);
-                waited += wait;
+                logger.LogWarning(ex, "{Provider} call failed to send (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, attempts.Attempts, attempts.MaximumAttempts, wait.TotalSeconds);
+                attempts.Waited += wait;
                 await delay(wait, ct).ConfigureAwait(false);
                 continue;
             }
-            catch (TaskCanceledException) when (!ct.IsCancellationRequested && attempt < maxAttempts && Fits(waited, Backoff(attempt, null), budget, out var wait))
+            catch (TaskCanceledException) when (!ct.IsCancellationRequested && attempts.CanAttempt && Fits(attempts.Waited, Backoff(attempts.BackoffAttempt, null), budget, out var wait))
             {
-                logger.LogWarning("{Provider} call timed out (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, attempt, maxAttempts, wait.TotalSeconds);
-                waited += wait;
+                logger.LogWarning("{Provider} call timed out (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, attempts.Attempts, attempts.MaximumAttempts, wait.TotalSeconds);
+                attempts.Waited += wait;
                 await delay(wait, ct).ConfigureAwait(false);
                 continue;
             }
 
-            if (response.IsSuccessStatusCode || !IsRetryable(response.StatusCode) || attempt >= maxAttempts)
+            if (response.IsSuccessStatusCode || !IsRetryable(response.StatusCode) || !attempts.CanAttempt)
             {
-                last?.Dispose();
                 return response;
             }
 
-            var pause = Backoff(attempt, ReadRetryAfter(response));
-            if (!Fits(waited, pause, budget, out pause))
+            var pause = Backoff(attempts.BackoffAttempt, ReadRetryAfter(response));
+            if (!Fits(attempts.Waited, pause, budget, out pause))
             {
                 // Waiting longer than the budget would stall the lane; hand the failing response back so the caller fails over.
-                last?.Dispose();
                 return response;
             }
-            logger.LogWarning("{Provider} returned {Status} (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, (int)response.StatusCode, attempt, maxAttempts, pause.TotalSeconds);
-            last?.Dispose();
-            last = response;
-            waited += pause;
+            var status = response.StatusCode;
+            // No caller can consume a response selected for retry. Release it
+            // before waiting so cancellation/transport failure cannot leak it.
+            response.Dispose();
+            logger.LogWarning("{Provider} returned {Status} (attempt {Attempt}/{Max}); retrying in {Delay:0.0}s.", providerName, (int)status, attempts.Attempts, attempts.MaximumAttempts, pause.TotalSeconds);
+            attempts.Waited += pause;
             await delay(pause, ct).ConfigureAwait(false);
         }
     }
@@ -131,5 +146,21 @@ public static class ToolUseHttpRetry
             return until > TimeSpan.Zero ? until : null;
         }
         return null;
+    }
+}
+
+/// <summary>Sequential, per-logical-call state; never shared between provider calls.</summary>
+internal sealed class ToolUseHttpRetryBudget(long maximumAttempts)
+{
+    public long MaximumAttempts { get; } = Math.Max(1, maximumAttempts);
+    public long Attempts { get; private set; }
+    public TimeSpan Waited { get; set; }
+    public bool CanAttempt => Attempts < MaximumAttempts;
+    public int BackoffAttempt => (int)Math.Min(Attempts, int.MaxValue);
+
+    public void StartAttempt()
+    {
+        if (!CanAttempt) throw new InvalidOperationException("The provider retry allowance is exhausted.");
+        Attempts++;
     }
 }

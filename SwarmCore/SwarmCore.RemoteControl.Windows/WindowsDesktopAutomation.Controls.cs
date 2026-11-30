@@ -93,7 +93,11 @@ public sealed partial class WindowsDesktopAutomation
         public bool SawEmptyChromiumDocument;
     }
 
-    private sealed record RememberedElement(IUIAutomationElement Element, int Depth, string? ParentKey);
+    private sealed record RememberedElement(NativeControlLifetime<IUIAutomationElement> Lifetime, int Depth, string? ParentKey)
+    {
+        public IUIAutomationElement Element => Lifetime.Element;
+        public string InstanceId => Lifetime.InstanceId;
+    }
 
     /// <summary>What a control can do, read from the same property fetch as its <see cref="ControlInfo"/>.</summary>
     private sealed record Capabilities(bool Invoke, bool Toggle, bool SelectionItem, bool ExpandCollapse, int? ExpandState,
@@ -223,7 +227,7 @@ public sealed partial class WindowsDesktopAutomation
             {
                 try
                 {
-                    Traverse(root, query, clock, results, map, el => el.GetCachedChildren() is { } children ? Enumerate(children) : [], ref facts);
+                    Traverse(uia, hwnd, root, query, clock, results, map, el => el.GetCachedChildren() is { } children ? Enumerate(children) : [], ref facts);
                     done = true;
                 }
                 catch (Exception ex) when (IsUiaError(ex)) { failure = ex; }
@@ -245,7 +249,7 @@ public sealed partial class WindowsDesktopAutomation
                 var request = CreateCacheRequest(uia, TreeScope.TreeScope_Element, view);
                 var walker = uia.CreateTreeWalker(view);
                 var root = uia.ElementFromHandleBuildCache(hwnd, request);
-                Traverse(root, query, clock, results, map, el => LiveChildren(walker, el, request), ref facts);
+                Traverse(uia, hwnd, root, query, clock, results, map, el => LiveChildren(walker, el, request), ref facts);
             }
             catch (Exception ex) when (IsUiaError(ex)) { throw UiaFailure(ex, hwnd, "reading its controls"); }
         }
@@ -255,29 +259,17 @@ public sealed partial class WindowsDesktopAutomation
     }
 
     /// <summary>
-    /// The single-call subtree fetch. With a finite timeout it runs on a pool thread (MTA, like the worker, so the
-    /// automation object is used directly) and is abandoned when it exceeds the remaining budget; the caller then
-    /// walks incrementally. Null means "fall back"; <paramref name="failure"/> holds the error when it failed.
+    /// The single-call subtree fetch stays on the original UIA worker. A caller deadline is owned by the outer
+    /// NativeDesktopReadOwner; abandoning a pool fetch here would let cleanup release COM state underneath it.
+    /// Null means "fall back"; <paramref name="failure"/> holds the error when it failed.
     /// </summary>
     private static IUIAutomationElement? FetchBulk(IUIAutomation uia, nint hwnd, IUIAutomationCacheRequest request,
         ControlQuery query, Stopwatch clock, out Exception? failure)
     {
         failure = null;
-        if (query.Timeout == Timeout.InfiniteTimeSpan)
-        {
-            try { return uia.ElementFromHandleBuildCache(hwnd, request); }
-            catch (Exception ex) when (IsUiaError(ex)) { failure = ex; return null; }
-        }
-        var remaining = query.Timeout - clock.Elapsed;
-        if (remaining <= TimeSpan.Zero) return null;
-        var fetch = Task.Run(() => uia.ElementFromHandleBuildCache(hwnd, request));
-        bool completed;
-        try { completed = fetch.Wait(remaining); }
-        catch (AggregateException ex) when (ex.InnerException is { } inner && IsUiaError(inner)) { failure = inner; return null; }
-        if (completed) return fetch.Result;
-        // Abandoned: let it finish in the background and observe its outcome so nothing goes unobserved.
-        fetch.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
-        return null;
+        if (query.Timeout != Timeout.InfiniteTimeSpan && clock.Elapsed >= query.Timeout) return null;
+        try { return uia.ElementFromHandleBuildCache(hwnd, request); }
+        catch (Exception ex) when (IsUiaError(ex)) { failure = ex; return null; }
     }
 
     /// <summary>Releases the COM references of a replaced walk that the new walk does not reuse.</summary>
@@ -313,7 +305,7 @@ public sealed partial class WindowsDesktopAutomation
     /// Depth-first, document order, with an explicit stack so arbitrarily deep trees cannot overflow. The root is
     /// always visited; after that the deadline is checked per element.
     /// </summary>
-    private static void Traverse(IUIAutomationElement root, ControlQuery query, Stopwatch clock, List<ControlInfo> results,
+    private void Traverse(IUIAutomation uia, nint hwnd, IUIAutomationElement root, ControlQuery query, Stopwatch clock, List<ControlInfo> results,
         Dictionary<string, RememberedElement> map, Func<IUIAutomationElement, IEnumerable<IUIAutomationElement>> children, ref WalkFacts facts)
     {
         var stack = new Stack<(IUIAutomationElement Element, int Depth, string? Parent)>();
@@ -329,7 +321,12 @@ public sealed partial class WindowsDesktopAutomation
             ControlInfo info;
             try { info = Map(element.GetCachedPropertyValue, depth, parent, out _); }
             catch (Exception ex) when (IsGone(ex)) { continue; } // vanished mid-walk
-            if (info.RuntimeKey.Length > 0) map[info.RuntimeKey] = new RememberedElement(element, depth, parent);
+            if (info.RuntimeKey.Length > 0)
+            {
+                var binding = RememberElement(uia, hwnd, info.RuntimeKey, element, depth, parent);
+                map[info.RuntimeKey] = binding;
+                info = info with { InstanceId = binding.InstanceId };
+            }
             facts.Walked++;
             var isChromium = string.Equals(element.GetCachedPropertyValue(UIA_PropertyIds.UIA_FrameworkIdPropertyId) as string,
                 LazyAccessibilityFrameworkId, StringComparison.OrdinalIgnoreCase);
@@ -504,7 +501,7 @@ public sealed partial class WindowsDesktopAutomation
             try
             {
                 var element = uia.ElementFromPointBuildCache(new tagPOINT { x = point.X, y = point.Y }, ElementRequest(uia));
-                return element is null ? null : Map(element.GetCachedPropertyValue, UnknownDepth, ParentKey(uia, element), out _);
+                return element is null ? null : DescribeLoose(uia, RootWindowAt(point), element);
             }
             catch (Exception ex) when (IsGone(ex)) { return null; }
             catch (Exception ex) when (IsUiaError(ex)) { throw UiaFailure(ex, RootWindowAt(point), $"reading the control at {point}"); }
@@ -518,10 +515,77 @@ public sealed partial class WindowsDesktopAutomation
             try
             {
                 var element = uia.GetFocusedElementBuildCache(ElementRequest(uia));
-                return element is null ? null : Map(element.GetCachedPropertyValue, UnknownDepth, ParentKey(uia, element), out _);
+                return element is null ? null : DescribeLoose(uia, GetForegroundWindow(), element);
             }
             catch (Exception ex) when (IsGone(ex)) { return null; }
             catch (Exception ex) when (IsUiaError(ex)) { throw UiaFailure(ex, GetForegroundWindow(), "reading the focused control"); }
+        });
+    }
+
+    private RememberedElement RememberElement(IUIAutomation uia, nint hwnd, string key, IUIAutomationElement element, int depth, string? parent)
+    {
+        remembered.TryGetValue(hwnd, out var map);
+        var previous = map?.GetValueOrDefault(key);
+        var lifetime = NativeControlLifetime<IUIAutomationElement>.Observe(element, previous?.Lifetime, (old, current) =>
+        {
+            try
+            {
+                // RuntimeId is only a lookup key. An old reference must still answer a live native read and compare
+                // equal to the new reference before its lifetime token can survive a fresh walk or focus lookup.
+                return old.GetCurrentPropertyValue(UIA_PropertyIds.UIA_RuntimeIdPropertyId) is int[] oldId
+                    && string.Join('.', oldId) == key && uia.CompareElements(old, current) != 0;
+            }
+            catch (Exception ex) when (IsUiaError(ex)) { return false; }
+        });
+        return new RememberedElement(lifetime, depth, parent);
+    }
+
+    private ControlInfo? DescribeLoose(IUIAutomation uia, nint hwnd, IUIAutomationElement element)
+    {
+        var info = Map(element.GetCachedPropertyValue, UnknownDepth, ParentKey(uia, element), out _);
+        if (info.RuntimeKey.Length == 0 || hwnd == 0 || !IsWithinWindow(uia, hwnd, element)) return info;
+        var binding = RememberElement(uia, hwnd, info.RuntimeKey, element, UnknownDepth, info.ParentRuntimeKey);
+        if (!remembered.TryGetValue(hwnd, out var map)) remembered[hwnd] = map = [];
+        map.TryGetValue(info.RuntimeKey, out var old);
+        map[info.RuntimeKey] = binding;
+        if (old is not null) Release([old], map);
+        return info with { InstanceId = binding.InstanceId };
+    }
+
+    // A remembered map is historical location evidence. Validate the live native parent chain even for an exact
+    // target; a control may have been reparented while the old window remains foreground.
+    private static bool IsWithinWindow(IUIAutomation uia, nint hwnd, IUIAutomationElement element)
+    {
+        var root = uia.ElementFromHandle(hwnd);
+        return NativeControlAncestry.Reaches(element, root,
+            current => uia.RawViewWalker.GetParentElement(current), (left, right) => uia.CompareElements(left, right) != 0);
+    }
+
+    public bool IsControlDescendant(long windowHandle, string ancestorRuntimeKey, string descendantRuntimeKey)
+    {
+        var hwnd = (nint)windowHandle;
+        RequireWindow(hwnd);
+        return Uia(uia =>
+        {
+            try
+            {
+                var ancestor = Resolve(uia, hwnd, ancestorRuntimeKey);
+                var descendant = Resolve(uia, hwnd, descendantRuntimeKey);
+                if (ancestor is null || descendant is null) return false;
+                var root = uia.ElementFromHandle(hwnd);
+                var current = descendant.Element;
+                var start = Stopwatch.GetTimestamp();
+                for (var depth = 0; depth < 64 && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(1); depth++)
+                {
+                    current = uia.RawViewWalker.GetParentElement(current);
+                    if (current is null) return false;
+                    if (uia.CompareElements(current, ancestor.Element) != 0) return true;
+                    if (uia.CompareElements(current, root) != 0) return false;
+                }
+                return false;
+            }
+            catch (Exception ex) when (IsGone(ex)) { return false; }
+            catch (Exception ex) when (IsUiaError(ex)) { throw UiaFailure(ex, hwnd, "reading focused control ancestry"); }
         });
     }
 
@@ -546,11 +610,13 @@ public sealed partial class WindowsDesktopAutomation
         {
             try
             {
-                if (known.Element.GetCurrentPropertyValue(UIA_PropertyIds.UIA_RuntimeIdPropertyId) is int[] id && string.Join('.', id) == runtimeKey)
+                if (known.Element.GetCurrentPropertyValue(UIA_PropertyIds.UIA_RuntimeIdPropertyId) is int[] id && string.Join('.', id) == runtimeKey
+                    && IsWithinWindow(uia, hwnd, known.Element))
                     return known;
             }
             catch (Exception ex) when (IsUiaError(ex)) { } // gone or unreachable: search afresh below
             map.Remove(runtimeKey);
+            Release([known], map);
         }
         var ints = ParseRuntimeKey(runtimeKey);
         if (ints is null) return null;
@@ -562,8 +628,10 @@ public sealed partial class WindowsDesktopAutomation
             catch (Exception ex) when (IsUiaError(ex) && !IsGone(ex)) { } // some providers reject the condition
             found ??= FindByWalking(uia, root, ints);
             if (found is null) return null;
-            var element = new RememberedElement(found, UnknownDepth, null);
-            if (map is not null) map[runtimeKey] = element;
+            if (!IsWithinWindow(uia, hwnd, found)) return null;
+            var element = new RememberedElement(new NativeControlLifetime<IUIAutomationElement>(found), UnknownDepth, null);
+            if (map is null) remembered[hwnd] = map = [];
+            map[runtimeKey] = element;
             return element;
         }
         catch (Exception ex) when (IsGone(ex) && IsWindow(hwnd)) { return null; }
@@ -623,12 +691,21 @@ public sealed partial class WindowsDesktopAutomation
     private static ControlInfo Fresh(IUIAutomation uia, RememberedElement found, out Capabilities capabilities)
     {
         var updated = found.Element.BuildUpdatedCache(ElementRequest(uia));
-        return Map(updated.GetCachedPropertyValue, found.Depth, found.ParentKey, out capabilities);
+        return Map(updated.GetCachedPropertyValue, found.Depth, found.ParentKey, out capabilities) with { InstanceId = found.InstanceId };
     }
 
     // ---- Actions ---------------------------------------------------------------------------------------------
 
     public ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null)
+        => PerformActionCore(windowHandle, runtimeKey, action, value, expectedInstanceId: null);
+
+    public ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instanceId);
+        return PerformActionCore(windowHandle, runtimeKey, action, value, instanceId);
+    }
+
+    private ControlActionResult PerformActionCore(long windowHandle, string runtimeKey, ControlAction action, string? value, string? expectedInstanceId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(runtimeKey);
         if (!Enum.IsDefined(action)) throw new ArgumentOutOfRangeException(nameof(action), action, null);
@@ -638,6 +715,8 @@ public sealed partial class WindowsDesktopAutomation
         return Uia(uia =>
         {
             var found = Resolve(uia, hwnd, runtimeKey) ?? throw ControlGone();
+            if (expectedInstanceId is not null && !string.Equals(expectedInstanceId, found.InstanceId, StringComparison.Ordinal))
+                throw new DesktopAutomationException("The observed native control instance changed before its action; no accessibility action was issued.", FailureCategories.ControlGone);
             ControlInfo before;
             Capabilities can;
             try { before = Fresh(uia, found, out can); }

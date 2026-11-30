@@ -1,0 +1,527 @@
+@implements IDisposable
+@using SwarmCore.Coding.Routing
+
+<details class="sess-verification" aria-label="@Title">
+    <summary><span role="status">@Title · @Overview</span></summary>
+    <div class="sess-verification__body">
+        @if (_observation is not null)
+        {
+            <button type="button" class="sess-btn" disabled="@_checking" @onclick="CheckSourceAsync">Check current source</button>
+        }
+        @if (Result.Checks.Count == 0)
+        {
+            <p>@Result.Summary</p>
+        }
+        @foreach (var check in Result.Checks)
+        {
+            <section class="sess-verification__check" aria-label="@check.Name">
+                <p><strong>@check.Name</strong> · @CheckLabel(check)</p>
+                @if (check.TestEvidence is { } test)
+                {
+                    <p class="sess-muted">@FreshnessLabel(test) · @(test.ReportKind == CodingTestReportKind.Trx ? "TRX" : "JUnit")</p>
+                    @if (test.Counts is { } counts)
+                    {
+                        <p>@counts.Total total · @counts.Executed executed · @counts.Passed passed · @counts.Failed failed · @counts.Errors errors · @counts.Skipped skipped</p>
+                    }
+                    @if (test.Status != CodingTestRunStatus.Passed && !string.IsNullOrWhiteSpace(test.Message))
+                    {
+                        <p>@test.Message</p>
+                    }
+                    <dl class="sess-verification__facts">
+                        @if (test.Command is { } command)
+                        {
+                            <dt>Executable</dt><dd><code>@command.Executable</code></dd>
+                            @if (command.Arguments.Any())
+                            {
+                                <dt>Arguments</dt><dd><code class="sess-verification__args">@string.Join("\n", command.Arguments)</code></dd>
+                            }
+                            <dt>Working folder</dt><dd>@command.WorkingDirectory</dd>
+                            <dt>Environment fingerprint</dt><dd><code>@command.EnvironmentFingerprint</code></dd>
+                        }
+                        @if (test.Source is { } source)
+                        {
+                            <dt>Recorded source</dt><dd>@(source.Reference ?? "Detached HEAD") · <code>@(source.Revision ?? "No commit")</code></dd>
+                            <dt>Checkout identity</dt><dd><code>@source.CheckoutIdentity</code></dd>
+                            <dt>Content fingerprint</dt><dd><code>@source.ContentSha256</code></dd>
+                        }
+                        @if (test.SourceAfter is { } after && after != test.Source)
+                        {
+                            <dt>Source after command</dt><dd>@(after.Reference ?? "Detached HEAD") · <code>@(after.Revision ?? "No commit")</code> · <code>@after.ContentSha256</code></dd>
+                        }
+                        <dt>Finished</dt><dd><time datetime="@test.FinishedUtc.ToString("O")">@test.FinishedUtc.ToLocalTime().ToString("g")</time></dd>
+                        @if (test.Duration is { } duration)
+                        {
+                            <dt>Duration</dt><dd>@ToolCallSummary.FormatElapsed(duration)</dd>
+                        }
+                        @if (test.RawReportSha256 is { Length: > 0 } reportHash)
+                        {
+                            <dt>Report fingerprint</dt><dd><code>@reportHash</code></dd>
+                        }
+                        @if (test.CommandOutputSha256 is { Length: > 0 } outputHash)
+                        {
+                            <dt>Command output fingerprint</dt><dd><code>@outputHash</code></dd>
+                        }
+                    </dl>
+                    @if (test.Failures.Count > 0)
+                    {
+                        <ul aria-label="Reported test failures">
+                            @foreach (var failure in test.Failures)
+                            {
+                                <li>
+                                    <strong>@failure.Kind · @failure.Name</strong>
+                                    @if (failure.File is { Length: > 0 } file)
+                                    {
+                                        <span> · <bdi>@file@(failure.Line is { } line ? $":{line}" : "")</bdi></span>
+                                    }
+                                    @if (failure.Message is { Length: > 0 } message)
+                                    {
+                                        <p>@message</p>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    }
+                    @if (ReadReport is not null && test.ReportArtifactId is { Length: > 0 })
+                    {
+                        <button type="button" class="sess-btn" disabled="@(_artifactLoading && _artifactRun == test.RunId && _artifactKind == ArtifactKind.Report)"
+                            @onclick="() => ShowArtifactAsync(test.RunId, ArtifactKind.Report)">View report</button>
+                    }
+                    @if (ReadCommandOutput is not null && test.CommandOutputArtifactId is { Length: > 0 })
+                    {
+                        <button type="button" class="sess-btn" disabled="@(_artifactLoading && _artifactRun == test.RunId && _artifactKind == ArtifactKind.CommandOutput)"
+                            @onclick="() => ShowArtifactAsync(test.RunId, ArtifactKind.CommandOutput)">View command output</button>
+                    }
+                    @if (_artifactRun == test.RunId)
+                    {
+                        @if (_artifactLoading) { <p role="status">Reading saved evidence…</p> }
+                        @if (_artifactError is not null) { <p class="sess-error" role="alert">@_artifactError</p> }
+                        @if (_artifactPreview is { } artifact)
+                        {
+                            <section aria-label="@(_artifactKind == ArtifactKind.Report ? "Raw test report preview" : "Command output preview")">
+                                @if (artifact.Truncated) { <p class="sess-muted">Showing the first 64,000 characters.</p> }
+                                <pre class="sc-pre">@artifact.Text</pre>
+                            </section>
+                        }
+                    }
+                }
+                @if (check.ExitCode.HasValue || check.TimedOut)
+                {
+                    <p class="sess-muted">@(check.TimedOut ? "Process timed out" : $"Exit code {check.ExitCode}")</p>
+                }
+                @if (check.TestEvidence is null && !string.IsNullOrWhiteSpace(check.Evidence))
+                {
+                    <details>
+                        <summary>Command output</summary>
+                        <pre class="sc-pre">@check.Evidence</pre>
+                    </details>
+                }
+            </section>
+        }
+    </div>
+</details>
+
+@code {
+    [Parameter] public string Title { get; set; } = "Verification";
+    [Parameter, EditorRequired] public CodingAcceptanceResult Result { get; set; } = CodingAcceptanceResult.Unverified;
+    [Parameter, EditorRequired] public Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyList<CodingTestWatchTarget>>> WatchRoots { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyDictionary<Guid, CodingTestFreshness>>> ReadFreshness { get; set; } = default!;
+    [Parameter] public Func<CodingAcceptanceResult, Guid, CancellationToken, Task<byte[]?>>? ReadReport { get; set; }
+    [Parameter] public Func<CodingAcceptanceResult, Guid, CancellationToken, Task<byte[]?>>? ReadCommandOutput { get; set; }
+    [Parameter] public int RefreshToken { get; set; }
+
+    private CodingAcceptanceResult? _displayedResult;
+    private Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyList<CodingTestWatchTarget>>>? _watchRoots;
+    private Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyDictionary<Guid, CodingTestFreshness>>>? _readFreshness;
+    private Observation? _observation;
+    private IReadOnlyDictionary<Guid, CodingTestFreshness>? _freshness;
+    private int _checkedVersion, _refreshToken;
+    private bool _checking, _disposed;
+    private int _artifactRequest;
+    private Guid? _artifactRun;
+    private ArtifactKind _artifactKind;
+    private bool _artifactLoading;
+    private string? _artifactError;
+    private ArtifactPreview? _artifactPreview;
+
+    private string Overview => Result.Checks.Count switch
+    {
+        0 => "Completion unverified",
+        1 => CheckLabel(Result.Checks[0]),
+        _ => MultipleChecksLabel(),
+    };
+
+    private string MultipleChecksLabel()
+    {
+        var tests = Result.Checks.Count(check => check.TestEvidence is not null);
+        var commands = Result.Checks.Count - tests;
+        var attention = Result.Checks.Count(check => !check.Passed ||
+            check.TestEvidence is { } test && Freshness(test) != CodingTestFreshness.Current);
+        return string.Join(" · ", new[]
+        {
+            tests == 0 ? null : $"{tests} test {(tests == 1 ? "run" : "runs")}",
+            commands == 0 ? null : $"{commands} command {(commands == 1 ? "check" : "checks")}",
+            attention == 0 ? null : $"{attention} to review",
+        }.Where(label => label is not null));
+    }
+
+    private string CheckLabel(CodingAcceptanceCheck check) => check.TestEvidence is not { } test
+        ? check.Passed ? "Command check passed" : "Command check failed"
+        : test.Status switch
+        {
+            CodingTestRunStatus.Passed => Freshness(test) switch
+            {
+                CodingTestFreshness.Current => "Tests passed",
+                CodingTestFreshness.Stale => "Previous pass · source changed",
+                _ => "Recorded pass · source check needed",
+            },
+            CodingTestRunStatus.FailedTests => "Tests failed",
+            CodingTestRunStatus.NoTests when test.Counts is { Total: > 0, Executed: 0 } => "No tests executed",
+            CodingTestRunStatus.NoTests => "No tests discovered",
+            CodingTestRunStatus.ProcessFailed => "Test command failed",
+            CodingTestRunStatus.MissingReport => "Test report missing",
+            CodingTestRunStatus.InvalidReport => "Test report unreadable",
+            CodingTestRunStatus.InconsistentReport => "Test report disagrees with the run",
+            CodingTestRunStatus.SourceUnavailable => "Test source unavailable",
+            CodingTestRunStatus.SourceChanged => "Source changed during tests",
+            _ => "Test result unavailable",
+        };
+
+    private CodingTestFreshness? Freshness(CodingTestEvidence test)
+    {
+        if (_observation?.Broken == true) return CodingTestFreshness.Unavailable;
+        if (_observation?.NeedsRebind == true) return null;
+        return _observation is { } observation && _checkedVersion == observation.Version && _freshness is not null
+            ? _freshness.GetValueOrDefault(test.RunId, CodingTestFreshness.Unavailable) : null;
+    }
+
+    private string FreshnessLabel(CodingTestEvidence test) => Freshness(test) switch
+    {
+        CodingTestFreshness.Current => "Matches current source",
+        CodingTestFreshness.Stale => "Source changed since the run",
+        CodingTestFreshness.Unavailable => "Current source could not be verified",
+        _ => _checking ? "Checking current source" : "Source check needed",
+    };
+
+    protected override Task OnParametersSetAsync()
+    {
+        var refreshed = _refreshToken != RefreshToken;
+        _refreshToken = RefreshToken;
+        if (ReferenceEquals(_displayedResult, Result) && _watchRoots == WatchRoots && _readFreshness == ReadFreshness)
+        {
+            if (refreshed) _observation?.Changed();
+            return Task.CompletedTask;
+        }
+        _displayedResult = Result;
+        _watchRoots = WatchRoots;
+        _readFreshness = ReadFreshness;
+        return StartObservingAsync();
+    }
+
+    private async Task StartObservingAsync()
+    {
+        _observation?.Dispose();
+        _observation = null;
+        _freshness = null;
+        _checking = false;
+        _artifactRun = null;
+        _artifactRequest++;
+        _artifactLoading = false;
+        _artifactError = null;
+        _artifactPreview = null;
+        if (!Result.Checks.Any(check => check.TestEvidence is not null)) return;
+        var observation = new Observation(Result, ReadFreshness, OnSourcesChanged);
+        _observation = observation;
+        _checking = true;
+        var getRoots = WatchRoots;
+        try
+        {
+            var watchers = await Task.Run(() => observation.WatchValidatedAsync(getRoots), observation.Token);
+            if (!IsCurrent(observation))
+            {
+                foreach (var watcher in watchers) watcher.Dispose();
+                return;
+            }
+            observation.Watchers = watchers;
+            if (observation.Broken || observation.NeedsRebind)
+            {
+                _checking = false;
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (observation.Token.IsCancellationRequested) { return; }
+        catch
+        {
+            if (IsCurrent(observation))
+            {
+                observation.Changed(broken: true);
+                _checking = false;
+            }
+            return;
+        }
+        await ReadSourceAsync(observation);
+    }
+
+    private Task CheckSourceAsync()
+    {
+        if (_checking) return Task.CompletedTask;
+        return _observation is not { } observation || observation.Broken || observation.NeedsRebind
+            ? StartObservingAsync() : ReadSourceAsync(observation);
+    }
+
+    private async Task ShowArtifactAsync(Guid runId, ArtifactKind kind)
+    {
+        var read = kind == ArtifactKind.Report ? ReadReport : ReadCommandOutput;
+        if (read is null || _observation is not { } observation || !IsCurrent(observation)) return;
+        var request = ++_artifactRequest;
+        _artifactRun = runId;
+        _artifactKind = kind;
+        _artifactLoading = true;
+        _artifactError = null;
+        _artifactPreview = null;
+        var label = kind == ArtifactKind.Report ? "test report" : "command output";
+        try
+        {
+            var preview = await Task.Run(async () =>
+            {
+                var bytes = await read(observation.Result, runId, observation.Token);
+                if (bytes is null) return null;
+                const int limit = 64_000;
+                using var reader = new StreamReader(new MemoryStream(bytes, writable: false));
+                var content = new char[limit + 1];
+                var readCount = reader.ReadBlock(content, 0, content.Length);
+                return new ArtifactPreview(new string(content, 0, Math.Min(limit, readCount)), readCount > limit);
+            }, observation.Token);
+            if (!IsCurrent(observation) || request != _artifactRequest) return;
+            _artifactPreview = preview;
+            if (preview is null) _artifactError = $"The saved {label} is unavailable or expired.";
+        }
+        catch (OperationCanceledException) when (observation.Token.IsCancellationRequested) { }
+        catch
+        {
+            if (IsCurrent(observation) && request == _artifactRequest) _artifactError = $"The saved {label} could not be read.";
+        }
+        finally
+        {
+            if (IsCurrent(observation) && request == _artifactRequest) _artifactLoading = false;
+        }
+    }
+
+    private async Task ReadSourceAsync(Observation observation)
+    {
+        if (!IsCurrent(observation)) return;
+        if (observation.Broken || observation.NeedsRebind || observation.Watchers.Count == 0)
+        {
+            _checking = false;
+            return;
+        }
+        var version = observation.Version;
+        _checking = true;
+        _freshness = null;
+        try
+        {
+            var freshness = await Task.Run(() => observation.Read(observation.Result, observation.Token), observation.Token);
+            if (IsCurrent(observation) && version == observation.Version && !observation.Broken && !observation.NeedsRebind)
+            {
+                _checkedVersion = version;
+                _freshness = freshness;
+                if (freshness.Values.Contains(CodingTestFreshness.Current)) observation.Arm(version);
+            }
+        }
+        catch (OperationCanceledException) when (observation.Token.IsCancellationRequested) { }
+        catch
+        {
+            if (IsCurrent(observation) && version == observation.Version)
+            {
+                _checkedVersion = version;
+                _freshness = new Dictionary<Guid, CodingTestFreshness>();
+            }
+        }
+        finally { if (IsCurrent(observation)) _checking = false; }
+    }
+
+    private void OnSourcesChanged(Observation observation) => _ = QueueSourceCheckAsync(observation);
+
+    private async Task QueueSourceCheckAsync(Observation observation)
+    {
+        try
+        {
+            await InvokeAsync(async () =>
+            {
+                if (!IsCurrent(observation)) return;
+                StateHasChanged();
+                if (observation.Broken) return;
+                await Task.Delay(300, observation.Token);
+                if (!IsCurrent(observation) || _checking || observation.Version == _checkedVersion) return;
+                if (observation.NeedsRebind) await StartObservingAsync();
+                else await ReadSourceAsync(observation);
+                if (!_disposed) StateHasChanged();
+            });
+        }
+        catch (OperationCanceledException) when (observation.Token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private bool IsCurrent(Observation observation) => !_disposed && ReferenceEquals(_observation, observation);
+
+    public void Dispose()
+    {
+        _disposed = true;
+        _observation?.Dispose();
+    }
+
+    private enum ArtifactKind { Report, CommandOutput }
+    private sealed record ArtifactPreview(string Text, bool Truncated);
+
+    private sealed class Observation : IDisposable
+    {
+        private readonly CancellationTokenSource _lifetime = new();
+        private readonly Action<Observation> _notify;
+        private int _version, _broken, _armed, _needsRebind;
+        public CodingAcceptanceResult Result { get; }
+        public Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyDictionary<Guid, CodingTestFreshness>>> Read { get; }
+        public CancellationToken Token { get; }
+        public int Version => Volatile.Read(ref _version);
+        public bool Broken => Volatile.Read(ref _broken) != 0;
+        public bool NeedsRebind => Volatile.Read(ref _needsRebind) != 0;
+        public IReadOnlyList<FileSystemWatcher> Watchers { get; set; } = [];
+
+        public Observation(CodingAcceptanceResult result,
+            Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyDictionary<Guid, CodingTestFreshness>>> read,
+            Action<Observation> notify)
+        {
+            Result = result;
+            Read = read;
+            _notify = notify;
+            Token = _lifetime.Token;
+        }
+
+        public void Changed(bool broken = false, bool rebind = false)
+        {
+            if (Token.IsCancellationRequested) return;
+            if (broken) Interlocked.Exchange(ref _broken, 1);
+            if (rebind) Interlocked.Exchange(ref _needsRebind, 1);
+            Interlocked.Increment(ref _version);
+            if (Interlocked.Exchange(ref _armed, 0) != 0) _notify(this);
+        }
+
+        public void Arm(int version)
+        {
+            Volatile.Write(ref _armed, 1);
+            if (Version != version || Broken || NeedsRebind) Changed();
+        }
+
+        public async Task<IReadOnlyList<FileSystemWatcher>> WatchValidatedAsync(
+            Func<CodingAcceptanceResult, CancellationToken, Task<IReadOnlyList<CodingTestWatchTarget>>> discover)
+        {
+            // The host supplies absolute lexical and physical paths. Record equality preserves
+            // case-sensitive entries and also distinguishes file targets from directory targets.
+            var expected = (await discover(Result, Token)).ToHashSet();
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                Token.ThrowIfCancellationRequested();
+                var watchers = Watch(expected);
+                var verified = false;
+                try
+                {
+                    var latest = (await discover(Result, Token)).ToHashSet();
+                    Token.ThrowIfCancellationRequested();
+                    verified = expected.SetEquals(latest);
+                    if (verified) return watchers;
+                    expected = latest;
+                }
+                finally
+                {
+                    if (!verified)
+                        foreach (var watcher in watchers) watcher.Dispose();
+                }
+            }
+            throw new IOException("The test dependencies changed while setting up source checks.");
+        }
+
+        private IReadOnlyList<FileSystemWatcher> Watch(IReadOnlyCollection<CodingTestWatchTarget> targets)
+        {
+            if (targets.Count == 0) throw new IOException("The checkout cannot be watched.");
+            var watchers = new List<FileSystemWatcher>();
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var observedDirectories = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var target in targets)
+                {
+                    Token.ThrowIfCancellationRequested();
+                    var path = Path.TrimEndingDirectorySeparator(target.Path);
+                    if (target.IsDirectory)
+                    {
+                        WatchDirectoryParent(path);
+                        Add(path, recursive: true);
+                    }
+                    else WatchFile(path);
+                }
+                return watchers;
+            }
+            catch
+            {
+                foreach (var watcher in watchers) watcher.Dispose();
+                throw;
+            }
+
+            void WatchDirectoryParent(string directory)
+            {
+                if (observedDirectories.Add(directory) && Directory.GetParent(directory) is { } parent)
+                    Add(parent.FullName, recursive: false, exactPath: directory, rebind: true, namesOnly: true);
+            }
+
+            void WatchFile(string file)
+            {
+                // A configured ignore file may be absent. Monitor its first missing parent component,
+                // then rebuild exact watchers when the component appears.
+                var watchedPath = file;
+                string? parent;
+                while ((parent = Path.GetDirectoryName(watchedPath)) is not null && !Directory.Exists(parent))
+                    watchedPath = parent;
+                if (parent is null) throw new IOException("The test dependency cannot be watched.");
+                WatchDirectoryParent(parent);
+                var missingParent = !comparer.Equals(file, watchedPath);
+                Add(parent, recursive: false, exactPath: watchedPath, rebind: true, namesOnly: missingParent);
+                if (missingParent && Directory.Exists(watchedPath)) Changed(rebind: true);
+            }
+
+            void Add(string root, bool recursive, string? exactPath = null, bool rebind = false, bool namesOnly = false)
+            {
+                var filter = exactPath is null ? "*" : Path.GetFileName(exactPath);
+                if (filter.IndexOfAny(['*', '?', '\\']) >= 0) filter = "*";
+                var changes = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+                if (!namesOnly)
+                    changes |= NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.Attributes | NotifyFilters.CreationTime;
+                var watcher = new FileSystemWatcher(root, filter)
+                {
+                    IncludeSubdirectories = recursive,
+                    NotifyFilter = changes,
+                };
+                watchers.Add(watcher);
+                watcher.Changed += (_, e) => OnPath(e.FullPath);
+                watcher.Created += (_, e) => OnPath(e.FullPath);
+                watcher.Deleted += (_, e) => OnPath(e.FullPath);
+                watcher.Renamed += (_, e) =>
+                {
+                    if (Matches(e.OldFullPath) || Matches(e.FullPath)) Changed(rebind: rebind);
+                };
+                watcher.Error += (_, _) => Changed(broken: true);
+                watcher.EnableRaisingEvents = true;
+
+                bool Matches(string path) => exactPath is null || comparer.Equals(path, exactPath);
+                void OnPath(string path)
+                {
+                    if (Matches(path)) Changed(rebind: rebind);
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            _lifetime.Cancel();
+            foreach (var watcher in Watchers) watcher.Dispose();
+            _lifetime.Dispose();
+        }
+    }
+}

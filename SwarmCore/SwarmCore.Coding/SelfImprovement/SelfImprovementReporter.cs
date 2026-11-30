@@ -14,10 +14,12 @@ public sealed class SelfImprovementReporter
     private readonly Func<SelfImprovementOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
+    private readonly SwarmCore.Abstractions.LlmRouting.ITaskInferenceDestinationPolicy? _privacy;
 
-    public SelfImprovementReporter(ISelfImprovementBacklog backlog, Func<SelfImprovementOptions> options, TimeProvider? time = null, ILogger<SelfImprovementReporter>? logger = null)
+    public SelfImprovementReporter(ISelfImprovementBacklog backlog, Func<SelfImprovementOptions> options, TimeProvider? time = null, ILogger<SelfImprovementReporter>? logger = null, SwarmCore.Abstractions.LlmRouting.ITaskInferenceDestinationPolicy? privacy = null)
     {
         _backlog = backlog;
+        _privacy = privacy;
         _options = options;
         _time = time ?? TimeProvider.System;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
@@ -52,8 +54,11 @@ public sealed class SelfImprovementReporter
 
     private async Task<SelfImprovementItem?> RecordAsync(SelfImprovementReport report, bool explicitSubmission, CancellationToken ct)
     {
+        if (SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required) return null;
         var options = _options();
         if (!explicitSubmission && !options.Enabled) return null;
+        if (report.ConversationId is { } id && _privacy is not null && await _privacy.RequiresLocalInferenceAsync(id, ct).ConfigureAwait(false))
+            return null;
         if (!explicitSubmission && report.Kind == SelfImprovementKind.Defect && !options.CaptureDefects) return null;
         if (!explicitSubmission && report.Kind == SelfImprovementKind.FeatureRequest && !options.CaptureFeatureRequests) return null;
         if (string.IsNullOrWhiteSpace(report.Title) || string.IsNullOrWhiteSpace(report.Details)) return null;
@@ -73,15 +78,20 @@ public sealed class SelfImprovementReporter
                     return new SelfImprovementItem
                     {
                         Id = Guid.NewGuid().ToString("N"), Kind = report.Kind, Title = title, Fingerprint = fingerprint, Details = details,
-                        Source = report.Source, ConversationId = report.ConversationId, Occurrences = 1, FirstSeenUtc = now, LastSeenUtc = now,
-                        Stage = SelfImprovementStage.Queued,
+                        Source = report.Source, ConversationId = report.ConversationId, DetailsConversationId = report.ConversationId,
+                        DetailsSourceRecorded = true, Occurrences = 1, FirstSeenUtc = now, LastSeenUtc = now,
+                        Stage = SelfImprovementStage.Queued, Blocker = report.Blocker, GoalRepair = report.GoalRepair,
                     };
                 },
                 // A repeat sighting: count it, refresh where it was last seen. Stage is untouched: dismissed stays dismissed,
                 // a verified fix that is not installed yet keeps showing up until the person ships it.
                 update: existing => existing with
                 {
-                    Occurrences = existing.Occurrences + 1, LastSeenUtc = now,
+                    Occurrences = existing.Occurrences + (report.Blocker is not null && existing.Blocker?.EvidenceId == report.Blocker.EvidenceId ? 0 : 1), LastSeenUtc = now,
+                    Blocker = existing.Blocker ?? report.Blocker,
+                    DetailsConversationId = existing.DetailsSourceRecorded ? existing.DetailsConversationId
+                        : existing.HasUnambiguousLegacySource ? existing.ConversationId : null,
+                    DetailsSourceRecorded = existing.DetailsSourceRecorded || existing.HasUnambiguousLegacySource,
                     ConversationId = report.ConversationId ?? existing.ConversationId, Source = report.Source ?? existing.Source,
                 }, ct).ConfigureAwait(false);
             try { Reported?.Invoke(item, created); } catch (Exception ex) { _logger.LogDebug(ex, "A self-improvement listener failed."); }

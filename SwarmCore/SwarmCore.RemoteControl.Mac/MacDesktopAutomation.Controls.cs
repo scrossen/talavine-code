@@ -104,9 +104,11 @@ public sealed partial class MacDesktopAutomation
                         var walked = WalkElement(item, entry.Pid, windowId, windowFrame, query, typeFilter);
                         if (walked.Read is { } r)
                         {
-                            results.Add(r.Info);
+                            var instance = ExistingInstance(windowId, r.Info.RuntimeKey, item.Element);
+                            var remembered = new RetainedElement(item.Element, r.Role, r.Fingerprint, instance);
+                            results.Add(r.Info with { InstanceId = remembered.InstanceId });
                             if (map.TryGetValue(r.Info.RuntimeKey, out var dup)) CF.Release(dup.Element);
-                            map[r.Info.RuntimeKey] = new RetainedElement(item.Element, r.Role, r.Fingerprint);
+                            map[r.Info.RuntimeKey] = remembered;
                             keep = true;
                         }
                         var children = walked.Children;
@@ -197,6 +199,8 @@ public sealed partial class MacDesktopAutomation
     /// </summary>
     private void EnableEnhancedAccessibility(int pid)
     {
+        // The host owns its own accessibility tree. Do not mutate AppKit from a read worker.
+        if (pid == Environment.ProcessId) return;
         lock (s_enhancedGate)
         {
             if (!s_enhancedPids.Add(pid)) return;
@@ -385,6 +389,15 @@ public sealed partial class MacDesktopAutomation
     /// <summary>A resolved element: +1 <see cref="Element"/> the caller releases.</summary>
     private readonly record struct ResolvedElement(nint Element, AxElementKey Key, string RuntimeKey, string? Role);
 
+    // Tree paths can be reused by an identically named replacement. Preserve a token only when the native
+    // element itself compares equal. Tokens share the existing retained-map lifetime and own no extra CF refs.
+    private string? ExistingInstance(long windowId, string runtimeKey, nint element)
+    {
+        var remembered = _controlMaps.TryGetValue(windowId, out var map) && map.TryGetValue(runtimeKey, out var item)
+            ? item : _referenceElements.GetValueOrDefault(runtimeKey);
+        return remembered is not null && CF.CFEqual(remembered.Element, element) ? remembered.InstanceId : null;
+    }
+
     private static AxElementKey ParseKey(string runtimeKey) =>
         AxRuntimeKey.TryParse(runtimeKey, out var key)
             ? key
@@ -480,8 +493,9 @@ public sealed partial class MacDesktopAutomation
             if (!parent.IsNull) parentRole = ReadString(parent.Value, "AXRole");
         }
         var parentKey = key.Path is { } path ? AxRuntimeKey.ParentOf(key.Pid, key.WindowId, path) : null;
-        return ReadControl(resolved.Element, key.Pid, key.WindowId, depthOverride ?? key.Depth, parentRole, parentKey, windowFrame,
+        var info = ReadControl(resolved.Element, key.Pid, key.WindowId, depthOverride ?? key.Depth, parentRole, parentKey, windowFrame,
             resolved.RuntimeKey)?.Info;
+        return info is null ? null : info with { InstanceId = ExistingInstance(key.WindowId, resolved.RuntimeKey, resolved.Element) };
     }
 
     public ControlInfo? RefreshControl(long windowHandle, string runtimeKey)
@@ -524,6 +538,23 @@ public sealed partial class MacDesktopAutomation
         }
     }
 
+    public ControlInfo? GetDefaultControl(long windowHandle)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            EnsureAccessibility();
+            var entry = RequireWindowEntry((uint)windowHandle);
+            var window = FindAxWindow(entry);
+            if (window == 0) return null;
+            using var button = new CfRef(CopyElementAttribute(window, "AXDefaultButton"));
+            if (button.IsNull) return null;
+            var control = DescribeLooseElement(button.Value);
+            if (control is null || ParseKey(control.RuntimeKey).WindowId != windowHandle) return null;
+            return control;
+        }
+    }
+
     public ControlInfo? GetFocusedControl()
     {
         lock (_gate)
@@ -532,6 +563,40 @@ public sealed partial class MacDesktopAutomation
             EnsureAccessibility();
             using var element = new CfRef(CopyElementAttribute(SystemWide, "AXFocusedUIElement"));
             return element.IsNull ? null : DescribeLooseElement(element.Value);
+        }
+    }
+
+    public bool IsControlDescendant(long windowHandle, string ancestorRuntimeKey, string descendantRuntimeKey)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            EnsureAccessibility();
+            var ancestorKey = ParseKey(ancestorRuntimeKey);
+            var descendantKey = ParseKey(descendantRuntimeKey);
+            CheckWindow(windowHandle, ancestorKey, ancestorRuntimeKey);
+            CheckWindow(windowHandle, descendantKey, descendantRuntimeKey);
+            if (ancestorKey.Pid != descendantKey.Pid || ancestorKey.WindowId != windowHandle || descendantKey.WindowId != windowHandle) return false;
+            var ancestor = Resolve(ancestorKey, ancestorRuntimeKey);
+            if (ancestor is null) return false;
+            using var ownedAncestor = new CfRef(ancestor.Value.Element);
+            var descendant = Resolve(descendantKey, descendantRuntimeKey);
+            if (descendant is null) return false;
+            var current = descendant.Value.Element;
+            var start = Stopwatch.GetTimestamp();
+            try
+            {
+                for (var depth = 0; depth < 64 && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(1); depth++)
+                {
+                    var parent = CopyElementAttribute(current, "AXParent");
+                    CF.Release(current);
+                    current = parent;
+                    if (current == 0) return false;
+                    if (CF.CFEqual(current, ownedAncestor.Value)) return true;
+                }
+                return false;
+            }
+            finally { CF.Release(current); }
         }
     }
 
@@ -559,8 +624,9 @@ public sealed partial class MacDesktopAutomation
             runtimeKey = AxRuntimeKey.Format(pid, windowId, path);
             key = new AxElementKey(pid, windowId, path, null);
             if (!_controlMaps.TryGetValue(windowId, out var map)) _controlMaps[windowId] = map = new(StringComparer.Ordinal);
+            var instance = ExistingInstance(windowId, runtimeKey, element);
             if (map.TryGetValue(runtimeKey, out var stale)) CF.Release(stale.Element);
-            map[runtimeKey] = new RetainedElement(CF.CFRetain(element), role, fingerprint);
+            map[runtimeKey] = new RetainedElement(CF.CFRetain(element), role, fingerprint, instance);
             if (!_axWindows.ContainsKey(windowId)) CacheAxWindow(windowId, pid, CF.CFRetain(windowRef.Value));
         }
         else
@@ -583,7 +649,10 @@ public sealed partial class MacDesktopAutomation
         try
         {
             // Guards against parent cycles in misbehaving apps; real trees are far shallower.
-            for (var guard = 0; guard < 65536; guard++)
+            var start = Stopwatch.GetTimestamp();
+            // This bounds additional parent queries, not an in-flight AX IPC call (the adapter's messaging timeout
+            // still applies to that call). Unknown/deep ownership is refused rather than guessed from a path.
+            for (var guard = 0; guard < 64 && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(1); guard++)
             {
                 var parent = CopyElementAttribute(current, "AXParent");
                 if (parent == 0) return null;
@@ -616,6 +685,33 @@ public sealed partial class MacDesktopAutomation
     // ---------------------------------------------------------------- actions
 
     public ControlActionResult PerformAction(long windowHandle, string runtimeKey, ControlAction action, string? value = null)
+        => PerformActionCore(windowHandle, runtimeKey, action, value, expectedInstanceId: null);
+
+    public ControlActionResult PerformActionOnInstance(long windowHandle, string runtimeKey, string instanceId, ControlAction action, string? value = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(instanceId);
+        return PerformActionCore(windowHandle, runtimeKey, action, value, instanceId);
+    }
+
+    private ControlActionResult PerformActionCore(long windowHandle, string runtimeKey, ControlAction action, string? value, string? expectedInstanceId)
+    {
+        var key = ParseKey(runtimeKey);
+        if (key.Pid != Environment.ProcessId)
+            return PerformActionOnThread(windowHandle, runtimeKey, action, value, expectedInstanceId, readback: true);
+        var result = DesktopUiMutation.Run(_uiDispatcher, _gate,
+            () => PerformActionOnThread(windowHandle, runtimeKey, action, value, expectedInstanceId, readback: false));
+        // Never sleep on AppKit's thread. Native references were released before leaving the callback.
+        if (result.Succeeded && _uiDispatcher?.CheckAccess != true) Thread.Sleep(50);
+        var after = _uiDispatcher?.CheckAccess == true
+            ? DesktopUiMutation.Run(_uiDispatcher, _gate, () => RefreshControl(windowHandle, runtimeKey))
+            : RefreshControl(windowHandle, runtimeKey);
+        if (expectedInstanceId is not null && after is not null && after.InstanceId != expectedInstanceId)
+            after = null; // an after-action replacement is not verification of the acted-on control
+        return result with { Control = after };
+    }
+
+    private ControlActionResult PerformActionOnThread(long windowHandle, string runtimeKey, ControlAction action,
+        string? value, string? expectedInstanceId, bool readback)
     {
         if (action == ControlAction.SetValue && value is null)
             throw new ArgumentNullException(nameof(value), "SetValue needs a value.");
@@ -625,17 +721,23 @@ public sealed partial class MacDesktopAutomation
             EnsureAccessibility();
             var key = ParseKey(runtimeKey);
             CheckWindow(windowHandle, key, runtimeKey);
-            if (key.WindowId != 0) RequireWindowEntry(key.WindowId);
+            if (key.WindowId != 0 && RequireWindowEntry(key.WindowId).Pid != key.Pid)
+                throw new DesktopAutomationException("The observed window owner changed before its action.", FailureCategories.WindowGone);
             if (Resolve(key, runtimeKey) is not { } resolved)
                 throw new DesktopAutomationException($"Control {runtimeKey} no longer exists. List the controls again.", FailureCategories.ControlGone);
 
             try
             {
                 var element = resolved.Element;
+                if (AX.AXUIElementGetPid(element, out var livePid) != AX.kAXErrorSuccess || livePid != key.Pid)
+                    throw new DesktopAutomationException("The observed control owner changed before its action.", FailureCategories.ControlGone);
+                if (expectedInstanceId is not null && !string.Equals(expectedInstanceId,
+                    ExistingInstance(key.WindowId, runtimeKey, element), StringComparison.Ordinal))
+                    throw new DesktopAutomationException("The observed native control instance changed before its action; no accessibility action was issued.", FailureCategories.ControlGone);
                 var (succeeded, method, message) = Execute(element, action, value);
                 ControlInfo? after = null;
-                if (succeeded) Thread.Sleep(50);
-                if (ReadRoleIfAlive(element) is not null) after = ReadResolved(resolved);
+                if (readback && succeeded) Thread.Sleep(50);
+                if (readback && ReadRoleIfAlive(element) is not null) after = ReadResolved(resolved);
                 return new ControlActionResult(succeeded, method, message, after);
             }
             finally

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
-using System.Security.Cryptography;
-using System.Text;
+using System.Diagnostics;
 using Microsoft.Playwright;
 using SwarmCore.Abstractions.Computer;
 
@@ -9,7 +8,8 @@ namespace SwarmCore.Missions;
 /// <summary>Reusable page input mechanics. The host retains session ownership and supplies
 /// its current authorization check; page content can never grant permission.</summary>
 public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken, Task> authorize,
-    TimeSpan? actionTimeout = null)
+    TimeSpan? actionTimeout = null, BrowserReadLifetime? readLifetime = null, TimeSpan? readTimeout = null,
+    Action<ComputerAction>? beforeInput = null, bool reportCancelledAction = false)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly string sessionId = Guid.NewGuid().ToString("N");
@@ -17,12 +17,22 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
     private ComputerObservation? current;
     private string? layout;
     private float TimeoutMs => (float)(actionTimeout ?? TimeSpan.FromSeconds(15)).TotalMilliseconds;
+    private float ReadTimeoutMs => (float)(readTimeout ?? actionTimeout ?? TimeSpan.FromSeconds(15)).TotalMilliseconds;
     public ComputerObservation? LastObservation => current;
+    // Public Playwright failure evidence for the owning client; this does not identify its cause.
+    // Keep it separate from the action envelope so completed input and uncertainty are preserved.
+    public bool HasAutomationFailure { get; private set; }
     public async Task<ComputerObservation?> InspectLastObservationAsync(CancellationToken ct = default)
     {
         await gate.WaitAsync(ct);
-        try { return page.IsClosed || current is null || await LayoutAsync(ct) != layout ? null : current; }
-        catch (Exception ex) when (ex is PlaywrightException or TimeoutException) { current = null; layout = null; return null; }
+        try { return page.IsClosed || current is null || await LayoutAsync(ct, BrowserReadPhase.Validation) != layout ? null : current; }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            HasAutomationFailure |= ex is PlaywrightException || readLifetime?.IsAbandoned == true;
+            current = null; layout = null;
+            if (readLifetime?.IsAbandoned == true) throw;
+            return null;
+        }
         finally { gate.Release(); }
     }
 
@@ -30,7 +40,11 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
     {
         await gate.WaitAsync(ct);
         try { await authorize(ct); return await CaptureAsync(ct); }
-        catch { current = null; layout = null; throw; }
+        catch (Exception ex)
+        {
+            HasAutomationFailure |= ex is PlaywrightException || readLifetime?.IsAbandoned == true;
+            current = null; layout = null; throw;
+        }
         finally { gate.Release(); }
     }
 
@@ -57,9 +71,13 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
                 await authorize(ct);
                 if (page.IsClosed) return GuardFailure("surface-closed");
                 // Layout, scroll, frame and document identity matter; animated pixels do not.
-                if (await LayoutAsync(ct) != expectedLayout) return GuardFailure("layout-changed-reobserve");
+                if (await LayoutAsync(ct, BrowserReadPhase.Validation) != expectedLayout) return GuardFailure("layout-changed-reobserve");
                 inFlight = RunActionAsync(action, current.DeviceScaleFactor, () =>
-                { dispatched = true; everDispatched = true; }, operationCancellation.Token);
+                {
+                    beforeInput?.Invoke(action);
+                    if (!reportCancelledAction || action.Type is not ("wait" or "screenshot"))
+                    { dispatched = true; everDispatched = true; }
+                }, operationCancellation.Token);
                 await inFlight.WaitAsync(TimeSpan.FromMilliseconds(TimeoutMs), ct);
                 completed++;
                 dispatched = false;
@@ -71,16 +89,19 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
         }
         catch (OperationCanceledException)
         {
+            HasAutomationFailure |= readLifetime?.IsAbandoned == true;
             current = null; layout = null;
             await operationCancellation.CancelAsync();
             // Playwright lacks cancellation on input. Close and await it before the host gate
             // can admit another action; an already-dispatched action is never claimed undone.
             if (dispatched && !page.IsClosed) await page.CloseAsync();
             if (inFlight is not null) await SettleAsync(inFlight);
+            if (reportCancelledAction) return Failure("browser-action-cancelled", dispatched);
             throw;
         }
         catch (TimeoutException)
         {
+            HasAutomationFailure |= readLifetime?.IsAbandoned == true;
             current = null; layout = null;
             await operationCancellation.CancelAsync();
             if (dispatched && !page.IsClosed) await page.CloseAsync();
@@ -92,10 +113,14 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
             current = null; layout = null;
             return GuardFailure("invalid-action");
         }
-        catch (Exception ex) when (ex is PlaywrightException or ArgumentException)
+        catch (Exception ex) when (ex is PlaywrightException or ArgumentException or InvalidOperationException)
         {
+            HasAutomationFailure |= ex is PlaywrightException || readLifetime?.IsAbandoned == true;
             current = null; layout = null;
+            // CaptureAsync surfaces its own transient-change retries (see IsTransientCaptureChange) as
+            // this same InvalidOperationException once exhausted; report it like every other reobserve.
             var code = ex is ArgumentException ? "invalid-action"
+                : ex is InvalidOperationException && ex.Message == "layout-changed-during-capture" ? "layout-changed-reobserve"
                 : ex.Message.Contains("Execution context", StringComparison.OrdinalIgnoreCase) ? "browser-context-changed"
                 : ex.Message.Contains("closed", StringComparison.OrdinalIgnoreCase) ? "surface-closed"
                 : ex.Message.Contains("frame", StringComparison.OrdinalIgnoreCase) ? "browser-frame-changed"
@@ -106,7 +131,7 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
 
         ComputerActionResult GuardFailure(string reason) => Failure(reason) with { NoPhysicalAction = !everDispatched };
         ComputerActionResult Failure(string reason, bool uncertain = false) => new(false, completed, null, reason)
-        { BeforeObservationId = batch.ObservationId, OutcomeUncertain = uncertain };
+        { BeforeObservationId = batch.ObservationId, OutcomeUncertain = uncertain, NoPhysicalAction = !everDispatched };
     }
 
     private static void Validate(ComputerAction action)
@@ -164,7 +189,7 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
     private async Task RejectSecretFocusAsync(CancellationToken ct)
     {
         foreach (var frame in page.Frames)
-            if (await BoundedReadAsync(page, frame.EvaluateAsync<bool>("() => {const e=document.activeElement; return document.hasFocus() && !!e?.matches('input[type=password],input[autocomplete*=password],input[autocomplete=username],input:-webkit-autofill,input[autocomplete=one-time-code],input[autocomplete^=cc-]');}"), TimeSpan.FromMilliseconds(TimeoutMs), ct))
+            if (await ReadAsync(BrowserReadPhase.CredentialFocus, () => frame.EvaluateAsync<bool>("() => {const e=document.activeElement; return document.hasFocus() && !!e?.matches('input[type=password],input[autocomplete*=password],input[autocomplete=username],input:-webkit-autofill,input[autocomplete=one-time-code],input[autocomplete^=cc-]');}"), ct))
                 throw new BrowserActionGuardException("Credential input remains browser-owned.");
     }
 
@@ -175,7 +200,7 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
             try { return await CaptureCoreAsync(ct); }
             catch (Exception ex) when (attempt < 2 && IsTransientCaptureChange(ex))
             {
-                await BoundedReadAsync(page, WaitForDocumentAsync(page), TimeSpan.FromMilliseconds(TimeoutMs), ct);
+                await ReadAsync(BrowserReadPhase.DocumentReady, () => WaitForDocumentAsync(page), ct);
             }
         }
     }
@@ -186,18 +211,23 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
         || ex is InvalidOperationException && ex.Message == "layout-changed-during-capture";
     private async Task<ComputerObservation> CaptureCoreAsync(CancellationToken ct)
     {
+        var elapsed = Stopwatch.StartNew();
         ct.ThrowIfCancellationRequested();
         await authorize(ct);
         if (page.IsClosed) throw new InvalidOperationException("surface-closed");
-        var before = await LayoutAsync(ct);
-        var timeout = TimeSpan.FromMilliseconds(TimeoutMs);
-        var scale = await BoundedReadAsync(page, page.EvaluateAsync<double>("() => devicePixelRatio"), timeout, ct);
-        var png = await BoundedReadAsync(page, page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Scale = ScreenshotScale.Device,
-            Timeout = TimeoutMs, Mask = page.Frames.Select(frame => frame.Locator("input[type=password],input[autocomplete*=password],input[autocomplete=username],input:-webkit-autofill,input[autocomplete=one-time-code],input[autocomplete^=cc-],[data-private]")).ToArray() }), timeout, ct);
+        var before = await ReadAsync(BrowserReadPhase.Layout, () => CaptureNavigatingSnapshotAsync(page), ct);
+        var scale = await ReadAsync(BrowserReadPhase.Scale, () => page.EvaluateAsync<double>("() => devicePixelRatio"), ct);
+        var png = await ReadAsync(BrowserReadPhase.Screenshot, () => page.ScreenshotAsync(new() { Type = ScreenshotType.Png, Scale = ScreenshotScale.Device,
+            Timeout = ReadTimeoutMs, Mask = page.Frames.Select(frame => frame.Locator("input[type=password],input[autocomplete*=password],input[autocomplete=username],input:-webkit-autofill,input[autocomplete=one-time-code],input[autocomplete^=cc-],[data-private]")).ToArray() }), ct);
         await authorize(ct);
-        var after = await LayoutAsync(ct);
-        if (before != after) throw new InvalidOperationException("layout-changed-during-capture");
-        layout = after;
+        var after = await ReadAsync(BrowserReadPhase.Layout, () => CaptureNavigatingSnapshotAsync(page), ct);
+        if (before.Fingerprint != after.Fingerprint)
+        {
+            var changed = new InvalidOperationException("layout-changed-during-capture");
+            readLifetime?.RecordFailure(BrowserReadPhase.Validation, changed, elapsed.Elapsed, after.ChangesFrom(before));
+            throw changed;
+        }
+        layout = after.Fingerprint;
         current = new(sessionId, surfaceId, Guid.NewGuid().ToString("N"), SafeUrl(page.Url), DateTimeOffset.UtcNow,
             BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(16, 4)), BinaryPrimitives.ReadInt32BigEndian(png.AsSpan(20, 4)), scale)
         { PngBase64 = Convert.ToBase64String(png) };
@@ -210,10 +240,17 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
         if (await RunBoundedAsync(page, target.EvaluateAsync<bool>("e => e.matches('input[type=password],input[autocomplete*=password],input[autocomplete=username],input:-webkit-autofill,input[autocomplete=one-time-code],input[autocomplete^=cc-]')"), timeout, ct))
             throw new ArgumentException("Credential input remains browser-owned.");
     }
-    private Task<string> LayoutAsync(CancellationToken ct = default) => CaptureLayoutFingerprintAsync(page, ct, TimeSpan.FromMilliseconds(TimeoutMs));
+    private Task<T> ReadAsync<T>(BrowserReadPhase phase, Func<Task<T>> start, CancellationToken ct)
+        => readLifetime is null
+            ? BoundedReadAsync(page, start(), TimeSpan.FromMilliseconds(ReadTimeoutMs), ct)
+            : readLifetime.RunAsync(phase, start, TimeSpan.FromMilliseconds(ReadTimeoutMs), ct);
+    private Task<string> LayoutAsync(CancellationToken ct = default, BrowserReadPhase phase = BrowserReadPhase.Layout)
+        => ReadAsync(phase, () => CaptureNavigatingLayoutAsync(page), ct);
     public static Task<string> CaptureLayoutFingerprintAsync(IPage page, CancellationToken ct = default, TimeSpan? timeout = null)
         => BoundedReadAsync(page, CaptureNavigatingLayoutAsync(page), timeout ?? TimeSpan.FromSeconds(15), ct);
     private static async Task<string> CaptureNavigatingLayoutAsync(IPage page)
+        => (await CaptureNavigatingSnapshotAsync(page)).Fingerprint;
+    private static async Task<BrowserLayoutSnapshot> CaptureNavigatingSnapshotAsync(IPage page)
     {
         try { return await CaptureLayoutCoreAsync(page); }
         catch (PlaywrightException ex) when (ex.Message.Contains("Execution context was destroyed", StringComparison.OrdinalIgnoreCase))
@@ -222,7 +259,7 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
             return await CaptureLayoutCoreAsync(page);
         }
     }
-    private static async Task<string> CaptureLayoutCoreAsync(IPage page)
+    private static async Task<BrowserLayoutSnapshot> CaptureLayoutCoreAsync(IPage page)
     {
         const string script = """
             () => {
@@ -239,7 +276,7 @@ public sealed class PlaywrightComputerSurface(IPage page, Func<CancellationToken
         if (page.Frames.Count > 64) throw new InvalidOperationException("surface-frame-limit");
         var states = new List<string>();
         foreach (var frame in page.Frames) states.Add(await frame.EvaluateAsync<string>(script));
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", states))));
+        return new(states);
     }
     private static async Task<T> BoundedReadAsync<T>(IPage page, Task<T> operation, TimeSpan timeout, CancellationToken ct)
     {

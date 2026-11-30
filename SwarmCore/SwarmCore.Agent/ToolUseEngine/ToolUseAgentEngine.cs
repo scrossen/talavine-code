@@ -135,9 +135,14 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
     private readonly WorkingContextCompactionOptions _contextOptions;
     private readonly AdaptiveExecutionCoordinator? _adaptiveCoordinator;
     private readonly IPendingToolCallJournal? _pendingToolCalls;
+    private readonly IToolWorkspaceObserver? _workspaceObserver;
 
     private sealed record ExecutedToolCall(string Result, bool IsError, string? Timeout,
-        ToolDescriptor? Descriptor, object? RawResult, bool WasDispatched, DateTime StartedAt);
+        ToolDescriptor? Descriptor, object? RawResult, bool WasDispatched, DateTime StartedAt)
+    {
+        public bool WorkspaceChangeObserved { get; init; }
+        public bool PermissionDeniedByUser { get; init; }
+    }
 
     public ToolUseAgentEngine(
         ILlmRouter router,
@@ -152,7 +157,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         WorkingContextCheckpointManager? contextCheckpoints = null,
         WorkingContextCompactionOptions? contextOptions = null,
         AdaptiveExecutionCoordinator? adaptiveCoordinator = null,
-        IPendingToolCallJournal? pendingToolCalls = null)
+        IPendingToolCallJournal? pendingToolCalls = null,
+        IToolWorkspaceObserver? workspaceObserver = null)
     {
         _router = router;
         _logger = logger;
@@ -167,6 +173,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         _contextOptions = contextOptions ?? new();
         _adaptiveCoordinator = adaptiveCoordinator;
         _pendingToolCalls = pendingToolCalls;
+        _workspaceObserver = workspaceObserver;
     }
 
     public IAsyncEnumerable<AgentChatEvent> RunAsync(
@@ -180,6 +187,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         ChatMessage userMessage,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
+        // Capture the host's immutable turn snapshot before dispatch or transcript mutation.
+        var maxOutputTokens = session.Profile.MaxOutputTokens;
+        if (maxOutputTokens is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(AgentProfileSnapshot.MaxOutputTokens), maxOutputTokens,
+                "The model output-token ceiling must be positive when specified.");
         var toolsWithheld = session.TurnContext?.ToolsWithheldByUser
             ?? (session.TurnContext?.AuthenticatedOriginalUserMessage is { } original
                 ? UserToolUseRestriction.WithholdsAuthenticatedOriginal(original)
@@ -271,6 +283,23 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         var transientComputerImages = new List<ChatMessage>();
         ComputerToolBinding? computerBinding = null;
         var nativeComputerDetached = false;
+        var activeLocalRoute = session.LocalInferenceRoute;
+        var switching = session.RouteSwitch?.InitialTarget;
+        var manualTarget = switching;
+        var manuallyRouted = switching is not null;
+        async Task<AgentChatEvent?> CheckManualTargetAsync(CancellationToken token)
+        {
+            if (manualTarget is not { } target || session.RouteSwitch is not { } manual) return null;
+            token.ThrowIfCancellationRequested();
+            var current = await manual.AdmitAsync(target, token).ConfigureAwait(false);
+            if (current.Hold is null && !current.WaitForLaneBoundary && current.Proof == activeLocalRoute) return null;
+            var reason = current.Hold ?? "The selected route's destination changed before dispatch.";
+            if (await manual.Control.ChangeAsync(target.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Held, reason).ConfigureAwait(false))
+                return new RouteSwitchBoundaryEvent(target with { Status = RouteSwitchStatus.Held, Reason = reason });
+            return new RouteContinuationHeldEvent(reason);
+        }
+        var completedRouteBoundary = false;
+        var uncertainRouteReceipt = false;
         void AppendTranscript(ChatMessage message)
         {
             session.Transcript.Add(message);
@@ -280,6 +309,16 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         async Task<WorkingContextContinuationEvent?> PublishBoundaryAsync(string mode)
         {
             if (_contextCheckpoints is null || session.WorkingContext is not { } state) return null;
+            // Raw work remains durable even when an injected source cannot
+            // certify a restart checkpoint. Rebuilding source context cannot
+            // make that incomplete proof publishable at an answer boundary.
+            if (!state.SourceProofComplete)
+            {
+                if (state.PersistDurableBoundaryAsync is { } persist)
+                    await persist(ct).ConfigureAwait(false);
+                return new WorkingContextContinuationEvent(state.Generation,
+                    "checkpoint-not-published", "Restart source proof is incomplete.");
+            }
             if (state.RefreshAuthorityAsync is not null)
                 state.Authority = await state.RefreshAuthorityAsync(ct).ConfigureAwait(false);
             var snapshot = SemanticWorkingContextCompactor.BuildDeterministicSnapshot(providerTranscript);
@@ -343,7 +382,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 new WorkingContextCompactionRequest(summaryInput, reason,
                     PreserveFromIndex: Math.Max(Math.Min(currentTurnProviderStart, summaryInput.Count - 1), summaryInput.Count - 4),
                     // The last routed request lets a summarizer replay the exact cached prefix.
-                    LastRequest: contextRequest), cancellationToken).ConfigureAwait(false);
+                    LastRequest: contextRequest,
+                    AllowModelSummary: activeLocalRoute is null), cancellationToken).ConfigureAwait(false);
             if (semantic is null) return null;
             var applicationCandidate = semantic;
             // Rebuild server history only at an acknowledged response boundary. Unsent
@@ -356,7 +396,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 nativePreviousResponseId = null;
                 nativeContinuationInput.Clear();
             }
-            if (computerBinding is null && _contextOptions.PreferNativeCompaction && _contextCheckpoints?.Retention.PersistProviderState != false && contextRequest is { } compactRequest
+            // Opaque provider-native compaction has no reviewed output-ceiling contract.
+            // A finite caller ceiling therefore keeps the application-owned summary above.
+            if (maxOutputTokens is null && computerBinding is null && _contextOptions.PreferNativeCompaction && _contextCheckpoints?.Retention.PersistProviderState != false && contextRequest is { } compactRequest
                 && ProviderContextCapabilities.StandaloneCompaction(compactRequest.Options?.OverrideProvider ?? "", compactRequest.Options?.OverrideModel ?? "",
                     steeringSession?.Transport is not null, WorkingContextCodec.SafeBoundary(providerTranscript, providerTranscript.Count) != providerTranscript.Count,
                     providerTranscript.SelectMany(m => m.Parts).Any(p => p is ResponsesConfigurationUpdatePart)).Supported)
@@ -804,8 +846,61 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         var requiredFirstPending = session.RequiredFirstToolId is not null;
         for (var iter = 0; iter < iterationLimit; iter++)
         {
+            ct.ThrowIfCancellationRequested();
+            if (completedRouteBoundary && session.RouteSwitch is { } route && route.Control.Pending is { } candidate)
+            {
+                var admission = await route.AdmitAsync(candidate, ct).ConfigureAwait(false);
+                if (!admission.WaitForLaneBoundary)
+                {
+                    var reason = admission.Hold;
+                    if (uncertainRouteReceipt) reason = "A tool was denied or has an unresolved result. Review the receipt before continuing.";
+                    var neutral = reason is null && _contextCheckpoints is not null && session.WorkingContext is { } state
+                        ? await _contextCheckpoints.ReconstructProviderAsync(state, providerTranscript, ct).ConfigureAwait(false) : null;
+                    if (neutral is null) reason ??= "The completed tool batch and its source history could not be verified.";
+                    if (reason is not null)
+                    {
+                        if (await route.Control.ChangeAsync(candidate.RequestId, RouteSwitchStatus.Queued, RouteSwitchStatus.Held, reason).ConfigureAwait(false))
+                        {
+                            yield return new RouteSwitchBoundaryEvent(candidate with { Status = RouteSwitchStatus.Held, Reason = reason });
+                            yield break;
+                        }
+                    }
+                    else if (await route.Control.ChangeAsync(candidate.RequestId, RouteSwitchStatus.Queued, RouteSwitchStatus.Applying).ConfigureAwait(false))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (steeringSession?.Transport is { } owned && (owned is not IChatContextBoundaryTransport transport
+                                || !await transport.TryDetachAsync(ct).ConfigureAwait(false)))
+                        {
+                            const string pendingTransport = "The previous provider has outstanding work to reconcile.";
+                            await route.Control.ChangeAsync(candidate.RequestId, RouteSwitchStatus.Applying, RouteSwitchStatus.Held, pendingTransport).ConfigureAwait(false);
+                            yield return new RouteSwitchBoundaryEvent(candidate with { Status = RouteSwitchStatus.Held, Reason = pendingTransport });
+                            yield break;
+                        }
+                        if (steeringSession is not null) steeringSession.Transport = null;
+                        providerTranscript = ComputerToolProjection.ToFunctionMessages(neutral!).Select(m => new ChatMessage(m.Role,
+                            m.Parts.Where(p => p is not ReasoningPart).ToArray())).Where(m => m.Parts.Count > 0).ToList();
+                        nativePreviousResponseId = null;
+                        nativeContinuationInput.Clear();
+                        transientComputerImages.Clear();
+                        computerBinding = null;
+                        nativeComputerDetached = true;
+                        pinnedProvider = candidate.Provider;
+                        pinnedModel = candidate.Model;
+                        pinnedProvenance = LlmOverrideProvenance.User;
+                        allowAnyProviderFallback = false;
+                        explicitRoutePin = true;
+                        initialRouteProvenance = LlmOverrideProvenance.User;
+                        activeLocalRoute = admission.Proof;
+                        switching = candidate;
+                        manualTarget = candidate;
+                        manuallyRouted = true;
+                        yield return new RouteSwitchBoundaryEvent(candidate with { Status = RouteSwitchStatus.Applying });
+                    }
+                }
+            }
             IReadOnlyList<AdaptiveReasoningChangedEvent> adaptiveChanges = [];
-            await RunAdaptiveSafelyAsync(async () => adaptiveChanges = await PrepareAdaptiveBoundaryAsync().ConfigureAwait(false)).ConfigureAwait(false);
+            if (!manuallyRouted)
+                await RunAdaptiveSafelyAsync(async () => adaptiveChanges = await PrepareAdaptiveBoundaryAsync().ConfigureAwait(false)).ConfigureAwait(false);
             foreach (var adaptation in adaptiveChanges) yield return adaptation;
             using var queuedProgress = new QueuedToolProgress(_toolProgress, ct);
             await using var nativeLifetime = new NativeAsyncToolLifetime(ct);
@@ -833,7 +928,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
                 return true;
             }
-            var nativeProtocol = !requiredFirstPending
+            var nativeProtocol = !requiredFirstPending && !manuallyRouted
+                && session.TurnContext?.HostCompletionBarrier is null
                 && _schedulerFactory?.NativeAsyncEnabled == true
                 && session.TurnContext?.ProfileId is not null && session.TurnId is not null
                 && pinnedProvider is not null && pinnedModel is not null
@@ -989,6 +1085,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             while (true)
             {
                 if (isProcedureResponse) break;
+                if (await CheckManualTargetAsync(llmToken).ConfigureAwait(false) is { } preparationHold)
+                { yield return preparationHold; yield break; }
                 var providerAttemptStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 var attemptText = new System.Text.StringBuilder();
                 var computerDescriptor = !nativeComputerDetached && pinnedProvider is not null && pinnedModel is not null
@@ -1072,10 +1170,13 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     Options = new LlmRouterOptions
                     {
                         ModelRequest = session.ModelRequest?.Snapshot(),
+                        LocalInferenceRoute = activeLocalRoute,
+                        PrivacyClass = activeLocalRoute is null ? LlmPrivacyClass.Unspecified : LlmPrivacyClass.LocalOnly,
+                        ModelScoutProgress = session.ModelScoutProgress,
                         RoutingUserText = routingUserRequest,
                         RequestCancellationToken = ct,
-                        GenerationParameters = (session.Profile.ReasoningEffort ?? adaptive?.OriginalRequestEffort) is { } requestedEffort && Enum.TryParse<LlmReasoningMode>(requestedEffort, true, out var reasoningMode)
-                            ? new LlmGenerationParameters { Reasoning = reasoningMode } : null,
+                        GenerationParameters = TurnGenerationParameters(maxOutputTokens,
+                            session.Profile.ReasoningEffort ?? adaptive?.OriginalRequestEffort),
                         MinimumCapabilityScore = adaptive?.Pending is { Decision.Action: AdaptiveAction.RequestStrongerRoute, After.CapabilityScore: { } increasedFloor }
                             ? Math.Max(increasedFloor, adaptive!.Pending!.After!.MinimumCapabilityScore ?? 0)
                             : adaptive?.Pending?.After?.MinimumCapabilityScore ?? adaptiveRoute?.MinimumCapabilityScore,
@@ -1102,8 +1203,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         Interactivity = session.Interactivity,
                         TaskDemand = TurnDemand(!isWrapUpIteration && toolDefs.Count > 0),
                         RequiresVision = TranscriptContainsImage(providerTranscript),
-                        DisableFallback = session.DisableRouteFallback || nativeProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent || steeringSession?.Transport is not null,
-                        ExecutionSettings = BuildUserWaitingExecutionSettings(session.Profile, session.TurnContext?.WorkspaceRoot),
+                        DisableFallback = manuallyRouted || session.DisableRouteFallback || nativeProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent || steeringSession?.Transport is not null,
+                        ExecutionSettings = BuildUserWaitingExecutionSettings(session.Profile, session.TurnContext?.WorkspaceRoot,
+                            TurnDemand(!isWrapUpIteration && toolDefs.Count > 0)),
                     }
                 };
 
@@ -1114,6 +1216,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 // Blowing past the ceiling is almost always a bug or stale
                 // state — handing 3+ MB to a cloud provider gets rejected
                 // (and billed) regardless. Better to refuse fast.
+                if (session.CheckContextDispatchAsync is { } checkPreflight && await checkPreflight(llmToken).ConfigureAwait(false) is { } preflightHold)
+                {
+                    yield return new RouteContinuationHeldEvent(preflightHold);
+                    yield break;
+                }
                 contextRequest = request;
                 var estimatedSize = EstimateRequestSize(request);
                 var contextBudget = await ResolveContextWindowTokensAsync(llmToken) is int contextWindowTokens
@@ -1121,6 +1228,10 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     : (ContextWindowBudget?)null;
                 var overRequestByteCap = session.Profile.MaxRequestBytes > 0
                                          && estimatedSize > session.Profile.MaxRequestBytes;
+                session.ContextObservation?.Preflight(new(pinnedProvider, pinnedModel,
+                    ContextWindowBudget.EstimateTokens(estimatedSize), contextBudget?.WindowTokens,
+                    userCompactionPending ? "Compaction requested" : contextBudget?.UnderPressure(estimatedSize) == true || overRequestByteCap
+                        ? "Size pressure" : contextBudget is null ? "Window unknown" : "Ready"));
                 bool FitsPreSendBudgets(int size)
                     => (session.Profile.MaxRequestBytes <= 0 || size <= session.Profile.MaxRequestBytes)
                        && contextBudget?.UnderPressure(size) != true;
@@ -1217,6 +1328,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         "Pre-send size guard tripped on iteration {Iter}: estimated {Estimated} bytes (cap {Cap}, route context window {Window} tokens); compacted {Reclaimed} chars (now ~{After} bytes).",
                         iter, estimatedSize, session.Profile.MaxRequestBytes, contextBudget?.WindowTokens, reclaimedPreflight, afterCompactSize);
 
+                    if (reclaimedPreflight > 0)
+                        session.ContextObservation?.Reduced(new("Shortened tool results", reclaimedPreflight, null));
                     if (reclaimedPreflight > 0 && FitsPreSendBudgets(afterCompactSize))
                     {
                         yield return new AgentStatusEvent(overRequestByteCap || contextBudget is not { } compactedBudget
@@ -1230,6 +1343,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             ref adaptiveTranscriptMessageLimit,
                             CurrentTurnMessageCount()))
                     {
+                        session.ContextObservation?.Reduced(new("Narrowed history", null, adaptiveTranscriptMessageLimit));
                         yield return new AgentStatusEvent(
                             "\n⚠️ The active context was larger than this route accepts — compacting older conversation history and continuing automatically.\n");
                         continue;
@@ -1251,6 +1365,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             hasRequiredEvidenceForSynthesis ? requiredEvidenceResultForSynthesis : null);
                         if (fitted > 0)
                         {
+                            session.ContextObservation?.Reduced(new("Shortened tool results", fitted, null));
                             if (hasRequiredEvidenceForSynthesis) requiredEvidenceResultForSynthesis = fittedMirror;
                             // Fitting only shortens results; older history that
                             // could not be summarized before still cannot be.
@@ -1284,6 +1399,13 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 bool hardCancelled = false;
 
                 IAsyncEnumerator<ToolUseStreamEvent>? enumerator = null;
+                if (session.CheckContextDispatchAsync is { } checkEvidence && await checkEvidence(llmToken).ConfigureAwait(false) is { } evidenceHold)
+                {
+                    yield return new RouteContinuationHeldEvent(evidenceHold);
+                    yield break;
+                }
+                if (await CheckManualTargetAsync(llmToken).ConfigureAwait(false) is { } dispatchHold)
+                { yield return dispatchHold; yield break; }
                 try
                 {
                     enumerator = _router
@@ -1344,7 +1466,12 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             if (!hasNext) break;
 
                             var streamEvent = enumerator.Current;
-                            if (streamEvent is ChatSteeringDeliveryEvent steeringDelivery)
+                            if (streamEvent is ModelRecoveryStartedEvent modelRecovery)
+                            {
+                                attemptText.Clear();
+                                yield return new AgentStatusEvent(modelRecovery.Message);
+                            }
+                            else if (streamEvent is ChatSteeringDeliveryEvent steeringDelivery)
                             {
                                 yield return new SteeringDeliveryChangedEvent(steeringDelivery);
                                 if (steeringDelivery.Delivery == ChatSteeringDelivery.Applied)
@@ -1662,6 +1789,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             lastCompactionInputDigest = WorkingContextCodec.Digest(providerTranscript);
                         }
                     }
+                    if (reducedHistory) session.ContextObservation?.Reduced(new("Narrowed history", null, adaptiveTranscriptMessageLimit));
+                    if (reclaimed + shortenedToolResults > 0)
+                        session.ContextObservation?.Reduced(new("Shortened tool results", reclaimed + shortenedToolResults, null));
                     if (reclaimed <= 0 && !reducedHistory && shortenedToolResults <= 0)
                     {
                         // Nothing older remains to compact and no tool result
@@ -1795,6 +1925,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         var reclaimedByRetry = session.WorkingContext is not null && _contextCheckpoints is not null ? 0 : CompactToolResultsInPlace(providerTranscript);
                         if (reclaimedByRetry > 0)
                         {
+                            session.ContextObservation?.Reduced(new("Shortened tool results", reclaimedByRetry, null));
                             _logger.LogWarning(
                                 "Repeated provider failures on iteration {Iter}; compacted {Reclaimed} chars of earlier tool results before retrying.",
                                 iter, reclaimedByRetry);
@@ -1857,6 +1988,14 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             if (terminalError is not null || response is null)
             {
                 var failureMessage = terminalError ?? "LLM call returned no response.";
+                if (switching is not null)
+                {
+                    const string unconfirmed = "The requested route did not confirm a response. Completed tool receipts are retained.";
+                    await session.RouteSwitch!.Control.ChangeAsync(switching.RequestId, RouteSwitchStatus.Applying,
+                        RouteSwitchStatus.Held, unconfirmed).ConfigureAwait(false);
+                    yield return new RouteSwitchBoundaryEvent(switching with { Status = RouteSwitchStatus.Held, Reason = unconfirmed });
+                    yield break;
+                }
                 if (completedToolCalls > 0)
                 {
                     failureMessage += " The tool results gathered so far remain in this conversation. "
@@ -1869,12 +2008,31 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 yield break;
             }
 
+            if (manualTarget is { } requestedRoute && !isProcedureResponse)
+            {
+                // The adapter identifies the dispatched route. A provider's separate model field can
+                // name a snapshot or be absent; it does not change the target for the next tool iteration.
+                var exact = string.Equals(response.Provider, requestedRoute.Provider, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(response.Model, ModelReasoningSelection.Split(requestedRoute.Model).Model, StringComparison.Ordinal);
+                var status = exact ? RouteSwitchStatus.Applied : RouteSwitchStatus.Held;
+                var reason = !exact ? "A different provider or model route returned the response."
+                    : response.ModelIdentity?.Model is { } reported ? $"The requested route is active. The provider reported {reported}."
+                    : "The requested route is active. The provider did not report a model identity.";
+                if (switching is not null)
+                {
+                    if (!await session.RouteSwitch!.Control.ChangeAsync(switching.RequestId, RouteSwitchStatus.Applying, status, reason).ConfigureAwait(false))
+                        yield break;
+                    yield return new RouteSwitchBoundaryEvent(switching with { Status = status, Reason = reason });
+                    switching = null;
+                }
+                else if (!exact) yield return new RouteContinuationHeldEvent(reason);
+                if (!exact) yield break;
+            }
             if (response.Usage is { } usage)
             {
                 cumulativeReportedTokens += Math.Max(0, usage.InputTokens);
                 cumulativeReportedTokens += Math.Max(0, usage.OutputTokens);
-                yield return new UsageReportedEvent(response.Provider, response.Model, Math.Max(0, usage.InputTokens),
-                    Math.Max(0, usage.OutputTokens), Math.Max(0, usage.CachedInputTokens));
+                yield return UsageReportedEvent.FromResponse(response, usage);
             }
 
             if (response.FailureCategory is not null)
@@ -2204,7 +2362,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 {
                     sufficiencyJudgeUsed = true;
                     judgedInsufficient = await JudgeFinalAnswerInsufficientAsync(
-                        session, userTextPreview, response.Text, llmToken);
+                        session, userTextPreview, response.Text, llmToken, maxOutputTokens);
                 }
 
                 if (looksTruncated || announcedOnly || textualToolCall || judgedInsufficient)
@@ -2638,6 +2796,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 ToolDescriptor? invokedDescriptor = null;
                 object? rawResult = null;
                 var wasDispatched = false;
+                var workspaceChangeObserved = false;
+                var permissionDeniedByUser = false;
                 void ValidateDispatchBoundary(ToolDescriptor tool,object input)
                 {
                     if(!session.RequireDeclaredToolArguments)return;
@@ -2669,6 +2829,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         // call rather than a warning.
                         await _pendingToolCalls.RecordStartedAsync(session.ConversationId, call.Id, token).ConfigureAwait(false);
                     }
+                    using var observation = await ToolWorkspaceObservation.BeginAsync(_workspaceObserver,
+                        session.TurnContext?.WorkspaceRoot, tool, input, _logger, token).ConfigureAwait(false);
                     ValidateDispatchBoundary(tool,input);
                     token.ThrowIfCancellationRequested();
                     wasDispatched = true;
@@ -2679,7 +2841,13 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     var prior = accessor.Current;
                     if (session.TurnContext is not null) accessor.Current = session.TurnContext with
                     { MissionInvocationIsBounded = tool.EnforcesMissionResourceBoundary };
-                    try { return await tool.Invoke(input, token); }
+                    try
+                    {
+                        var result = await tool.Invoke(input, token).ConfigureAwait(false);
+                        if (observation is not null)
+                            workspaceChangeObserved = await observation.HasChangedAsync(token).ConfigureAwait(false);
+                        return result;
+                    }
                     finally { accessor.Current = prior; }
                 }
                 try
@@ -2930,6 +3098,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                                 var approvalResult = await _permissions.RequestAsync(approval, consentCts.Token);
                                 if (!approvalResult.Approved)
                                 {
+                                    permissionDeniedByUser = true;
                                     // Only action-module tools may receive a denied invocation:
                                     // they record the denied lifecycle and their nonvirtual base
                                     // prevents the physical operation. Never invoke arbitrary
@@ -3043,18 +3212,24 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 rawResult = ToolResultAnnotations.Unwrap(rawResult);
                 if (rawResult is IToolExecutionEvidence evidence && !evidence.Succeeded
                     || rawResult is SwarmCore.Abstractions.Computer.ComputerActionResult { Succeeded: false }) isError = true;
-                if (rawResult is SwarmCore.Abstractions.Tools.IToolDispatchEvidence { NoPhysicalAction: true }) wasDispatched = false;
+                if (SwarmCore.Abstractions.Tools.ToolDispatchEvidence.WasNotExecuted(rawResult,
+                    invokedDescriptor is { SideEffect: ToolSideEffect.ReadOnly, ResolveSideEffect: null }, isError)) wasDispatched = false;
                 if (_toolProgress?.WasCancelledByUser(call.Id) == true)
                 {
                     isError = true;
                     resultJson = "Stopped by the user before it finished. Do not retry this tool or treat its result as completed evidence.";
                 }
-                return new(resultJson, isError, timeoutEvent, invokedDescriptor, rawResult, wasDispatched, toolStartedAt);
+                return new(resultJson, isError, timeoutEvent, invokedDescriptor, rawResult, wasDispatched, toolStartedAt)
+                {
+                    WorkspaceChangeObserved = workspaceChangeObserved && !isError && wasDispatched,
+                    PermissionDeniedByUser = permissionDeniedByUser,
+                };
             }
 
             Dictionary<string, ScheduledToolRecord>? scheduledRecords = null;
             if (_schedulerFactory is not null && session.TurnContext?.ProfileId is not null
-                && session.TurnId is not null)
+                && session.TurnId is not null
+                && session.TurnContext.HostCompletionBarrier is null)
             {
                 _logger.LogInformation("Tool execution mode: {Mode}; {Count} required calls owned by this turn.",
                     response.ToolExecutionProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent
@@ -3092,7 +3267,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         return new ScheduledToolResult(execution.Timeout ?? execution.Result,
                             execution.IsError || execution.Timeout is not null, execution.WasDispatched,
                             (execution.RawResult as IToolExecutionEvidence)?.LocalProcessCompleted == true,
-                            _toolProgress?.WasCancelledByUser(call.Id) == true, execution.Timeout is not null);
+                            _toolProgress?.WasCancelledByUser(call.Id) == true, execution.Timeout is not null)
+                        {
+                            WorkspaceChangeObserved = execution.WorkspaceChangeObserved,
+                            PermissionDeniedByUser = execution.PermissionDeniedByUser,
+                        };
                     }) { Cancellation = queuedProgress.Token(call.Id) }).ToArray();
                 using var scheduledStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 async Task<IReadOnlyList<ScheduledToolRecord>> RunScheduledAsync()
@@ -3141,6 +3320,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         IsError = !confirmed,
                         RawResult = confirmed ? execution.RawResult : null,
                         WasDispatched = durable.Result?.WasDispatched ?? false,
+                        WorkspaceChangeObserved = confirmed && durable.Result?.WorkspaceChangeObserved == true,
+                        PermissionDeniedByUser = durable.Result?.PermissionDeniedByUser == true,
                         // A hang observed by this attempt keeps the same wrap-up handling as unscheduled
                         // execution; a replayed record carries no live timeout.
                         Timeout = durable.Result?.TimedOut == true ? execution.Timeout : null
@@ -3169,6 +3350,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         evidenceState.UnprovenSourceCallIds.Add(call.Id);
                 }
                 var wasDispatched = execution.WasDispatched;
+                uncertainRouteReceipt |= execution.PermissionDeniedByUser || execution.Timeout is not null || execution.IsError;
                 var toolStartedAt = execution.StartedAt;
                 // Whether the tool rethrew the cancellation or swallowed it and
                 // returned a quiet failure (the code-execution skill does the
@@ -3287,7 +3469,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     wasTruncated ? $", truncated from {originalLen}" : "");
 
                 if (rawResult is IToolExecutionEvidence evidence && !evidence.Succeeded) isError = true;
-                if (rawResult is SwarmCore.Abstractions.Tools.IToolDispatchEvidence { NoPhysicalAction: true }) wasDispatched = false;
+                if (SwarmCore.Abstractions.Tools.ToolDispatchEvidence.WasNotExecuted(rawResult,
+                    invokedDescriptor is { SideEffect: ToolSideEffect.ReadOnly, ResolveSideEffect: null }, isError)) wasDispatched = false;
                 if (procedure is not null)
                 {
                     JsonNode? procedureResult;
@@ -3365,8 +3548,35 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     resultJson,
                     isError,
                     DateTime.UtcNow - toolStartedAt)
-                { WasDispatched = wasDispatched, DispatchPlan=dispatchPlans.GetValueOrDefault(call.Id),LocalProcessCompleted = scheduledRecords?.GetValueOrDefault(call.Id)?.Result?.LocalProcessCompleted
+                { WasDispatched = wasDispatched, WorkspaceChangeObserved = execution.WorkspaceChangeObserved && wasDispatched && !isError,
+                    PermissionDeniedByUser = execution.PermissionDeniedByUser,
+                    DispatchPlan=dispatchPlans.GetValueOrDefault(call.Id),LocalProcessCompleted = scheduledRecords?.GetValueOrDefault(call.Id)?.Result?.LocalProcessCompleted
                     ?? (rawResult as IToolExecutionEvidence)?.LocalProcessCompleted == true };
+
+                if (!isError && wasDispatched && session.TurnContext?.HostCompletionBarrier is { } completionBarrier
+                    && completionBarrier.IsBarrier(invokedDescriptor?.ToolId ?? call.Name))
+                {
+                    // The owning objective consumer first commits this exact receipt and independently
+                    // checks current authority/business proof. No sibling or next model call may pass it.
+                    var decision = await completionBarrier.WaitAsync(call.Id, ct).ConfigureAwait(false);
+                    foreach (var pending in response.ToolCalls.Where(item => !resolvedCallIds.Contains(item.Id)))
+                    {
+                        const string stopped = "Not dispatched: the owning host stopped this batch at its completion boundary.";
+                        AppendTranscript(new ChatMessage(ChatRole.Tool, [new ToolResultPart(pending.Id, stopped, IsError: true)]));
+                        resolvedCallIds.Add(pending.Id);
+                        yield return new ToolCallCompletedEvent(pending.Id, pending.Name, stopped, true, TimeSpan.Zero) { WasDispatched = false };
+                    }
+                    if (await PublishBoundaryAsync("host-completion-boundary").ConfigureAwait(false) is { } completionBoundary)
+                        yield return completionBoundary;
+                    if (decision.Completed)
+                    {
+                        AppendTranscript(new ChatMessage(ChatRole.Assistant, [new TextPart(decision.Detail)]));
+                        yield return new AssistantTextEvent(decision.Detail);
+                        yield return new FinishedEvent(decision.Detail);
+                    }
+                    else yield return new ErroredEvent(decision.Detail);
+                    yield break;
+                }
 
                 if (call.NativeComputerCall is not null && nativePreviousResponseId is null)
                 {
@@ -3442,8 +3652,13 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
             }
 
-            if (await PublishBoundaryAsync("durable-tool-boundary").ConfigureAwait(false) is { } toolBoundary)
+            completedRouteBoundary = true;
+            var toolBoundary = await PublishBoundaryAsync("durable-tool-boundary").ConfigureAwait(false);
+            uncertainRouteReceipt |= toolBoundary?.Mode != "durable-tool-boundary" || timedOutMidTools || userCancelledToolCalls > 0;
+            if (toolBoundary is not null)
+            {
                 yield return toolBoundary;
+            }
             if (procedure?.StopReason is { } procedureStop)
             {
                 yield return new ErroredEvent(procedureStop);
@@ -4225,7 +4440,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         AgentSession session,
         string userText,
         string answerText,
-        CancellationToken ct)
+        CancellationToken ct,
+        int? maxOutputTokens)
     {
         // A cancelled or timed-out turn does not get an extra model call on
         // the way out; the judge is an optimisation, never owed.
@@ -4252,6 +4468,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     TurnId = session.TurnId,
                     Interactivity = session.Interactivity,
                     ExecutionSettings = BuildUserWaitingExecutionSettings(session.Profile),
+                    GenerationParameters = TurnGenerationParameters(maxOutputTokens),
                     RequestCancellationToken = ct
                 }));
             return verdict is not null
@@ -4271,24 +4488,43 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
     private static string TruncateForJudge(string text)
         => text.Length <= 1500 ? text : text[..1500] + "…";
 
+    private static LlmGenerationParameters? TurnGenerationParameters(int? maxOutputTokens, string? effort = null)
+    {
+        var hasReasoning = Enum.TryParse<LlmReasoningMode>(effort, true, out var reasoning);
+        return maxOutputTokens is null && !hasReasoning ? null : new LlmGenerationParameters
+        {
+            MaxOutputTokens = maxOutputTokens,
+            Reasoning = hasReasoning ? reasoning : LlmReasoningMode.ProviderDefault,
+        };
+    }
+
     private static string ExcerptForLog(string text)
     {
         var flattened = text.Trim().Replace('\n', ' ').Replace('\r', ' ');
         return flattened.Length <= 120 ? flattened : flattened[..120] + "…";
     }
 
-    private static Dictionary<string, object> BuildUserWaitingExecutionSettings(AgentProfileSnapshot profile, string? workspaceRoot = null)
+    private static Dictionary<string, object> BuildUserWaitingExecutionSettings(AgentProfileSnapshot profile,
+        string? workspaceRoot = null, LlmTaskDemand? demand = null)
     {
+        // These adapters return an entire response, including tool arguments, at
+        // once. A short chat deadline can repeatedly kill a valid artifact just
+        // before its save call arrives. Host-declared assembly/reasoning work gets
+        // time to finish; cancellation and the turn's explicit deadline still win.
+        var responseSeconds = demand?.Purpose is LlmTaskPurpose.Assembly or LlmTaskPurpose.Reasoning
+            ? 600
+            : Math.Clamp(60L + (profile.MaxOutputTokens ?? 0) / 20L,
+                UserWaitingSubscriptionCliCallTimeoutSeconds, 600);
         var hardSeconds = profile.HardTimeout > TimeSpan.Zero
                           && profile.HardTimeout != Timeout.InfiniteTimeSpan
-            ? Math.Max(5, (int)Math.Floor(profile.HardTimeout.TotalSeconds))
-            : UserWaitingSubscriptionCliCallTimeoutSeconds;
-        var perCallSeconds = Math.Min(UserWaitingSubscriptionCliCallTimeoutSeconds, hardSeconds);
+            ? Math.Max(5, (long)Math.Floor(profile.HardTimeout.TotalSeconds))
+            : responseSeconds;
+        var perCallSeconds = (int)Math.Min(responseSeconds, hardSeconds);
         var settings = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
         {
             // Subscription CLIs are process-backed and non-streaming in the tool-use
-            // adapter. Cap one provider call so normal router fallback can happen
-            // while the user is still looking at the chat turn.
+            // adapter. Bound stalled calls without mistaking long output for a
+            // failed route and replaying the same expensive context elsewhere.
             ["subscription_cli_timeout_seconds"] = perCallSeconds
         };
         // A turn in a coding workspace (host state, never model output): a subscription CLI used as the model

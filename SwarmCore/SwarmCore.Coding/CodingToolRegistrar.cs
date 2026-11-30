@@ -8,7 +8,7 @@ using SwarmCore.Missions;
 namespace SwarmCore.Coding;
 
 /// <summary>Publishes the coding tools (and the shared primitives) to the capability catalog.</summary>
-public sealed class CodingToolRegistrar(IServiceProvider services) : IHostedService
+public sealed class CodingToolRegistrar(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public static IReadOnlyList<string> CodingToolIds { get; } =
     [
@@ -37,6 +37,8 @@ public sealed class CodingToolRegistrar(IServiceProvider services) : IHostedServ
         yield return services.GetRequiredService<HarnessDeclineTool>().Descriptor;
         yield return services.GetRequiredService<NotebookReadTool>().Descriptor;
         yield return services.GetRequiredService<NotebookEditTool>().Descriptor;
+        yield return services.GetRequiredService<ReadJsonTool>().Descriptor;
+        foreach (var descriptor in services.GetRequiredService<ModelCapabilityTools>().Descriptors) yield return descriptor;
     }
 
     /// <summary>For hosts that do not run hosted services. Safe to call repeatedly.</summary>
@@ -47,16 +49,22 @@ public sealed class CodingToolRegistrar(IServiceProvider services) : IHostedServ
         MissionPrimitiveTools.RegisterAll(services);
         var catalog = services.GetRequiredService<ICapabilityCatalog>();
         foreach (var descriptor in HarnessToolDescriptors(services)) catalog.Register(descriptor);
-        foreach (var descriptor in services.GetRequiredService<ModelCapabilityTools>().Descriptors) catalog.Register(descriptor);
         // The task list belongs to the calling turn's conversation; the model never names one.
         if (services.GetService<Planning.IConversationPlanStore>() is { } plans
             && services.GetService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>() is { } turns)
             foreach (var descriptor in Planning.PlanTools.Create(plans, () => turns.Current?.ConversationId)) catalog.Register(descriptor);
-        catalog.Register(services.GetRequiredService<NotebookReadTool>().Descriptor);
-        catalog.Register(services.GetRequiredService<NotebookEditTool>().Descriptor);
-        catalog.Register(services.GetRequiredService<ReadJsonTool>().Descriptor);
         if (services.GetService<Computer.CodingComputerTools>() is { } computer)
             foreach (var descriptor in computer.Descriptors) catalog.Register(descriptor);
+        if (services.GetService<Projects.ITaskPreviewAgent>() is { } previews
+            && services.GetService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>() is { } previewTurns)
+            foreach (var descriptor in Projects.TaskPreviewTools.Create(previews, previewTurns, services.GetService<IAgentToolProgressBroker>())) catalog.Register(descriptor);
+        if (services.GetService<TaskControl.ITaskDebuggerAgentHost>() is { } debugger)
+            catalog.Register(TaskControl.TaskDebuggerTool.Create(debugger, services.GetRequiredService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>(),
+                services.GetRequiredService<Permissions.ActiveCodingPermissions>(), services.GetRequiredService<ActiveCodingWorkspaces>()));
+        if (services.GetService<Projects.ICheckoutPreparationAgent>() is { } preparation)
+            foreach (var tool in Projects.CheckoutPreparationTools.Create(preparation, services.GetRequiredService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>(),
+                services.GetRequiredService<Permissions.ActiveCodingPermissions>(), services.GetRequiredService<ActiveCodingWorkspaces>()))
+                catalog.Register(tool);
         // Element-level desktop control (desktop.*) only while computer access is on. Reads are read-only; act, input
         // and command declare an external side effect, so the turn's permission policy and broker decide them.
         if (services.GetService<Microsoft.Extensions.Options.IOptions<Computer.CodingComputerOptions>>()?.Value.Enabled == true

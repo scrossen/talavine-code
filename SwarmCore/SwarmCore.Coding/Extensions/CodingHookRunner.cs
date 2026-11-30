@@ -163,7 +163,7 @@ public sealed class CodingHookRunner(ILogger<CodingHookRunner>? logger = null)
             psi.ArgumentList.Add("-c");
             psi.ArgumentList.Add(command);
         }
-        psi.WorkingDirectory = Directory.Exists(workingDirectory) ? workingDirectory : Environment.CurrentDirectory;
+        psi.WorkingDirectory = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
         psi.UseShellExecute = false;
         psi.CreateNoWindow = true;
         psi.RedirectStandardInput = true;

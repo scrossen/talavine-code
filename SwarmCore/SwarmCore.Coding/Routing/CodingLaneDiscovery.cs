@@ -94,6 +94,12 @@ public static class CodingLaneDiscovery
                 Description = "Codex through Talavine Code's own tools (fallback)",
                 Priority = 91,
             });
+        if (Installed(SubscriptionCliCatalog.GeminiCliProvider, cliInstalled))
+            lanes.Add(new("gemini-tools", SubscriptionCliCatalog.GeminiCliProvider, SubscriptionModel(SubscriptionCliCatalog.GeminiCliProvider))
+            {
+                Description = "Gemini / Antigravity CLI through Talavine's own tools (fallback)",
+                Priority = 92,
+            });
         return lanes;
     }
 

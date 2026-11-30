@@ -10,13 +10,14 @@ namespace SwarmCode.App.Services;
 public sealed class SwarmCodeUpdates : IDisposable
 {
     public const string ManifestUrl = "https://talavine.com/downloads/SwarmCode-latest.json";
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(45) };
+    private readonly HttpClient _http;
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _gate = new(1);
     private readonly SignedAppUpdateClient _client;
     private SignedAppReleaseManifest? _available;
     private string? _dismissed;
     private bool _started;
+    private readonly bool _enabled;
     public event Action? Changed;
     public bool Busy { get; private set; }
     public string? Message { get; private set; }
@@ -24,16 +25,22 @@ public sealed class SwarmCodeUpdates : IDisposable
     public string CurrentVersion { get; } =
 #if MACOS
         NSBundle.MainBundle.ObjectForInfoDictionary("CFBundleShortVersionString")?.ToString() ?? "1.0.0";
-#else
+#elif WINDOWS
         Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString;
+#else
+        typeof(SwarmCodeUpdates).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
 #endif
 
-    public SwarmCodeUpdates() => _client = new(_http, "SwarmCode", "stable",
-        SwarmFamilyReleaseTrust.PublisherPublicKeyPem, SignedAppReleasePlatform.Mac);
+    public SwarmCodeUpdates(bool enabled = true, HttpClient? httpClient = null)
+    {
+        _enabled = enabled;
+        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(45) };
+        _client = new(_http, "SwarmCode", "stable", SwarmFamilyReleaseTrust.PublisherPublicKeyPem, SignedAppReleasePlatform.Mac);
+    }
 
     public void Start()
     {
-        if (_started || !OperatingSystem.IsMacOS()) return;
+        if (!_enabled || _started || !OperatingSystem.IsMacOS()) return;
         _started = true;
 #if DEBUG
         if (Environment.GetEnvironmentVariable("SWARMCODE_ENABLE_DEBUG_AUTO_UPDATE_CHECKS") != "1") return;
@@ -52,6 +59,7 @@ public sealed class SwarmCodeUpdates : IDisposable
 
     public async Task CheckAsync(bool manual = true)
     {
+        if (!_enabled) { Message = "This application does not have an update feed configured."; Changed?.Invoke(); return; }
         if (!OperatingSystem.IsMacOS()) { Message = "Updates for this platform are not published yet."; Changed?.Invoke(); return; }
         if (!await _gate.WaitAsync(0)) return;
         try
@@ -79,6 +87,7 @@ public sealed class SwarmCodeUpdates : IDisposable
 
     public async Task InstallAsync()
     {
+        if (!_enabled) return;
 #if MACOS
         if (_available is null || !await _gate.WaitAsync(0)) return;
         try

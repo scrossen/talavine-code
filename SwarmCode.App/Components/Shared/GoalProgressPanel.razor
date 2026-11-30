@@ -1,0 +1,135 @@
+@namespace SwarmCode.App.Components.Shared
+@using SwarmCore.Coding.Observability
+@using SwarmCode.App.Services
+@implements IDisposable
+
+<section class="sc-goal-progress" aria-label="Goal progress drill-down">
+    @if (_data is null) { <div class="sc-row"><button type="button" class="sc-btn" @onclick="Refresh">Refresh</button></div> }
+    @if (_error is not null) { <div class="sc-notice sc-notice--error" role="alert">@_error</div> }
+    @if (_loading) { <p role="status">Loading recorded progress…</p> }
+    @if (_data is { } data)
+    {
+        <header class="sc-goal-progress__hero">
+            <div><div class="sc-observe-eyebrow">Goal progress</div><h2>@_displayTitle</h2><p><span class="sc-chip">@data.Status</span> · @data.Attempt recorded attempts</p></div>
+            <div class="sc-row"><button type="button" class="sc-btn" @onclick="Refresh">Refresh</button><a class="sc-btn" href="@AppNavigation.SessionUrl(data.ConversationId)">Open work</a><a class="sc-btn" href="@($"/goals/{data.GoalId}")">Agent inbox</a><a class="sc-btn" href="@($"/agents?root={Uri.EscapeDataString(data.ConversationId)}")">View team map</a></div>
+        </header>
+        @if (!string.IsNullOrWhiteSpace(data.AttentionSummary)) { <div class="sc-notice sc-notice--error" role="alert"><strong>Next step</strong><p>@data.AttentionSummary</p><a href="@AppNavigation.SessionUrl(data.ConversationId)">Open work to continue</a></div> }
+        @if (!string.IsNullOrWhiteSpace(data.LastFailure)) { <details><summary>Earlier issue · technical details</summary><p class="sc-observe-prose" style="overflow-wrap:anywhere;white-space:pre-wrap">@data.LastFailure</p></details> }
+        <details><summary>Goal instructions</summary><p class="sc-observe-prose">@data.Objective</p></details>
+        <details class="sc-card"><summary>AI model details</summary><p class="sc-muted">Saved starting choice: @(string.IsNullOrEmpty(data.StartingModel) ? "Not recorded" : data.StartingModel). Selected routes below are observations from this host, not token or cost accounting.</p>
+        @if (data.ModelRoutes.Count > 0)
+        { <ol class="sc-model-history">@foreach (var route in data.ModelRoutes.Reverse()) { <li><strong>@GoalProgressView.Text(route.Model, 160)</strong><span>@GoalProgressView.Text(route.Provider ?? route.Lane, 80) · @TeamMapView.LocationLabel(route.Location)</span><span class="sc-muted">@route.Origin · @AppNavigation.FullTime(route.ObservedUtc)</span></li> }</ol> }
+        else { <p class="sc-muted">No selected route observed in this host. Opening this view does not start the goal or a model.</p> }
+        </details>
+        @if (data.Reports.FirstOrDefault() is { } latest)
+        {
+            <section class="sc-card sc-progress-report"><div class="sc-observe-eyebrow">Latest reported contribution · @latest.Day.ToString("MMM d")</div>
+                <h3>@GoalProgressView.Text(latest.Headline, 200)</h3>
+                @if (latest.Achieved?.Length > 280) { <details><summary>Read full update</summary><MarkdownView Markdown="@GoalProgressView.Text(latest.Achieved, 4000)" /></details> }
+                else { <MarkdownView Markdown="@GoalProgressView.Text(latest.Achieved, 4000)" /> }
+                @if (latest.Metrics.Count > 0)
+                {
+                    <h4>Reported measurements</h4><div class="sc-progress-measures">@foreach (var metric in latest.Metrics) { <div class="sc-progress-measure"><strong>@GoalProgressView.Text(metric.Value, 100)</strong><span>@GoalProgressView.Text(metric.Key, 40)</span></div> }</div>
+                }
+                @if (latest.Held.Count > 0) { <p class="sc-chip sc-chip--warn">@latest.Held.Count requests held in this report</p> }
+                <a href="@($"/goals/{data.GoalId}?view=reports")">Read daily reports and held requests</a>
+            </section>
+        }
+        else { <p class="sc-muted">No daily contribution report has been recorded yet.</p> }
+        @if (data.Repairs.Count > 0)
+        {
+            <section class="sc-card"><h2>Repair progress</h2><p class="sc-muted">Repairs linked to this exact goal, newest first. Earlier goal revisions remain historical.</p>
+            @foreach (var repair in data.Repairs) { <RepairTimeline Progress="repair" @key="repair.ItemId" /> }</section>
+        }
+        <section aria-label="Website outcomes">
+            <div class="sc-progress-section"><h2>Recorded results</h2><span class="sc-muted">@data.ResultsLoaded loaded of @data.ResultsTotal recorded outcomes</span></div>
+            <details><summary>About these results</summary><p class="sc-muted">Outcomes and contributions are agent-reported; tool activity alone does not prove achievement. Counts describe the loaded page, not a completion percentage.</p></details>
+            @if (data.Sites.Count == 0) { <div class="sc-card sc-empty"><h3>No recorded outcomes yet</h3><p>Posts, submissions, messages and other results appear when the goal records them. Browsing alone does not create an outcome.</p></div> }
+            @foreach (var site in data.Sites)
+            {
+                <section class="sc-card sc-website-group" @key="site.Site"><div class="sc-progress-section"><h3>@site.Site</h3><span class="sc-chip">@site.Outcomes.Count recorded</span></div>
+                    <div class="sc-outcome-bars" aria-label="Recorded state counts">
+                        @foreach (var bucket in site.Outcomes.GroupBy(o => o.State))
+                        {
+                            <span class="sc-outcome-bar sc-outcome-bar--@bucket.Key.ToLowerInvariant()" style="flex-grow:@bucket.Count()">@bucket.Key @bucket.Count()</span>
+                        }
+                    </div>
+                    <ol class="sc-website-history">
+                        @foreach (var outcome in site.Outcomes)
+                        {
+                            <li @key="outcome.Id"><div class="sc-progress-section"><strong>@outcome.Title</strong><span class="sc-chip">Reported @outcome.State</span></div>
+                                <time datetime="@outcome.AtUtc.ToString("o")">@outcome.AtUtc.ToLocalTime().ToString("MMM d, h:mm tt")</time>
+                                @if (!string.IsNullOrEmpty(outcome.Summary)) { <p>@outcome.Summary</p> }
+                                @if (outcome.Url is { } url) { <a href="@url" target="_blank" rel="noopener noreferrer">Open recorded page on @outcome.Site</a> }
+                                <details><summary>How this connects to the goal</summary>
+                                    @if (outcome.Contribution is { Length: > 0 } contribution)
+                                    { <p class="sc-muted">A daily report explicitly associates this result with the following contribution. This does not establish that this result caused a measured change.</p><p class="sc-observe-prose">@contribution</p> }
+                                    else { <p>Recorded for this goal; no contribution link was found in the latest 30 daily reports.</p> }
+                                    @if (outcome.Evidence is { Length: > 0 } evidence) { <p class="sc-muted">Recorded evidence reference: @evidence</p> }
+                                </details>
+                            </li>
+                        }
+                    </ol>
+                </section>
+            }
+            <div class="sc-row">@if (data.ResultOffset > 0) { <button type="button" class="sc-btn" @onclick="PreviousResults">Newer outcomes</button> } @if (data.MoreResults) { <button type="button" class="sc-btn" @onclick="NextResults">Earlier outcomes</button> }</div>
+        </section>
+        <details class="sc-card"><summary>Website activity · @data.ActivityLoaded records</summary><p class="sc-muted">Website links referenced in saved tool steps, including observations and failures. A reference is not proof that a page was visited or an action succeeded. Showing @data.ActivityLoaded of @data.ActivityTotal tool records.</p>
+            @if (data.Activity.Count == 0) { <p>No public website references in this page of activity.</p> }
+            <ol class="sc-activity-trail">@foreach (var activity in data.Activity) { <li @key="activity.Key"><span class="sc-chip">@activity.Kind</span><a href="@activity.Url" target="_blank" rel="noopener noreferrer">@activity.Site</a><span class="sc-muted">Attempt @activity.Attempt · @activity.AtUtc.ToLocalTime().ToString("MMM d, h:mm tt")</span></li> }</ol>
+            <div class="sc-row">@if (data.ActivityOffset > 0) { <button type="button" class="sc-btn" @onclick="PreviousActivity">Newer activity</button> } @if (data.MoreActivity) { <button type="button" class="sc-btn" @onclick="NextActivity">Earlier activity</button> }</div>
+        </details>
+    }
+    else if (!_loading && _error is null) { <div class="sc-empty"><h2>Goal not found</h2><p>This goal is unavailable in the current profile.</p></div> }
+</section>
+@code {
+    [Parameter, EditorRequired] public Guid GoalId { get; set; }
+    [Parameter, EditorRequired] public ICodingGoalProgressReader Reader { get; set; } = null!;
+    [Parameter] public Func<string, CancellationToken, Task<string?>>? ReadConversationTitle { get; set; }
+    private GoalProgressData? _data;
+    private Guid? _applied;
+    private ICodingGoalProgressReader? _appliedReader;
+    private CancellationTokenSource? _request;
+    private int _generation, _resultOffset, _activityOffset;
+    private bool _loading, _disposed;
+    private string? _error;
+    private string _displayTitle = "Ongoing work";
+    protected override async Task OnParametersSetAsync()
+    {
+        if (_applied == GoalId && ReferenceEquals(_appliedReader, Reader)) return;
+        _applied = GoalId; _appliedReader = Reader; _data = null; _resultOffset = _activityOffset = 0;
+        await Load();
+    }
+    private Task Refresh() => Load();
+    private Task NextResults() { _resultOffset += 50; return Load(); }
+    private Task PreviousResults() { _resultOffset = Math.Max(0, _resultOffset - 50); return Load(); }
+    private Task NextActivity() { _activityOffset += 100; return Load(); }
+    private Task PreviousActivity() { _activityOffset = Math.Max(0, _activityOffset - 100); return Load(); }
+    private async Task Load()
+    {
+        if (_disposed) return;
+        _request?.Cancel();
+        using var request = new CancellationTokenSource(); _request = request;
+        var generation = ++_generation; var goalId = GoalId; var reader = Reader; var results = _resultOffset; var activity = _activityOffset;
+        _loading = true; _error = null;
+        try
+        {
+            var data = await Task.Run(() => reader.ReadAsync(goalId, results, activity, request.Token), request.Token);
+            if (data is not null && data.GoalId != goalId) throw new InvalidDataException("The returned progress belongs to another goal.");
+            string? title = null;
+            if (data is not null && ReadConversationTitle is { } readTitle)
+            {
+                try { title = await Task.Run(() => readTitle(data.ConversationId, request.Token), request.Token); }
+                catch (OperationCanceledException) when (request.IsCancellationRequested) { throw; }
+                catch { /* Optional display metadata cannot hide valid progress or errors. */ }
+            }
+            if (_disposed || generation != _generation) return;
+            _data = data;
+            _displayTitle = GoalDisplayText.Title(title, data?.Objective);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+        catch (Exception) { if (!_disposed && generation == _generation) { _data = null; _error = "Progress could not be loaded. Reopen this goal to try again."; } }
+        finally { if (!_disposed && generation == _generation) { _loading = false; _request = null; } }
+    }
+    public void Dispose() { _disposed = true; ++_generation; _request?.Cancel(); }
+}

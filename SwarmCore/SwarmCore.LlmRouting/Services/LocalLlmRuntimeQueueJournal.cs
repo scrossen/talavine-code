@@ -28,10 +28,22 @@ internal sealed class LocalLlmRuntimeQueueJournal
         // GUI, terminal and helper hosts can have different OS sessions and TMPDIRs.
         // Their physical inference device is shared, so the new gate and election
         // use the OS user's stable data directory without either launch namespace.
-        _directory = Path.Combine(directory ?? Path.Combine(Environment.GetFolderPath(
-                Environment.SpecialFolder.LocalApplicationData), "SwarmCore", "local-runtime-queue"),
+        _directory = Path.Combine(directory ?? Path.Combine(ResolveUserDataRoot(
+                OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst(),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)), "SwarmCore", "local-runtime-queue"),
             digest);
         _now = now ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    internal static string ResolveUserDataRoot(bool appleDesktop, string home, string localApplicationData)
+    {
+        // Mac Catalyst maps LocalApplicationData to Documents; desktop .NET maps it
+        // to Application Support. Both hosts must elect from the same physical queue.
+        var root = appleDesktop ? home : localApplicationData;
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathFullyQualified(root))
+            throw new InvalidOperationException("The OS user data directory is unavailable for shared local AI scheduling.");
+        return appleDesktop ? Path.Combine(root, "Library", "Application Support") : root;
     }
 
     public Entry Begin(LocalLlmRuntimeRequest request) => new(this, request, LocalLlmRuntimeOwnerScope.Current);
@@ -43,10 +55,11 @@ internal sealed class LocalLlmRuntimeQueueJournal
         try
         {
             if (!Directory.Exists(_directory)) return new(items, items.Count > 0);
-            // Bounded diagnostics: never enumerate an unbounded abandoned registry.
-            foreach (var file in Directory.EnumerateFiles(_directory, "*.json").Take(257))
+            // This snapshot drives scheduling as well as diagnostics. A display cutoff
+            // here makes a busy but valid queue partial and prevents any waiter winning.
+            // Visit all entries; reap abandoned writers and validate each bounded record.
+            foreach (var file in Directory.EnumerateFiles(_directory, "*.json"))
             {
-                if (items.Count == 256) { partial = true; break; }
                 try
                 {
                     if (new FileInfo(file).Length > 16384) { partial = true; continue; }

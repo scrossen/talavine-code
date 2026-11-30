@@ -31,6 +31,14 @@ public sealed record ComputerObservation(string SessionId, string SurfaceId, str
 }
 public sealed record ComputerActionBatch(string SessionId, string SurfaceId, string ObservationId,
     IReadOnlyList<ComputerAction> Actions);
+/// <summary>
+/// Exact progress of one action whose input a surface was posting when it failed: exactly <paramref name="Posted"/> of
+/// <paramref name="Total"/> <paramref name="Unit"/> (<c>characters</c> for <c>type</c>, <c>keys</c> for <c>keypress</c>,
+/// <c>events</c> for pointer actions) reached the surface before the failure, as the prefix of the action's nominal event
+/// sequence; no post was in flight; afterwards the host only released the mouse button or keys that input still held (a drag's button at the last point it reached, a keypress's pressed keys in reverse order) and posted nothing else. A surface asserts it only on
+/// those terms.
+/// </summary>
+public sealed record ComputerActionProgress(string Type, int Posted, int Total, string Unit);
 public sealed record ComputerActionResult(bool Succeeded, int CompletedActions, ComputerObservation? Observation,
     string? Error = null) : SwarmCore.Abstractions.LlmRouting.IToolResultImages, SwarmCore.Abstractions.Context.IContextPackEvidence,
     SwarmCore.Abstractions.Tools.IToolDispatchEvidence
@@ -38,6 +46,12 @@ public sealed record ComputerActionResult(bool Succeeded, int CompletedActions, 
     public string Mode { get; init; } = "browser";
     public string? BeforeObservationId { get; init; }
     public bool OutcomeUncertain { get; init; }
+    /// <summary>
+    /// Present only when the surface asserts exact partial progress of the action that did not complete (the action at
+    /// index <see cref="CompletedActions"/> of the batch); omitted from the serialized envelope when null, like every
+    /// other null member. The Mac desktop session sets it from the driver's accounting; Windows and the browser never do.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ComputerActionProgress? PartialAction { get; init; }
     [JsonIgnore] public bool NoPhysicalAction { get; init; }
     IReadOnlyList<SwarmCore.Abstractions.LlmRouting.ImagePart> SwarmCore.Abstractions.LlmRouting.IToolResultImages.Images
         => Observation is SwarmCore.Abstractions.LlmRouting.IToolResultImages images ? images.Images : [];

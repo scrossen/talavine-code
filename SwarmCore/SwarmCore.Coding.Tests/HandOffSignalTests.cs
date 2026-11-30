@@ -15,7 +15,7 @@ namespace SwarmCore.Coding.Tests;
 /// The hand-off decides from typed signals first: the decline tool, the provider's failure
 /// category, a stuck loop, and lane cooldowns. Prose heuristics are only the fallback.
 /// </summary>
-public sealed class HandOffSignalTests
+public sealed partial class HandOffSignalTests
 {
     private sealed class ScriptedRunner(Queue<Func<AgentTurnRequest, IEnumerable<TurnEvent>>> script, List<AgentTurnRequest> seen) : IAgentTurnRunner
     {
@@ -86,6 +86,82 @@ public sealed class HandOffSignalTests
     }
 
     private static CodingTurnRequest Request(string? lane = null) => new() { ConversationId = "c", UserMessage = "add a feature", LaneName = lane };
+
+    [Fact]
+    public async Task Saved_edit_survives_an_endpoint_outage_when_only_verification_remains()
+    {
+        var h = Build([
+            _ => [
+                new ToolCallCompleted("t1", "edit", "code.edit_file", "saved", false, TimeSpan.Zero),
+                new TurnErrored("t1", "HTTP 503 Service Unavailable"),
+            ],
+            _ => [
+                new ToolCallCompleted("t2", "read", "fs.read_file", "verified the saved edit", false, TimeSpan.Zero),
+                new TurnCompleted("t2", "Verified the requested edit.", TimeSpan.Zero),
+            ],
+        ]);
+        var events = await Collect(h.Orchestrator, Request() with { RequireWorkspaceChange = true });
+        Assert.Equal(2, h.Seen.Count);
+        Assert.True(h.Seen[1].IsContinuation);
+        Assert.Equal(h.Seen[0].WorkspaceRoot, h.Seen[1].WorkspaceRoot);
+        Assert.Equal(LaneOutcomeKind.RouteUnavailable, Assert.Single(events.OfType<CodingLaneHandOff>()).Outcome);
+        Assert.Single(events.OfType<CodingAcceptanceEvaluated>());
+        Assert.DoesNotContain(events.OfType<CodingLaneNotice>(), notice => notice.Message.Contains("apply the edit"));
+    }
+
+    [Theory]
+    [InlineData(TurnErrorKind.CompletionValidation)]
+    [InlineData(TurnErrorKind.RecoveryUnavailable)]
+    public async Task Host_verification_or_claim_failure_after_an_edit_cannot_replay_work(TurnErrorKind kind)
+    {
+        var failure = new TurnErrored("t1", "Could not save the final result: connection refused.") { ErrorKind = kind };
+        var h = Build([_ => [
+            new ToolCallCompleted("t1", "edit", "code.edit_file", "saved", false, TimeSpan.Zero), failure,
+        ]]);
+        var events = await Collect(h.Orchestrator, Request());
+        Assert.Single(h.Seen);
+        Assert.Same(failure, Assert.Single(events.OfType<TurnErrored>()));
+        Assert.Empty(events.OfType<CodingLaneHandOff>());
+        Assert.Empty(events.OfType<CodingAcceptanceEvaluated>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rejected_or_unacknowledged_decline_tool_is_not_a_model_refusal(bool receiptArrives)
+    {
+        var denied = new List<TurnEvent> {
+            new ToolCallStarted("t1", "decline", HarnessDeclineTool.ToolId, new JsonObject { ["scope"] = "all" }),
+        };
+        if (receiptArrives)
+            denied.Add(new ToolCallCompleted("t1", "decline", HarnessDeclineTool.ToolId,
+                "Permission denied by user for tool 'harness.decline'.", true, TimeSpan.Zero) { WasDispatched = false });
+        denied.Add(new TurnCompleted("t1", "The file remains unchanged.", TimeSpan.Zero));
+        var h = Build([_ => denied]);
+        var events = await Collect(h.Orchestrator, Request());
+        Assert.Single(h.Seen);
+        Assert.Empty(h.Rewriter.Calls);
+        Assert.Empty(events.OfType<CodingLaneHandOff>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_between_attempts_prevents_entry_into_the_next_provider(bool afterSelection)
+    {
+        var h = Build([_ => [new TurnErrored("t1", "HTTP 503 Service Unavailable")]]);
+        using var stop = new CancellationTokenSource();
+        var events = new List<TurnEvent>();
+        await foreach (var evt in h.Orchestrator.RunAsync(Request(), stop.Token))
+        {
+            events.Add(evt);
+            if (afterSelection ? evt is CodingLaneSelected { Attempt: 2 } : evt is CodingLaneHandOff)
+                stop.Cancel();
+        }
+        Assert.True(stop.IsCancellationRequested);
+        Assert.Single(h.Seen);
+        Assert.Empty(events.OfType<CodingAcceptanceEvaluated>());
+    }
 
     [Fact]
     public async Task Requested_file_edit_is_not_completed_by_prose_only()

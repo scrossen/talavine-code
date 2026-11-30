@@ -2,6 +2,13 @@
 window.swarmcode = window.swarmcode || {};
 
 (function (sc) {
+    sc.previewPoint = function (image, clientX, clientY) {
+        if (!image || !image.isConnected) return [];
+        const bounds = image.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return [];
+        return [(clientX - bounds.left) / bounds.width, (clientY - bounds.top) / bounds.height];
+    };
+
     // The resolved theme is always on the root: the shared chat cards switch their fixed
     // accent colors on data-theme, so "system" follows the OS preference live.
     var systemDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -32,6 +39,7 @@ window.swarmcode = window.swarmcode || {};
     sc.registerShortcuts = function (dotnetRef) {
         sc.unregisterShortcuts();
         shortcutHandler = function (e) {
+            if (e.target?.closest?.("[data-preview-input], [data-task-terminal-input]")) return;
             if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
             var action = null;
             if (e.key === "n" || e.key === "N") action = "new-session";
@@ -80,6 +88,14 @@ window.swarmcode = window.swarmcode || {};
 
     sc.openDialog = element => { if (element && !element.open) element.showModal(); };
     sc.closeDialog = element => element?.close();
+    sc.closeDetails = element => { if (element) element.open = false; };
+    // Overflow menus are <details>: a click elsewhere or Escape folds them, like a native menu.
+    document.addEventListener("click", event => {
+        document.querySelectorAll("details.sess-menu[open]").forEach(menu => { if (!menu.contains(event.target)) menu.open = false; });
+    });
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape") document.querySelectorAll("details.sess-menu[open]").forEach(menu => { menu.open = false; });
+    });
     sc.pickFiles = id => document.getElementById(id)?.click();
     sc.attachFiles = function (element, inputId, reference) {
         sc.detachFiles(element);

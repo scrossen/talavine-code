@@ -91,19 +91,34 @@ public static class AgentWorktrees
             if (i > 50) throw new InvalidOperationException("Could not find a free folder for the agent's worktree.");
             path = System.IO.Path.Combine(parent, $"{safeName}-{i}");
         }
-        Directory.CreateDirectory(parent);
-
-        var (addExit, addOut, addErr) = await GitProcess.RunAsync(repository, ["worktree", "add", "-b", branch, path, baseCommit], Timeout, ct).ConfigureAwait(false);
-        if (addExit != 0)
-            throw new InvalidOperationException("git could not create the agent's worktree: " + GitProcess.ErrorText(addExit, addOut, addErr));
         var relative = GitProcess.FirstLine(prefix).Trim('/', '\\');
-        var working = relative.Length == 0 ? path : System.IO.Path.GetFullPath(System.IO.Path.Combine(path, relative));
-        if (!Directory.Exists(working)) working = path;
-        return new AgentWorktree
+        var working = System.IO.Path.GetFullPath(relative.Length == 0 ? "." : relative, path);
+        var planned = new AgentWorktree
         {
             Path = path, WorkingRoot = working, Branch = branch, RepositoryRoot = repository, BaseCommit = baseCommit,
             HasUncommittedChanges = false, CommitsAhead = 0,
         };
+        await AddAsync(planned, ct).ConfigureAwait(false);
+        return Directory.Exists(working) ? planned : planned with { WorkingRoot = path };
+    }
+
+    internal static AgentWorktree PlanTask(string repository, string worktreesRoot, string id, string branch, string commit, string relativeFolder)
+    {
+        // The catalog has the repository identity. Keep the checkout path short for Git for Windows.
+        var path = System.IO.Path.Combine(System.IO.Path.GetFullPath(worktreesRoot), "task-" + SafeSegment(id));
+        return new()
+        {
+            Path = path, WorkingRoot = System.IO.Path.GetFullPath(relativeFolder.Length == 0 ? "." : relativeFolder, path),
+            Branch = branch, RepositoryRoot = repository, BaseCommit = commit,
+        };
+    }
+
+    internal static async Task AddAsync(AgentWorktree planned, CancellationToken ct)
+    {
+        Directory.CreateDirectory(System.IO.Path.GetDirectoryName(planned.Path)!);
+        var (exit, stdout, stderr) = await GitProcess.RunAsync(planned.RepositoryRoot,
+            ["worktree", "add", "-b", planned.Branch, planned.Path, planned.BaseCommit], Timeout, ct).ConfigureAwait(false);
+        if (exit != 0) throw new InvalidOperationException("Git could not create the worktree: " + GitProcess.ErrorText(exit, stdout, stderr));
     }
 
     public static async Task<AgentWorktreeStatus> InspectAsync(AgentWorktree worktree, CancellationToken ct = default)
@@ -128,7 +143,7 @@ public static class AgentWorktrees
     }
 
     /// <summary>Removes the worktree and its branch only when nothing would be lost; otherwise keeps both and says why.</summary>
-    public static async Task<AgentWorktreeCleanup> TryRemoveAsync(AgentWorktree worktree, CancellationToken ct = default)
+    public static async Task<AgentWorktreeCleanup> TryRemoveAsync(AgentWorktree worktree, CancellationToken ct = default, bool pruneMissing = true)
     {
         var status = await InspectAsync(worktree, ct).ConfigureAwait(false);
         var where = $"{worktree.Path} (branch {worktree.Branch})";
@@ -143,9 +158,16 @@ public static class AgentWorktrees
 
         if (status.Exists)
         {
+            try
+            {
+                if (await GitWorktreeSafety.CleanupBlockerAsync(worktree.Path, ct).ConfigureAwait(false) is { } blocker)
+                    return new(false, $"{blocker} {where}");
+            }
+            catch (InvalidOperationException ex) { return new(false, $"Kept the worktree {where}: {ex.Message}"); }
             var (exit, stdout, stderr) = await GitProcess.RunAsync(worktree.RepositoryRoot, ["worktree", "remove", worktree.Path], Timeout, ct).ConfigureAwait(false);
             if (exit != 0) return new(false, $"Kept the agent's worktree {where}: " + GitProcess.ErrorText(exit, stdout, stderr));
         }
+        else if (!pruneMissing) return new(false, "The checkout is missing. Its branch and registration were kept.");
         else await GitProcess.RunAsync(worktree.RepositoryRoot, ["worktree", "prune"], Timeout, ct).ConfigureAwait(false);
 
         var (branchExit, branchOut, branchErr) = await GitProcess.RunAsync(worktree.RepositoryRoot, ["branch", "-d", worktree.Branch], Timeout, ct).ConfigureAwait(false);

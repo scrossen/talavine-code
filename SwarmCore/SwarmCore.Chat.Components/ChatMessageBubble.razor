@@ -19,7 +19,11 @@
     {
         @if (!string.IsNullOrEmpty(Markdown))
         {
-            <div class="chat-msg__text">@Markdown</div>
+            @if (_previewUserRequest)
+            {
+                <button type="button" class="chat-msg__request-toggle" aria-expanded="@(_requestExpanded ? "true" : "false")" aria-controls="@_requestBodyId" @onclick="ToggleRequest">@(_requestExpanded ? "Show less" : "Show full request")</button>
+            }
+            <div class="chat-msg__text" id="@(_previewUserRequest ? _requestBodyId : null)">@(_previewUserRequest && !_requestExpanded ? _requestPreview : Markdown)</div>
         }
     }
     else
@@ -91,6 +95,24 @@
     [Parameter(CaptureUnmatchedValues = true)] public IReadOnlyDictionary<string, object>? AdditionalAttributes { get; set; }
 
     private bool IsUser => string.Equals(Role, "user", StringComparison.OrdinalIgnoreCase);
+    private readonly string _requestBodyId = "chat-request-" + Guid.NewGuid().ToString("N");
+    private bool _previewUserRequest, _requestExpanded;
+    private string? _requestValue;
+    private string _requestPreview = "";
+    protected override void OnParametersSet()
+    {
+        // Continuations already have a caller-owned disclosure; custom bodies own
+        // their own presentation. Never collapse an assistant answer or an error.
+        var preview = IsUser && !IsContinuation && Body is null && ChatUserRequestPresentation.NeedsPreview(Markdown);
+        if (preview != _previewUserRequest || !string.Equals(_requestValue, Markdown, StringComparison.Ordinal))
+        {
+            _requestExpanded = false;
+            _requestPreview = preview ? ChatUserRequestPresentation.Preview(Markdown!) : "";
+        }
+        _requestValue = Markdown;
+        _previewUserRequest = preview;
+    }
+    private void ToggleRequest() => _requestExpanded = !_requestExpanded;
     private string RootClass =>
         "chat-msg chat-msg--" + (IsUser ? "user" : "assistant")
         + (IsStreaming ? " chat-msg--streaming" : "")

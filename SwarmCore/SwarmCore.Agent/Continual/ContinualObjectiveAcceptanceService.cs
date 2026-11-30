@@ -7,6 +7,8 @@ namespace SwarmCore.Agent.Continual;
 public interface IContinualObjectiveAcceptanceService
 {
     bool RequiresRetainedVerificationCandidate => false;
+    /// <summary>Retain an exact execution/output checkpoint across audit-only claims without opting into a host's separate audit-ledger protocol.</summary>
+    bool RequiresExecutionCheckpoint => RequiresRetainedVerificationCandidate;
     Task<ContinualAcceptanceVerdict> EvaluateAsync(
         ContinualAcceptanceRequest request,
         CancellationToken ct = default);
@@ -173,16 +175,19 @@ public sealed partial class ContinualObjectiveAcceptanceService : IContinualObje
         try
         {
             var function = _routeAuthority?.IndependentAuditFunctionType ?? FunctionTypes.AgentChat;
-            var legacyRequestControl = new LlmRequestControl { MaxPhysicalRequests = 1, CancellationToken = ct };
-            var legacyPhysicalBudget = legacyRequestControl.PhysicalRequestBudget!;
+            var useInvocationBudget = _routeAuthority is null && ContinualAcceptanceRoutePolicy.UsesProviderInvocationBudget(request);
+            var legacyRequestControl = new LlmRequestControl { MaxPhysicalRequests = useInvocationBudget ? null : 1,
+                MaxProviderInvocations = useInvocationBudget ? 1 : null, CancellationToken = ct };
+            var legacyPhysicalBudget = legacyRequestControl.PhysicalRequestBudget;
+            var legacyInvocationBudget = legacyRequestControl.ProviderInvocationBudget;
             LlmRouterOptions CreateLegacyOptions() => new()
                 {
                     SourceType = "continual-objective-delivery-audit",
                     SourceId = request.ObjectiveId.ToString("N"),
                     OverrideProvider = request.RequireExactRoute ? request.Provider : null,
                     OverrideModel = request.RequireExactRoute ? request.Model : null,
-                    OverrideProvenance = request.RequireExactRoute ? LlmOverrideProvenance.Policy : LlmOverrideProvenance.Unspecified,
-                    DisableFallback = request.RequireExactRoute,
+                    OverrideProvenance = request.RequireExactRoute ? request.ExactRouteProvenance : LlmOverrideProvenance.Unspecified,
+                    DisableFallback = request.RequireExactRoute || useInvocationBudget,
                     // Hidden reasoning must finish before the visible verdict can be judged.
                     SuppressOutputTokenLimit = true,
                     // The router's typed boundary and the verdict switch below
@@ -190,6 +195,8 @@ public sealed partial class ContinualObjectiveAcceptanceService : IContinualObje
                     // schema support (a subscription CLI) can still audit.
                     AllowTextJsonContractRepair = true,
                     ForceJson = true,
+                    SuppressStructuredOutputRetry = useInvocationBudget,
+                    SuppressFallbackOnResponseContentValidationFailure = useInvocationBudget,
                     Temperature = 0f,
                     Interactivity = LlmInteractivity.Background,
                     RequestCancellationToken = ct,
@@ -201,9 +208,12 @@ public sealed partial class ContinualObjectiveAcceptanceService : IContinualObje
             if (_routeAuthority is not null)
                 options = await _routeAuthority.AuthorizeAsync(request, function, prompt, options, ct);
             ContinualAcceptanceRoutePolicy.RequireExactPin(request, options);
-            if (options.RequestControl?.MaxPhysicalRequests != 1
-                || !ReferenceEquals(options.RequestControl.PhysicalRequestBudget, legacyPhysicalBudget))
-                throw new UnauthorizedAccessException("The independent audit physical request budget changed before inference.");
+            if (useInvocationBudget
+                ? options.RequestControl?.MaxProviderInvocations != 1 || options.RequestControl.MaxPhysicalRequests is not null
+                    || !ReferenceEquals(options.RequestControl.ProviderInvocationBudget, legacyInvocationBudget)
+                : options.RequestControl?.MaxPhysicalRequests != 1
+                    || !ReferenceEquals(options.RequestControl.PhysicalRequestBudget, legacyPhysicalBudget))
+                throw new UnauthorizedAccessException("The independent audit request budget changed before inference.");
             ContinualDeliveryAudit? envelope;
             try
             {
@@ -211,15 +221,17 @@ public sealed partial class ContinualObjectiveAcceptanceService : IContinualObje
             }
             catch (LlmRouteTemporarilyUnavailableException)
                 when (!request.RequireExactRoute && _routeAuthority is null
-                    && !string.IsNullOrWhiteSpace(request.Provider) && !string.IsNullOrWhiteSpace(request.Model))
+                    && (!useInvocationBudget || legacyInvocationBudget!.ConsumedInvocations == 0)
+                    && ContinualAcceptanceRoutePolicy.TryResolveExecutionFallback(request, out _))
             {
                 // Ordinary legacy auditing may use its existing objective route
                 // when no automatic auditor is available. Host-controlled or
                 // exact-route auditing never reaches this fallback; the durable
                 // ledger path above owns its separate physical-call allowance.
                 var fallback = CreateLegacyOptions();
-                fallback.OverrideProvider = request.Provider;
-                fallback.OverrideModel = request.Model;
+                _ = ContinualAcceptanceRoutePolicy.TryResolveExecutionFallback(request, out var route);
+                fallback.OverrideProvider = route!.Provider;
+                fallback.OverrideModel = route.Model;
                 fallback.OverrideProvenance = LlmOverrideProvenance.User;
                 fallback.DisableFallback = true;
                 envelope = await _router.GenerateResponseAsync<ContinualDeliveryAudit>(function, prompt, fallback);
@@ -496,7 +508,7 @@ public sealed partial class ContinualObjectiveAcceptanceService : IContinualObje
             SourceId = request.ObjectiveId.ToString("N"),
             OverrideProvider = request.RequireExactRoute ? request.Provider : null,
             OverrideModel = request.RequireExactRoute ? request.Model : null,
-            OverrideProvenance = request.RequireExactRoute ? LlmOverrideProvenance.Policy : LlmOverrideProvenance.Unspecified,
+            OverrideProvenance = request.RequireExactRoute ? request.ExactRouteProvenance : LlmOverrideProvenance.Unspecified,
             DisableFallback = request.RequireExactRoute,
             SuppressOutputTokenLimit = true,
             ForceJson = true,

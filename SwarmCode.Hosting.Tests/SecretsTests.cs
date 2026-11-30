@@ -125,6 +125,30 @@ public class VaultKeyProviderTests : TempDirTest
     }
 
     [Fact]
+    public async Task Key_configuration_check_leaves_legacy_bytes_and_vault_usage_unchanged()
+    {
+        var legacy = new SettingsApiKeyProvider(new JsonLlmSettingsProvider(Paths));
+        await legacy.SetApiKeyAsync("Claude", "synthetic-legacy-key");
+        var originalJson = await File.ReadAllTextAsync(Paths.SettingsPath);
+        var vault = Vault();
+        var vaultKeys = new VaultApiKeyProvider(vault);
+        await vaultKeys.SetApiKeyAsync("OpenAI", "synthetic-vault-key");
+        var name = VaultApiKeyProvider.VaultName("OpenAI");
+        var originalEntry = await vault.GetEntryAsync(name);
+        var provider = new SwarmCodeApiKeyProvider(vaultKeys, legacy, new LlmProvidersOptions());
+
+        Assert.True(await provider.HasConfiguredApiKeyAsync("ANTHROPIC"));
+        Assert.True(await provider.HasConfiguredApiKeyAsync("OpenAI"));
+        Assert.Equal(originalEntry, await vault.GetEntryAsync(name));
+        Assert.False(await vaultKeys.HasApiKeyAsync("Claude"));
+        Assert.Equal(originalJson, await File.ReadAllTextAsync(Paths.SettingsPath));
+
+        Assert.Equal("synthetic-legacy-key", await provider.GetApiKeyAsync("Claude"));
+        Assert.True(await vaultKeys.HasApiKeyAsync("Claude"));
+        Assert.Null(await legacy.GetApiKeyAsync("Claude"));
+    }
+
+    [Fact]
     public async Task SetApiKey_GoesToVault_NotJson()
     {
         var legacy = new SettingsApiKeyProvider(new JsonLlmSettingsProvider(Paths));

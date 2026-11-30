@@ -1,11 +1,10 @@
 using System.Net;
-using System.Net.Sockets;
 using SwarmCore.Agent.Marketing;
 
 namespace SwarmCore.Services.Http;
 
 /// <summary>Credential-free, bounded public business-page transport. DNS is checked at connection time.</summary>
-public sealed class PublicBusinessPageClient : IDisposable
+public sealed partial class PublicBusinessPageClient : IDisposable
 {
     private readonly HttpClient _http;
     public PublicBusinessPageClient()
@@ -14,18 +13,19 @@ public sealed class PublicBusinessPageClient : IDisposable
         {
             AllowAutoRedirect = false, UseCookies = false, UseProxy = false,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-            ConnectCallback = ConnectPublicAsync,
+            ConnectCallback = PublicAddressGuard.ConnectPublicAsync,
         }) { Timeout = TimeSpan.FromSeconds(20) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("Talavine-BusinessResearch/1.0");
     }
     internal PublicBusinessPageClient(HttpMessageHandler handler) => _http = new HttpClient(handler);
 
-    public async Task<(string Url, string Html)> GetHtmlAsync(string url, CancellationToken ct)
+    public async Task<(string Url, string Html)> GetHtmlAsync(string url, CancellationToken ct, bool httpsOnly = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         ct = timeout.Token;
         if (!LeadResearchUrlPolicy.TryGetBusinessUri(url, out var uri)) throw new HttpRequestException("Unsupported business URL.");
+        if (httpsOnly && uri!.Scheme != "https") throw new HttpRequestException("Use an HTTPS business page.");
         var domain = LeadResearchUrlPolicy.Domain(uri!);
         for (var redirect = 0; redirect <= 3; redirect++)
         {
@@ -36,6 +36,7 @@ public sealed class PublicBusinessPageClient : IDisposable
                 var target = response.Headers.Location;
                 if (target is null || !Uri.TryCreate(uri, target, out var next)
                     || !LeadResearchUrlPolicy.TryGetBusinessUri(next.AbsoluteUri, out next)
+                    || httpsOnly && next!.Scheme != "https"
                     || LeadResearchUrlPolicy.Domain(next!) != domain)
                     throw new HttpRequestException("Cross-business or unsupported redirect.");
                 uri = next; continue;
@@ -49,22 +50,6 @@ public sealed class PublicBusinessPageClient : IDisposable
         throw new HttpRequestException("Too many redirects.");
     }
 
-    private static async ValueTask<Stream> ConnectPublicAsync(SocketsHttpConnectionContext context, CancellationToken ct)
-    {
-        var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, ct).ConfigureAwait(false);
-        if (addresses.Length == 0 || addresses.Any(IsBlocked)) throw new HttpRequestException("Non-public address.");
-        foreach (var address in addresses)
-        {
-            var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-            try
-            {
-                await socket.ConnectAsync(new IPEndPoint(address, context.DnsEndPoint.Port), ct).ConfigureAwait(false);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch { socket.Dispose(); if (ct.IsCancellationRequested) throw; }
-        }
-        throw new HttpRequestException("Business site unavailable.");
-    }
     internal static bool IsBlocked(IPAddress address) => PublicAddressGuard.IsNonPublic(address);
     public void Dispose() => _http.Dispose();
 }

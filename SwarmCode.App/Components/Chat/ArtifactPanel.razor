@@ -1,4 +1,5 @@
 @using SwarmCore.Coding.Files
+@using SwarmCore.Coding.Ide
 @implements IDisposable
 @inject IJSRuntime JS
 
@@ -25,12 +26,12 @@
             }
         }
     </div>
-    @if (_browse)
+    @if (_browse && RepositoryRoot is { } root)
     {
         <div class="sess-artifacts__browser">
             <div class="sess-artifacts__folder">
                 <button type="button" class="sess-btn" @onclick="ParentAsync">↑</button>
-                <span title="@_directory">@System.IO.Path.GetRelativePath(RepositoryRoot, _directory)</span>
+                <span title="@_directory">@System.IO.Path.GetRelativePath(root, _directory)</span>
             </div>
             @foreach (var item in _files)
             {
@@ -72,8 +73,9 @@
 </aside>
 
 @code {
-    [Parameter, EditorRequired] public string RepositoryRoot { get; set; } = "";
+    [Parameter, EditorRequired] public string? RepositoryRoot { get; set; }
     [Parameter] public string? FilePath { get; set; }
+    [Parameter] public Func<CancellationToken, Task>? ValidateWorkspace { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
     private CodingFilePreview? _preview;
     private IReadOnlyList<CodingFileItem> _files = [];
@@ -98,11 +100,29 @@
         }
     }
 
+    protected override async Task OnInitializedAsync()
+    {
+        _directory = RepositoryRoot ?? "";
+        if (FilePath is not null) return;
+        var token = _lifetime.Token;
+        try { await Task.Run(() => RequireWorkspaceRootAsync(token), token); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
     protected override async Task OnParametersSetAsync()
     {
-        if (_directory.Length == 0) _directory = RepositoryRoot;
         if (FilePath is not null && FilePath != _seenPath) { _seenPath = FilePath; _path = FilePath; await OpenPathAsync(); }
     }
+
+    private async Task<string> RequireWorkspaceRootAsync(CancellationToken ct)
+    {
+        var root = RepositoryRoot;
+        if (root is null || !Directory.Exists(root)) throw new DirectoryNotFoundException("The session's working folder is unavailable.");
+        if (ValidateWorkspace is { } validate) await validate(ct).ConfigureAwait(false);
+        return root;
+    }
+
     private async Task OpenPathAsync()
     {
         if (string.IsNullOrWhiteSpace(_path)) { _error = "Enter a file path or choose Open file."; return; }
@@ -110,9 +130,17 @@
         _loading = true; _error = null; _source = false;
         try
         {
-            var fullPath = System.IO.Path.GetFullPath(_path.Trim(), RepositoryRoot);
-            var preview = await Task.Run(() => CodingFilePreviews.ReadAsync(fullPath, _lifetime.Token), _lifetime.Token);
-            if (generation == _generation) { _preview = preview; _path = fullPath; }
+            var path = _path.Trim();
+            var token = _lifetime.Token;
+            var preview = await Task.Run(async () =>
+            {
+                var root = await RequireWorkspaceRootAsync(token).ConfigureAwait(false);
+                var fullPath = System.IO.Path.GetFullPath(path, root);
+                if (!System.IO.Path.IsPathFullyQualified(path) && !EditorPathPolicy.IsUnder(fullPath, root))
+                    throw new IOException("Enter a path inside the working folder or choose Open file.");
+                return await CodingFilePreviews.ReadAsync(fullPath, token).ConfigureAwait(false);
+            }, token);
+            if (generation == _generation) { _preview = preview; _path = preview.Path; }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) { if (generation == _generation) { _error = ex.Message; _preview = null; } }
@@ -126,15 +154,33 @@
     }
     private async Task OpenExternalAsync()
     {
-        try { if (_preview is not null && !await DesktopPlatform.OpenFileAsync(_preview.Path)) _error = "No app could open this file."; }
-        catch (Exception ex) { _error = ex.Message; }
+        if (_preview is not { } preview) return;
+        try
+        {
+            var token = _lifetime.Token;
+            await Task.Run(() => RequireWorkspaceRootAsync(token), token);
+            token.ThrowIfCancellationRequested();
+            if (!await DesktopPlatform.OpenFileAsync(preview.Path)) _error = "No app could open this file.";
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _preview = null; _error = ex.Message; }
     }
     private async Task ToggleBrowserAsync() { _browse = !_browse; if (_browse) await ListAsync(); }
     private async Task ListAsync()
     {
-        try { _files = await Task.Run(() => CodingFilePreviews.ListDirectory(_directory), _lifetime.Token); }
+        try
+        {
+            var token = _lifetime.Token;
+            var directory = _directory;
+            _files = await Task.Run(async () =>
+            {
+                await RequireWorkspaceRootAsync(token).ConfigureAwait(false);
+                return CodingFilePreviews.ListDirectory(directory);
+            }, token);
+            _error = null;
+        }
         catch (OperationCanceledException) { }
-        catch (Exception ex) { _error = ex.Message; }
+        catch (Exception ex) { _files = []; _preview = null; _error = ex.Message; }
     }
     private async Task SelectAsync(CodingFileItem item)
     {
@@ -143,7 +189,7 @@
     }
     private async Task ParentAsync()
     {
-        if (string.Equals(System.IO.Path.GetFullPath(_directory).TrimEnd('\\', '/'), System.IO.Path.GetFullPath(RepositoryRoot).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) return;
+        if (RepositoryRoot is null || string.Equals(System.IO.Path.GetFullPath(_directory).TrimEnd('\\', '/'), System.IO.Path.GetFullPath(RepositoryRoot).TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase)) return;
         _directory = System.IO.Path.GetDirectoryName(_directory) ?? RepositoryRoot;
         await ListAsync();
     }

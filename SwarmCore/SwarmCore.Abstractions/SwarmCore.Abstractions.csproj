@@ -11,7 +11,7 @@
 
   <ItemGroup>
     <!-- Minimal dependencies - only what's needed for interfaces -->
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0-rc.2.26504.105" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.0" />
     <PackageReference Include="NCrontab" Version="3.3.3" />
   </ItemGroup>
 
@@ -34,6 +34,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SwarmCode.Hosting.Tests" />
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
       <_Parameter1>SwarmCore.Agent.Tests</_Parameter1>
     </AssemblyAttribute>

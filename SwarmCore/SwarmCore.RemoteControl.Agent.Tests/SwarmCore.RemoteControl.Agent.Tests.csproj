@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SwarmCore.RemoteControl.Agent\SwarmCore.RemoteControl.Agent.csproj" />
+    <ProjectReference Include="..\SwarmCore.RemoteControl.Platform\SwarmCore.RemoteControl.Platform.csproj" />
   </ItemGroup>
 
   <ItemGroup>

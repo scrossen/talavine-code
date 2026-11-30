@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using SwarmCore.Agent.Abstractions;
 using SwarmCore.Agent.Catalog;
+using SwarmCore.Agent.Interactions;
 using SwarmCore.Agent.Runtime;
 
 namespace SwarmCore.Agent.AppControl;
@@ -21,7 +22,7 @@ public sealed class AppControlOptions
     public required Guid GrantId { get; init; }
 
     /// <summary>Authority name recorded on every turn context and receipt.</summary>
-    public string Authority { get; init; } = "local-app-control";
+    public string Authority { get; init; } = AppControlApproval.DefaultAuthority;
 
     /// <summary>Host exclusions beyond the shared rule (code/command execution is never offered).</summary>
     public Func<ToolDescriptor, bool> IsOffered { get; init; } = static _ => true;
@@ -37,6 +38,19 @@ public sealed class AppControlOptions
     /// an outside agent asks "why did X happen" or hands over multi-step work the host's assistant knows how to do.
     /// </summary>
     public Func<string, string?, CancellationToken, Task<string>>? Ask { get; init; }
+
+    /// <summary>
+    /// Optional durable owner approvals for actions that send or delete. With it, such a call becomes one pending
+    /// approval card (an <see cref="InteractionRequestKind.Approval"/> interaction keyed by the operation id) that the
+    /// owner answers in the host; the agent retries with the same operation id. Without it, those calls are refused as before.
+    /// </summary>
+    public IInteractionRequestService? Approvals { get; init; }
+
+    /// <summary>Optional: told once per new approval card, so the host can mirror it (a phone push, a task list).</summary>
+    public Func<AppControlApprovalPending, CancellationToken, Task>? OnApprovalPending { get; init; }
+
+    /// <summary>Optional standing authority the owner granted earlier (a send scope); consulted before a card is raised.</summary>
+    public IConnectedAgentStandingAuthorizer? StandingAuthorizer { get; init; }
 
     /// <summary>Extra guidance appended to the server instructions.</summary>
     public string? Instructions { get; init; }
@@ -97,7 +111,8 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
             total = matches.Count,
             nextSkip = skip + PageSize < matches.Count ? (int?)(skip + PageSize) : null,
             how = "Call one with call_tool using its exact id and an input object that matches inputSchema. "
-                + "Describe the person's actual request in 'request'. Reuse operation_id only to retry the same action.",
+                + "Describe the person's actual request in 'request'. Reuse operation_id only to retry the same action"
+                + (options.Approvals is null ? "." : " or to check on an action that is waiting for the person's approval."),
         }, Json);
     }
 
@@ -105,8 +120,10 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
     {
         id = tool.ToolId,
         description = tool.Description,
+        costClass = tool.Cost.ToString(),
         sideEffect = tool.SideEffect.ToString(),
         readOnly = tool.SideEffect == ToolSideEffect.ReadOnly && tool.ResolveSideEffect is null,
+        needsApproval = tool.SideEffect is ToolSideEffect.ExternalSend or ToolSideEffect.Destructive,
         inputSchema = tool.InputSchema,
     };
 
@@ -120,40 +137,195 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
         if (descriptor is null || !RemoteProfileToolPolicy.IsAvailable(descriptor, RemoteToolReach.LocalAppControl) || !options.IsOffered(descriptor))
             throw new InvalidOperationException($"{options.DisplayName} has no available tool '{toolId}'. Use find_tools to list what exists.");
         // A connected agent acts as the person for reading and local changes. Sending to someone or deleting
-        // keeps the app's own approval: the person confirms it in the app (or the agent prepares a draft).
+        // keeps the person's own approval: a durable card in the app when the host offers one, otherwise a refusal.
         if (descriptor.SideEffect is ToolSideEffect.ExternalSend or ToolSideEffect.Destructive)
-            throw new InvalidOperationException(
-                $"{toolId} sends or deletes, so {options.DisplayName} asks the person to approve it there. Tell the person what is ready to "
-                + $"approve, or prepare it without sending (a draft) if {options.DisplayName} offers that.");
+        {
+            if (options.Approvals is null)
+                throw new InvalidOperationException(
+                    $"{toolId} sends or deletes, so {options.DisplayName} asks the person to approve it there. Tell the person what is ready to "
+                    + $"approve, or prepare it without sending (a draft) if {options.DisplayName} offers that.");
+            return JsonSerializer.Serialize(await GuardedCallAsync(descriptor, input, request.Trim(), operationId ?? Guid.NewGuid(), ct).ConfigureAwait(false), Json);
+        }
         var readOnly = descriptor.SideEffect == ToolSideEffect.ReadOnly && descriptor.ResolveSideEffect is null;
         var invocation = new RemoteProfileInvocation(options.ProfileId, options.GrantId, operationId ?? Guid.NewGuid(), request.Trim(), readOnly)
         {
             Reach = RemoteToolReach.LocalAppControl,
             Authority = options.Authority,
         };
+        return JsonSerializer.Serialize(await RunAsync(descriptor, input, invocation, ct).ConfigureAwait(false), Json);
+    }
+
+    /// <summary>
+    /// A send or deletion: run under standing authority when the owner granted one; otherwise one durable approval
+    /// card per operation id. The same operation id retried returns the card's current state, runs once when approved
+    /// with the identical input, and never runs a changed input under an old approval.
+    /// </summary>
+    private async Task<object> GuardedCallAsync(ToolDescriptor descriptor, JsonObject input, string request, Guid operationId, CancellationToken ct)
+    {
+        var approvals = options.Approvals!;
+        // The person approves input the tool will accept: a shape error is answered now, not after their approval.
+        try { RemoteProfileToolPolicy.ReadInput(descriptor, input, RemoteToolReach.LocalAppControl); }
+        catch (JsonException ex) { throw new ArgumentException($"The input does not match {descriptor.ToolId}'s inputSchema: {ex.Message}"); }
+        var digest = AppControlApprovalDigest.Build(descriptor, input, request, options.DisplayName);
+        var callerRequestId = AppControlApproval.CallerRequestId(operationId);
+        var existing = await approvals.GetByCallerIdAsync(callerRequestId, ct).ConfigureAwait(false);
+
+        string? standingReason = null;
+        if (existing is null && options.StandingAuthorizer is { } standing)
+        {
+            // A retry of an operation that already ran under a scope replays its stored result under the same
+            // authority, even after the scope's budget ran out or it was revoked; it is never asked again as a card.
+            var decision = await standing.FindAppliedAsync(operationId, ct).ConfigureAwait(false)
+                           ?? await standing.AuthorizeAsync(descriptor, input, options.GrantId, ct).ConfigureAwait(false);
+            if (decision is { Allowed: true })
+            {
+                var invocation = new RemoteProfileInvocation(options.ProfileId, options.GrantId, operationId, request, ReadOnly: false)
+                {
+                    Reach = RemoteToolReach.LocalAppControl,
+                    Authority = decision.Authority,
+                    AllowedSourceAccountIds = decision.AccountId is { } account ? new HashSet<Guid> { account } : null,
+                };
+                var standingRun = await RunAsync(descriptor, input, invocation, ct).ConfigureAwait(false);
+                if (standingRun is RunResult { IsError: false, WasDispatched: true })
+                    await standing.RecordUseAsync(decision, operationId, ct).ConfigureAwait(false);
+                return standingRun is RunResult applied ? applied with { Authority = decision.Authority, Note = decision.Reason } : standingRun;
+            }
+            standingReason = decision?.Reason;
+        }
+
+        if (existing is null)
+        {
+            var choices = AppControlApprovalChoice.For(offersStandingScope: digest.Envelope is not null);
+            var create = new InteractionRequestCreate
+            {
+                PartitionKey = approvals.PartitionKey,
+                CallerRequestId = callerRequestId,
+                Kind = InteractionRequestKind.Approval,
+                IsBlocking = false,
+                Title = digest.Title,
+                Prompt = standingReason is null ? digest.Prompt : WithStandingNote(digest.Prompt, standingReason),
+                ThreadId = "app-control:" + options.GrantId.ToString("N"),
+                TurnId = operationId,
+                AgentId = options.App,
+                OwnerKind = AppControlApproval.OwnerKind,
+                OwnerId = options.GrantId.ToString("D"),
+                Choices = choices,
+            };
+            existing = await approvals.CreateAsync(create, ct).ConfigureAwait(false);
+            if (options.OnApprovalPending is { } mirror)
+            {
+                try { await mirror(new AppControlApprovalPending(existing.InteractionId, operationId, options.GrantId, digest, choices), ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { /* the card itself is durable; a mirror is best effort */ }
+            }
+            return Pending(descriptor, operationId, existing.InteractionId);
+        }
+
+        if (!string.Equals(existing.OwnerKind, AppControlApproval.OwnerKind, StringComparison.Ordinal)
+            || !string.Equals(existing.OwnerId, options.GrantId.ToString("D"), StringComparison.Ordinal)
+            || !string.Equals(existing.Title.Split(" to ", 2)[0], descriptor.ToolId, StringComparison.Ordinal))
+            return new GuardedResult(AppControlApproval.RefusedState, operationId, descriptor.ToolId, existing.InteractionId, IsError: true,
+                Instructions: "This operation_id already belongs to a different action or connection. Use a NEW operation_id for this action.");
+        var recordedHash = AppControlApprovalDigest.ReadInputHash(existing.Prompt);
+        if (!string.Equals(recordedHash, digest.InputHash, StringComparison.Ordinal))
+            return new GuardedResult(AppControlApproval.RefusedState, operationId, descriptor.ToolId, existing.InteractionId, IsError: true,
+                Instructions: "This operation_id already names a different input or request, and an approval covers only the exact input and request the person saw. "
+                              + "Call again with a NEW operation_id for the changed action; the person is asked afresh.");
+        if (existing.State == InteractionRequestState.Pending)
+            return Pending(descriptor, operationId, existing.InteractionId);
+        if (!AppControlApproval.IsApproved(existing))
+            return new GuardedResult(AppControlApproval.DeclinedState, operationId, descriptor.ToolId, existing.InteractionId, IsError: true,
+                Instructions: $"The person declined this action in {options.DisplayName}. Do not resend it under a new operation_id; tell the person it was declined and ask what they want instead.");
+
+        var authority = AppControlApproval.OwnerApprovalAuthority(existing.InteractionId);
+        var approved = new RemoteProfileInvocation(options.ProfileId, options.GrantId, operationId, request, ReadOnly: false)
+        {
+            Reach = RemoteToolReach.LocalAppControl,
+            Authority = authority,
+            OwnerApproved = true,
+            AllowedSourceAccountIds = digest.Envelope is { } envelope ? new HashSet<Guid> { envelope.AccountId } : null,
+        };
+        // The durable scheduler keys the run by this operation id: a second retry after the run replays the stored
+        // result instead of sending again, so one approval is used at most once.
+        var approvedRun = await RunAsync(descriptor, input, approved, ct).ConfigureAwait(false);
+        return approvedRun is RunResult ran
+            ? ran with { Authority = authority, InteractionId = existing.InteractionId, Note = "Approved by the person; this approval is now used." }
+            : approvedRun;
+    }
+
+    /// <summary>Puts the standing-scope reason just above the hash trailer, without touching request or body text.</summary>
+    private static string WithStandingNote(string prompt, string reason)
+    {
+        var cut = prompt.LastIndexOf(AppControlApprovalDigest.HashLabel, StringComparison.Ordinal);
+        return cut < 0 ? prompt : prompt[..cut] + "Standing scope: " + reason.ReplaceLineEndings(" ") + "\n" + prompt[cut..];
+    }
+
+    private GuardedResult Pending(ToolDescriptor descriptor, Guid operationId, string interactionId) => new(
+        AppControlApproval.ApprovalPendingState, operationId, descriptor.ToolId, interactionId, IsError: false,
+        Instructions: $"{options.DisplayName} is asking the person to approve this {descriptor.ToolId}. Nothing was sent or deleted. Tell the person it is waiting "
+                      + $"for their approval in {options.DisplayName}, then call call_tool again later with the SAME tool, input, request and operation_id to run it once approved. "
+                      + "Do not call with a new operation_id for the same action.");
+
+    private async Task<object> RunAsync(ToolDescriptor descriptor, JsonObject input, RemoteProfileInvocation invocation, CancellationToken ct)
+    {
         object result;
         try
         {
-            var request2 = request.Trim();
+            var request = invocation.UserRequest;
             var recorded = (JsonObject)input.DeepClone();
             result = await runner.RunAsync(descriptor, input, invocation, options.ValidateAuthority,
-                (receipt, token) => options.RecordReceipt(receipt with { Request = request2, Input = recorded }, token), ct).ConfigureAwait(false);
+                (receipt, token) => options.RecordReceipt(receipt with { Request = request, Input = recorded }, token), ct).ConfigureAwait(false);
         }
         catch (JsonException ex)
         {
-            throw new ArgumentException($"The input does not match {toolId}'s inputSchema: {ex.Message}");
+            throw new ArgumentException($"The input does not match {descriptor.ToolId}'s inputSchema: {ex.Message}");
         }
-        return JsonSerializer.Serialize(result, Json);
+        catch (InvalidDataException)
+        {
+            // The durable scheduler already holds this operation under a different request, authority or account:
+            // a replay would be of a different action, so it is refused rather than re-run.
+            return new GuardedResult(AppControlApproval.RefusedState, invocation.OperationId, descriptor.ToolId, null, IsError: true,
+                Instructions: "This operation_id was already used for a different request or authority. Use a NEW operation_id for this action.");
+        }
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(result, Json));
+        var root = doc.RootElement;
+        return new RunResult(
+            root.TryGetProperty("state", out var state) ? state.GetString() : null,
+            invocation.OperationId, descriptor.ToolId,
+            root.TryGetProperty("result", out var content) ? content.Clone() : null,
+            root.TryGetProperty("isError", out var error) && error.ValueKind == JsonValueKind.True,
+            root.TryGetProperty("wasDispatched", out var dispatched) && dispatched.ValueKind == JsonValueKind.True,
+            root.TryGetProperty("instructions", out var instructions) ? instructions.GetString() : null);
+    }
+
+    /// <summary>What <see cref="RemoteProfileToolRunner"/> returned, in the shape connected agents already read.</summary>
+    private sealed record RunResult(string? State, Guid OperationId, string Tool, JsonElement? Result, bool IsError, bool WasDispatched, string? Instructions)
+    {
+        public string? Authority { get; init; }
+        public string? InteractionId { get; init; }
+        public string? Note { get; init; }
+    }
+
+    /// <summary>A guarded action that did not run (yet): waiting, declined, or refused for a changed input.</summary>
+    private sealed record GuardedResult(string State, Guid OperationId, string Tool, string? InteractionId, bool IsError, string Instructions)
+    {
+        public bool WasDispatched => false;
     }
 
     /// <summary>The MCP tools a loopback server offers for this app.</summary>
     public IReadOnlyList<LoopbackMcpTool> Tools()
     {
         var name = options.DisplayName;
+        var approvalContract = options.Approvals is null
+            ? $"Tools that send or delete are not run from here: {name} asks the person to approve them in the app, so prepare a draft or tell the person what is ready. "
+            : $"A tool that sends or deletes is not run at once: the result has state \"{AppControlApproval.ApprovalPendingState}\" with the operation_id and an interaction_id, "
+              + $"and {name} asks the person to approve it. Tell the person it is waiting in {name}, then call call_tool again later with the SAME tool, input and operation_id: "
+              + $"an approved action runs exactly once and returns its result; a declined one returns state \"{AppControlApproval.DeclinedState}\"; one still waiting returns "
+              + $"\"{AppControlApproval.ApprovalPendingState}\" again. The same operation_id with a changed input or request is refused (state \"{AppControlApproval.RefusedState}\"): "
+              + "repeat the identical JSON values and request words (only key order may differ). Never resend a declined or pending action under a new operation_id. ";
         var tools = new List<LoopbackMcpTool>
         {
             new("find_tools",
-                $"Find what you can do in {name}. Returns tool ids, what each does, whether it changes data, and the input schema to call it with. "
+                $"Find what you can do in {name}. Returns tool ids, what each does, whether it changes data or needs the person's approval, and the input schema to call it with. "
                 + "Search with plain words (\"create contact\", \"dark mode\", \"inbox rule\", \"why was this email archived\"); leave query empty to list everything a page at a time.",
                 Schema(("query", "string", "Words describing what you want to do or learn.", false), ("skip", "integer", "Paging offset from nextSkip.", false)),
                 ReadOnly: true,
@@ -164,11 +336,13 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
                 }),
             new("call_tool",
                 $"Run one {name} tool on the person's behalf, through {name}'s own checks, and record it in {name}'s activity log. "
-                + "Use an id from find_tools and an input that matches its inputSchema.",
+                + "Use an id from find_tools and an input that matches its inputSchema. " + approvalContract,
                 Schema(("tool", "string", "Exact tool id from find_tools.", true),
                        ("input", "object", "Tool input matching the tool's inputSchema.", true),
                        ("request", "string", "The person's request in their words; it is recorded with the action.", true),
-                       ("operation_id", "string", "Optional UUID. Reuse it only to retry this same action after an uncertain result.", false)),
+                       ("operation_id", "string", options.Approvals is null
+                           ? "Optional UUID. Reuse it only to retry this same action after an uncertain result."
+                           : "Optional UUID. Reuse it only to retry this same action after an uncertain result, or to run a send/deletion the person has since approved (the pending result returns the id to reuse).", false)),
                 ReadOnly: false,
                 async (args, ct) =>
                 {
@@ -183,7 +357,9 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
         if (options.Ask is { } ask)
             tools.Add(new("ask",
                 $"Ask {name}'s own assistant in plain words. Use it for questions about why {name} did something, what its records show, "
-                + $"or multi-step work its assistant knows how to do. The conversation appears in {name}'s history.",
+                + $"or multi-step work its assistant knows how to do. The conversation appears in {name}'s history."
+                + (options.Approvals is null ? "" : " A step that needs the person's approval is not taken: the answer lists it under needs_approval_in_talavine with an interaction_id, "
+                    + "the person approves it in the app, and you repeat the same ask with the same conversation_id to run it once."),
                 Schema(("request", "string", "What the person wants, in their words.", true),
                        ("conversation_id", "string", "Optional: continue an earlier ask conversation returned by this tool.", false)),
                 ReadOnly: false,
@@ -202,6 +378,7 @@ public sealed class AppControlToolSurface(Func<IReadOnlyList<ToolDescriptor>> to
            + "Call find_tools first, then call_tool with an exact id and schema-shaped input. "
            + (options.Ask is null ? "" : "Use ask for why-questions and multi-step requests. ")
            + "Every action runs through the app's own checks and appears in its activity log. "
+           + (options.Approvals is null ? "" : "Sends and deletions wait for the person's approval in the app; keep the operation_id and retry the same call once they have answered. ")
            + (options.Instructions ?? "");
 
     // Id words count most, then the tool's declared keywords (what the host says it is for), then its description.

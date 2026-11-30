@@ -1,0 +1,237 @@
+@inject AppState State
+@implements IAsyncDisposable
+
+@if (Status is { HasStartingConfiguration: false })
+{
+    <section class="sc-card sc-setup" aria-labelledby="sc-setup-title">
+        <h2 id="sc-setup-title" class="sc-setup__title">Connect an AI model</h2>
+        <p class="sc-setup__copy">Choose a subscription CLI, an API provider, or a local model.</p>
+        <div class="sc-setup__options">
+            <div class="sc-setup__option">
+                <div class="sc-setup__label">Use a subscription CLI</div>
+                <p class="sc-muted">Install Claude Code, Codex or Gemini CLI and sign in there.</p>
+                <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" @onclick="() => RefreshAsync(reportResult: true)">@(_busy ? "Checking…" : "Check again")</button>
+            </div>
+            <div class="sc-setup__option">
+                <div class="sc-setup__label">Use an API provider</div>
+                <div class="sc-setup__key">
+                    <select class="sc-select" aria-label="Provider" @bind="_provider" @bind:after="InputChanged">
+                        @foreach (var provider in SetupStatus.ApiKeyProviders) { <option value="@provider">@provider</option> }
+                    </select>
+                    <input type="password" class="sc-input" autocomplete="off" aria-label="@($"{_provider} API key")" placeholder="API key" @bind="_key" @bind:event="oninput" @bind:after="InputChanged" />
+                    <button type="button" class="sc-btn sc-btn--primary sc-btn--sm" disabled="@(_busy || string.IsNullOrWhiteSpace(_key))" @onclick="SaveKeyAsync">Save</button>
+                </div>
+                <p class="sc-muted">Keys stay in this computer's protected vault. Hosted requests go to that service.</p>
+                <a class="sc-btn sc-btn--sm" href="/settings?open=providers&amp;source=custom">Set up a custom endpoint</a>
+            </div>
+            <div class="sc-setup__option">
+                <div class="sc-setup__label">Run models on this computer</div>
+                <p class="sc-muted">Set up Ollama. Check download size, disk space, and memory before choosing a model.</p>
+                <a class="sc-btn sc-btn--sm" href="/settings?open=local-models">Set up local models</a>
+            </div>
+        </div>
+        @if (_message is not null) { <p class="sc-muted" role="status">@_message</p> }
+    </section>
+}
+else if (Status is { HasStartingConfiguration: true } status)
+{
+    @ConfiguredContent
+    @if (ShowFallback)
+    {
+        <section class="sc-card sc-setup" aria-labelledby="sc-setup-fallback-title">
+            <div class="sc-row sc-row--between">
+                <div>
+                    <h2 id="sc-setup-fallback-title" class="sc-setup__title">Abliterated fallback · @FallbackLabel(status)</h2>
+                    <p class="sc-muted">Starting model · @StartingLabel(status)</p>
+                </div>
+                <a class="sc-btn sc-btn--sm" href="/settings?open=local-models">@(status.HasSavedFallbackChoice || status.Fallback.Lane is not null ? "Review fallback models" : "Set up optional fallback")</a>
+            </div>
+            <details>
+                <summary>Connection and fallback details</summary>
+                @if (status.Clis.Count > 0) { <p>CLI installed · @(string.Join(", ", status.Clis)). Sign-in is checked when used.</p> }
+                @if (status.KeyProviders.Count > 0) { <p>API keys configured · @(string.Join(", ", status.KeyProviders)). Provider access is unverified.</p> }
+                @if (status.Sources.Count > 0) { <p>Model sources configured · @(string.Join(", ", status.Sources))</p> }
+                @if (status.StartingLocation != CodingModelLocation.Unknown)
+                {
+                    <p>Starting inference · @Location(status.StartingLocation)</p>
+                }
+                <p>@status.Fallback.Explanation</p>
+                @if (status.Fallback is { Lane: { } lane } fallback)
+                {
+                    <p>Fallback inference · @Location(lane.ModelLocation)</p>
+                    @if (fallback.ClassificationEvidence is { Length: > 0 } classification)
+                    {
+                        <p>Classification · @classification</p>
+                    }
+                    @if (fallback.EarlierRoute is { } earlier)
+                    {
+                        <p>Earlier in the handoff order · @earlier.SelectionLabel / @earlier.Model</p>
+                    }
+                    @if (fallback.InventoryCheckedAt is { } checkedAt)
+                    {
+                        <p>Inventory checked · <time datetime="@checkedAt.ToString("O")">@checkedAt.LocalDateTime.ToString("g")</time></p>
+                    }
+                    @if (fallback.ArtifactDigest is { Length: > 0 } digest)
+                    {
+                        <p>Artifact · <code>@digest</code></p>
+                    }
+                    <p>No tool-call test is recorded here for this artifact.</p>
+                }
+                <div class="sc-row">
+                    <a href="/settings?open=local-models">Check or test a local model</a>
+                    <a href="/settings?open=fallback">Model handoff settings</a>
+                </div>
+            </details>
+            @if (_message is not null) { <p class="sc-muted" role="status">@_message</p> }
+        </section>
+    }
+}
+
+@code {
+    [Parameter] public EventCallback<SetupStatus> StatusChanged { get; set; }
+    [Parameter] public RenderFragment? ConfiguredContent { get; set; }
+    [Parameter] public bool ShowFallback { get; set; } = true;
+    /// <summary>A known status (tests and previews); the card reads the real one when this is null and on Check again.</summary>
+    [Parameter] public SetupStatus? Initial { get; set; }
+    public SetupStatus? Status { get; private set; }
+    private string _provider = SetupStatus.ApiKeyProviders[0];
+    private string _key = "";
+    private string? _message;
+    private bool _busy;
+    private bool _reportCheck;
+    private readonly CancellationTokenSource _lifetime = new();
+    private Task? _read;
+    private (long Revision, WorkspaceHost? Workspace, bool Pending)? _observed;
+    private int _notificationQueued;
+    private volatile bool _disposed;
+    private long _inputRevision, _manualRevision;
+    private void InputChanged() => _inputRevision++;
+
+    protected override async Task OnInitializedAsync()
+    {
+        State.SetupChanged += SetupChanged;
+        if (Initial is null) { await RefreshAsync(); return; }
+        _observed = State.SetupIdentity;
+        Status = Initial;
+        await StatusChanged.InvokeAsync(Status);
+    }
+
+    private void SetupChanged()
+    {
+        if (_disposed || Interlocked.Exchange(ref _notificationQueued, 1) != 0) return;
+        _ = InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref _notificationQueued, 0);
+            if (!_disposed && _observed != State.SetupIdentity) _ = RefreshAsync();
+        });
+    }
+
+    private async Task RefreshAsync(bool reportResult = false, bool afterSave = false)
+    {
+        if (_disposed) return;
+        if (reportResult || afterSave) _manualRevision++;
+        if (reportResult) { _reportCheck = true; _busy = true; }
+        await (_read ??= ReadUntilCurrentAsync());
+    }
+
+    protected virtual Task<SetupStatus> ReadProjectionAsync(CancellationToken ct) =>
+        Task.Run(() => State.ReadSetupStatusAsync(ct), ct);
+
+    private async Task ReadUntilCurrentAsync()
+    {
+        await Task.Yield(); // Publish the coalesced task before starting a read.
+        try
+        {
+            while (!_disposed)
+            {
+                var identity = State.SetupIdentity;
+                var manual = _manualRevision;
+                SetupStatus next;
+                try { next = await ReadProjectionAsync(_lifetime.Token); }
+                catch (OperationCanceledException) when (_disposed) { return; }
+                catch
+                {
+                    if (_disposed) return;
+                    if (identity != State.SetupIdentity || manual != _manualRevision) continue;
+                    Status ??= new([], [], [], 0);
+                    _observed = identity;
+                    _message = "Could not check saved connections. Try again or open provider settings.";
+                    return;
+                }
+                if (_disposed) return;
+                if (identity != State.SetupIdentity || manual != _manualRevision) continue;
+                Status = next;
+                _observed = identity;
+                if (_reportCheck)
+                    _message = next.HasStartingConfiguration ? null
+                        : "No connection setup found. Install a CLI, save a key, or connect a model source.";
+                await StatusChanged.InvokeAsync(next);
+                if (identity == State.SetupIdentity && manual == _manualRevision) return;
+            }
+        }
+        finally
+        {
+            if (_reportCheck) _busy = false;
+            _reportCheck = false;
+            _read = null;
+            if (!_disposed) StateHasChanged();
+        }
+    }
+
+    private async Task SaveKeyAsync()
+    {
+        var value = _key.Trim();
+        if (_busy || value.Length == 0) return;
+        var provider = _provider;
+        var inputRevision = _inputRevision;
+        _busy = true;
+        try
+        {
+            await Task.Run(() => State.ApiKeys.SetApiKeyAsync(provider, value));
+            if (!_disposed && _inputRevision == inputRevision) _key = "";
+            // An open workspace built its routes before this key existed.
+            if (State.Workspace is not null) await State.ReloadWorkspaceAsync();
+            if (!_disposed) _message = $"Saved the {provider} key. Provider access is unverified.";
+        }
+        catch (Exception ex) { _message = "Could not save the key: " + ex.Message; }
+        finally { _busy = false; }
+        await RefreshAsync(afterSave: true);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        State.SetupChanged -= SetupChanged;
+        _lifetime.Cancel();
+        try { if (_read is { } pending) await pending; }
+        finally { _lifetime.Dispose(); }
+    }
+
+    private static string StartingLabel(SetupStatus status) => (status.StartingProvider, status.StartingModel) switch
+    {
+        (null, null) => "Automatic",
+        (null, { } model) => model,
+        ({ } provider, null) => $"{provider} default",
+        ({ } provider, { } model) => $"{provider} / {model}",
+    };
+
+    private static string FallbackLabel(SetupStatus status) => status.Fallback.State switch
+    {
+        CodingRefusalFallbackState.Configured => status.Fallback.Lane is { } lane ? $"Found in last check · {lane.Model}" : "Configured",
+        CodingRefusalFallbackState.Off => "Handoff off",
+        CodingRefusalFallbackState.NotPreferred => "Preference off",
+        CodingRefusalFallbackState.Unavailable => "Unavailable",
+        CodingRefusalFallbackState.Unchecked when status.HasSavedFallbackChoice => "Configured · inventory unchecked",
+        CodingRefusalFallbackState.Unchecked => "Inventory unchecked",
+        _ => "Not configured in local setup",
+    };
+
+    private static string Location(CodingModelLocation location) => location switch
+    {
+        CodingModelLocation.ThisDevice => "This device",
+        CodingModelLocation.RemoteServer => "Remote server",
+        CodingModelLocation.Cloud => "Hosted endpoint",
+        _ => "Unverified",
+    };
+}

@@ -133,6 +133,30 @@ public sealed class SqliteSecretVault : ISecretVault, IConditionalSecretVault
         },ct).ConfigureAwait(false);
     }
 
+    public async Task<bool> TryRotateValueAsync(string value, SecretEntry expected, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (string.IsNullOrEmpty(value)) throw new ArgumentException("A secret value is required.");
+        if (expected.Kind is not (SecretKinds.Token or SecretKinds.ApiKey)) return false;
+        var protectedValue = _protector.Protect(value);
+        await EnsureInitializedAsync(ct).ConfigureAwait(false);
+        return await Task.Run(() =>
+        {
+            using var connection = Open(); using var cmd = connection.CreateCommand();
+            cmd.CommandText = """
+                UPDATE secrets SET protected_value=$value, updated_utc=$now
+                WHERE name=$name AND created_utc=$created AND updated_utc=$updated AND kind=$kind;
+                """;
+            cmd.Parameters.AddWithValue("$name", expected.Name);
+            cmd.Parameters.AddWithValue("$kind", expected.Kind);
+            cmd.Parameters.AddWithValue("$value", protectedValue);
+            cmd.Parameters.AddWithValue("$created", Stamp(expected.CreatedUtc));
+            cmd.Parameters.AddWithValue("$updated", Stamp(expected.UpdatedUtc));
+            cmd.Parameters.AddWithValue("$now", Stamp(DateTime.UtcNow));
+            return cmd.ExecuteNonQuery() == 1;
+        }, ct).ConfigureAwait(false);
+    }
+
     public async Task<bool> TryDeleteAsync(SecretEntry expected, CancellationToken ct = default)
     {
         await EnsureInitializedAsync(ct).ConfigureAwait(false);

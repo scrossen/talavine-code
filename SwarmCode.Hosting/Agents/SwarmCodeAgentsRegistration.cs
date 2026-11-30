@@ -55,16 +55,22 @@ internal sealed class AgentHostActivation(AgentTeam team, SwarmCodeAgentHost hos
     {
         await team.InitializeAsync(cancellationToken).ConfigureAwait(false);
         team.AgentSettled += OnAgentSettledAsync;
+        team.HandoffBlocked += OnHandoffBlockedAsync;
         team.AttachHost(host);
+        foreach (var record in team.Snapshot().Where(r => r.Handoff?.State == AgentHandoffState.NeedsAttention))
+            await OnHandoffBlockedAsync(record).ConfigureAwait(false);
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _stopping = true;
-        team.DetachHost(host, interruptRunning: true);
+        await team.DetachHostAsync(host, interruptRunning: true, cancellationToken).ConfigureAwait(false);
         team.AgentSettled -= OnAgentSettledAsync;
-        return Task.CompletedTask;
+        team.HandoffBlocked -= OnHandoffBlockedAsync;
     }
+
+    private Task OnHandoffBlockedAsync(AgentRecord record) => team.IsAttached(host) && !_stopping
+        ? Improvement.SelfImprovementCapture.HandoffBlockedAsync(services, record) : Task.CompletedTask;
 
     // A shared team raises every settlement to every open workspace; only the bound workspace runs its hooks (plus the
     // interruptions its own detach caused, which arrive after the host is unbound).

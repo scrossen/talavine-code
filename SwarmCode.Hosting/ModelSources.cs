@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -13,12 +15,16 @@ namespace SwarmCode.Hosting;
 
 public sealed record ModelSourcesDocument(long Revision, IReadOnlyList<ConfiguredModelSource> Sources)
 {
+    public Guid Generation { get; init; }
+    [JsonIgnore] internal string? ReadStamp { get; init; }
+    internal (Guid Generation, long Revision, string? Stamp) Identity => (Generation, Revision, ReadStamp);
+    public IReadOnlyList<ManagedOllamaArtifact> ManagedArtifacts { get; init; } = [];
     public IReadOnlyList<LocalModelPreference> LocalModels { get; init; } = [];
     public bool PreferLocalModelsOnDecline { get; init; } = true;
 }
 
 /// <summary>Owns a separate revisioned document; a stale settings tab cannot overwrite another writer.</summary>
-public sealed class ModelSourcesStore(SwarmCodeDataPaths paths)
+public sealed partial class ModelSourcesStore(SwarmCodeDataPaths paths) : IOllamaArtifactAdmission
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string path = Path.Combine(paths.RootDirectory, "model-sources.json");
@@ -27,11 +33,46 @@ public sealed class ModelSourcesStore(SwarmCodeDataPaths paths)
     public string FilePath => path;
 
     /// <summary>The saved sources. Strict: a damaged file throws, so Settings never saves over it.</summary>
-    public ModelSourcesDocument Read() => File.Exists(path)
-        ? JsonSerializer.Deserialize<ModelSourcesDocument>(File.ReadAllText(path), Json) is { Sources: not null } document
-            ? document
-            : throw new InvalidDataException($"The model sources file {path} is empty or not a model-sources document.")
-        : new(0, []);
+    public ModelSourcesDocument Read()
+    {
+        var identity = ReadIdentity();
+        var bytes = ReadBytes(path);
+        if (identity?.ManagedHash is { } hash && !MatchesManagedState(bytes, identity, hash))
+        {
+            // The witness is committed before the checked replacement is published. A process
+            // that dies between them leaves its exact staged document available for recovery.
+            bytes = ReadBytes(path + ".pending");
+            if (bytes is null || Convert.ToHexString(SHA256.HashData(bytes)) != identity.PendingDocumentHash ||
+                !MatchesManagedState(bytes, identity, hash))
+                throw new InvalidDataException("Managed model settings have changed or are missing. Restore the matching saved files before inference.");
+        }
+        if (bytes is null)
+        {
+            if (identity?.ManagedKeys.Length > 0) throw new InvalidDataException("Managed model settings are missing. Restore the model sources file before inference.");
+            return new(0, []) { ReadStamp = identity?.Generation.ToString("N") };
+        }
+        var document = Parse(bytes);
+        if (identity is { ManagedKeys.Length: > 0 } &&
+            (identity.Generation != document.Generation || identity.ManagedKeys.Except(document.ManagedArtifacts.Select(Key)).Any()))
+            throw new InvalidDataException("Managed model settings have been replaced. Restore the matching model sources file before inference.");
+        return document with { ReadStamp = Convert.ToHexString(SHA256.HashData(bytes)) };
+    }
+
+    private static ModelSourcesDocument Parse(byte[] bytes) =>
+        JsonSerializer.Deserialize<ModelSourcesDocument>(bytes, Json) is { Sources: not null, ManagedArtifacts: not null } document
+            ? document : throw new InvalidDataException("The saved file is not a model-sources document.");
+
+    private static byte[]? ReadBytes(string file)
+    {
+        try { return File.ReadAllBytes(file); }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    private static string ManagedHash(ModelSourcesDocument document) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(document.ManagedArtifacts.OrderBy(Key, StringComparer.Ordinal), Json)));
+
+    private static bool MatchesManagedState(byte[]? bytes, DocumentIdentity identity, string hash) =>
+        bytes is not null && Parse(bytes) is { } doc && doc.Generation == identity.Generation && ManagedHash(doc) == hash;
 
     /// <summary>
     /// The saved sources for composing a workspace: an optional settings file that cannot be read must not stop every
@@ -47,7 +88,7 @@ public sealed class ModelSourcesStore(SwarmCodeDataPaths paths)
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException or NotSupportedException)
         {
-            problem = $"{path} could not be read ({ex.GetType().Name}); Talavine Code is running without your saved model sources. Fix or remove that file.";
+            problem = $"Talavine Code could not read {path} ({ex.GetType().Name}). Restore the matching model source settings and reload.";
             return new(0, []);
         }
     }
@@ -71,11 +112,57 @@ public sealed class ModelSourcesStore(SwarmCodeDataPaths paths)
         Directory.CreateDirectory(paths.RootDirectory);
         using var lease = await LeaseAsync(ct);
         var current = Read();
-        if (current.Revision != value.Revision) throw new InvalidOperationException("Model sources changed. Reload before saving; your draft has been preserved.");
+        RequireBaseline(current, value);
+        await WriteCurrentAsync(current, value with { ManagedArtifacts = current.ManagedArtifacts }, ct);
+    }
+
+    private static void RequireBaseline(ModelSourcesDocument current, ModelSourcesDocument expected)
+    {
+        if (current.Identity != expected.Identity)
+            throw new InvalidOperationException("Model sources changed. Reload before saving; your draft has been preserved.");
+    }
+
+    private async Task WriteCurrentAsync(ModelSourcesDocument current, ModelSourcesDocument next, CancellationToken ct)
+    {
+        next = next with { Revision = checked(current.Revision + 1), Generation = current.Generation == Guid.Empty ? Guid.NewGuid() : current.Generation };
+        var identity = ReadIdentity();
+        var pending = path + ".pending";
+        if (identity?.PendingDocumentHash is { } previous && previous == current.ReadStamp &&
+            ReadBytes(pending) is { } committed && Convert.ToHexString(SHA256.HashData(committed)) == previous)
+            File.Move(pending, path, true);
+        var keys = next.ManagedArtifacts.Select(Key).Order(StringComparer.Ordinal).ToArray();
+        var hash = keys.Length == 0 ? null : ManagedHash(next);
+        if (hash is not null && (identity?.ManagedHash != hash || identity.Generation != next.Generation))
+        {
+            await AtomicWriteAsync(pending, next, ct);
+            var staged = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(pending, ct)));
+            await AtomicWriteAsync(path + ".identity", new DocumentIdentity(next.Generation, keys, hash, staged), ct);
+            File.Move(pending, path, true);
+        }
+        else
+        {
+            await AtomicWriteAsync(path, next, ct);
+            if (identity?.Generation != next.Generation)
+                await AtomicWriteAsync(path + ".identity", new DocumentIdentity(next.Generation, keys), CancellationToken.None);
+        }
+    }
+
+    private sealed record DocumentIdentity(Guid Generation, string[] ManagedKeys, string? ManagedHash = null, string? PendingDocumentHash = null);
+    private static string Key(ManagedOllamaArtifact row) => ManagedOllamaArtifact.EndpointKey(row.Endpoint) + "\n" + ManagedOllamaArtifact.ModelKey(row.Model);
+    private DocumentIdentity? ReadIdentity()
+    {
+        try { return JsonSerializer.Deserialize<DocumentIdentity>(File.ReadAllBytes(path + ".identity"), Json) is { ManagedKeys: not null } identity
+            ? identity : throw new InvalidDataException("The model sources identity is unreadable."); }
+        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    private static async Task AtomicWriteAsync<T>(string path, T value, CancellationToken ct)
+    {
         var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(value with { Revision = current.Revision + 1 }, Json), ct);
+            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(value, Json), ct);
+            ct.ThrowIfCancellationRequested();
             File.Move(tmp, path, true);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
@@ -102,6 +189,8 @@ public static class ModelSourcesRegistration
     {
         var sources = new ModelSourcesStore(paths).ReadOrEmpty(out _).Sources;
         services.AddSingleton<ModelSourcesStore>();
+        services.AddSingleton<IOllamaArtifactAdmission>(sp => sp.GetRequiredService<ModelSourcesStore>());
+        ManagedOllamaCompatibleHandler.Register(services);
         services.AddSingleton<OllamaSetupClient>();
         services.AddOptions<Models.OllamaVisionStorageOptions>();
         if (configuration is not null) services.Configure<Models.OllamaVisionStorageOptions>(configuration.GetSection("Coding:OllamaVisionStorage"));
@@ -148,7 +237,7 @@ public static class ModelSourcesRegistration
                 if (index >= 0 && !options.Lanes[index].Provider.Equals(source.Provider, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException($"Source name '{source.Name}' conflicts with an existing lane. Choose another source name.");
                 var lane = new CodingLane(source.Name, source.Provider, source.Model)
-                { Description = $"{source.Name} ({source.Kind})", Priority = index >= 0 ? options.Lanes[index].Priority : options.Lanes.Count + 20,
+                { ModelLocation = CodingModelLocations.ReviewedEndpoint(source.Provider, source.Endpoint), Description = $"{source.Name} ({source.Kind})", Priority = index >= 0 ? options.Lanes[index].Priority : options.Lanes.Count + 20,
                     PreferOnDecline = index >= 0 && options.Lanes[index].PreferOnDecline };
                 if (index >= 0) options.Lanes[index] = lane; else options.Lanes.Add(lane);
             }

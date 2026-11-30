@@ -34,7 +34,7 @@ public partial class MainPage : ContentPage
         {
             var options = new BlazorWebViewInitializingEventArgs();
             BlazorWebView_BlazorWebViewInitializing(this, options);
-            if (!string.IsNullOrWhiteSpace(options.BrowserExecutableFolder))
+            if (!string.IsNullOrWhiteSpace(options.BrowserExecutableFolder) || !string.IsNullOrWhiteSpace(options.UserDataFolder))
             {
                 var environment = await CoreWebView2Environment.CreateWithOptionsAsync(
                     options.BrowserExecutableFolder, options.UserDataFolder, options.EnvironmentOptions).AsTask();
@@ -58,6 +58,12 @@ public partial class MainPage : ContentPage
     private void BlazorWebView_BlazorWebViewInitializing(object? sender, BlazorWebViewInitializingEventArgs e)
     {
 #if WINDOWS
+        if (DesktopHost.WebViewUserDataFolder is { } userDataFolder)
+        {
+            Directory.CreateDirectory(userDataFolder);
+            e.UserDataFolder = userDataFolder;
+            DesktopHost.LogToFile($"WebView2 user-data folder: {userDataFolder}");
+        }
         // WinUI's WinRT WebView2 creation needs the folder passed explicitly.
         // Its runtime detection does not reliably use the process override alone.
         var browserFolder = Environment.GetEnvironmentVariable("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER");

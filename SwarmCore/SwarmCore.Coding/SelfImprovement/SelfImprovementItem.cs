@@ -36,6 +36,10 @@ public sealed record SelfImprovementItem
 
     /// <summary>The conversation in which it was last observed, when there was one.</summary>
     public string? ConversationId { get; init; }
+    /// <summary>The task whose content supplied Details. Repeat sightings may update ConversationId.</summary>
+    public string? DetailsConversationId { get; init; }
+    public bool DetailsSourceRecorded { get; init; }
+    [JsonIgnore] public bool HasUnambiguousLegacySource => Occurrences == 1 && Blocker is null || ConversationId is null;
 
     public int Occurrences { get; init; } = 1;
     public DateTime FirstSeenUtc { get; init; }
@@ -67,6 +71,7 @@ public sealed record SelfImprovementItem
 
     /// <summary>Host-owned continuation binding; repair cycles cannot replace the original goal or its authority.</summary>
     public GoalRepairLink? GoalRepair { get; init; }
+    public CodingBlocker? Blocker { get; init; }
     /// <summary>Host-verified failed installation of this exact repair; never a model-authored command to replay.</summary>
     public SelfImprovementActivationFailure? ActivationFailure { get; init; }
 
@@ -84,7 +89,9 @@ public sealed record SelfImprovementReport(
     string Details,
     string? Fingerprint = null,
     string? Source = null,
-    string? ConversationId = null);
+    string? ConversationId = null,
+    CodingBlocker? Blocker = null,
+    GoalRepairLink? GoalRepair = null);
 
 /// <summary>
 /// Fingerprints fold repeated sightings of one problem into one item. Numbers, hexadecimal ids, GUIDs, quoted strings

@@ -21,7 +21,6 @@ internal static class UserInputMonitor
     private const uint LlmhfInjected = 0x01;
     /// <summary>A non-injected pointer move counts as the person's only beyond this distance (filters our own warps).</summary>
     private const int MoveThresholdPixels = 2;
-    private const int StartTimeoutMilliseconds = 2000;
     // KBDLLHOOKSTRUCT { DWORD vkCode; DWORD scanCode; DWORD flags; ... }
     private const int KeyboardFlagsOffset = 8;
     // MSLLHOOKSTRUCT { POINT pt; DWORD mouseData; DWORD flags; ... }
@@ -76,8 +75,11 @@ internal static class UserInputMonitor
                 IsBackground = true,
                 Name = "SwarmCore.RemoteControl input monitor",
             };
-            worker.Start();
-            started.Wait(StartTimeoutMilliseconds);
+            if (ExecutionContext.IsFlowSuppressed()) worker.Start();
+            else { using var flow = ExecutionContext.SuppressFlow(); worker.Start(); }
+            // Startup belongs to the admitted native mutation. Returning early would lose the worker and dispose
+            // the signal it still uses. Mutator native completion is deliberately not a caller-read deadline.
+            started.Wait();
             if (!ok) return false;
             thread = worker;
             running = true;
@@ -89,16 +91,16 @@ internal static class UserInputMonitor
     /// <summary>Stops the hooks when the last user releases them.</summary>
     public static void Release()
     {
-        Thread? stopping;
         lock (Gate)
         {
             if (!running || --users > 0) return;
             running = false;
-            stopping = thread;
-            thread = null;
             PostThreadMessageW(threadId, WmQuit, 0, 0);
+            // Keep the static owner locked through actual stop: another host owner must not start a replacement
+            // monitor or overwrite threadId while the old hooks are still alive.
+            thread?.Join();
+            thread = null;
         }
-        stopping?.Join(StartTimeoutMilliseconds);
     }
 
     private static void Run(ManualResetEventSlim started, Action<bool> report)

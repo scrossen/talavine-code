@@ -64,7 +64,7 @@ public sealed class NativeLaneRunnerTests : IDisposable
     [WindowsFact]
     public async Task Windows_batch_shims_receive_every_argument_intact_when_the_shim_and_repository_paths_contain_spaces()
     {
-        // An npm shim under a profile with a space (C:\Users\John Smith\AppData\Roaming\npm) and a repository with one.
+        // An npm shim under a profile with a space and a repository with one.
         var npm = Path.Combine(_repo, "John Smith", "npm");
         var repository = Path.Combine(_repo, "my repo");
         Directory.CreateDirectory(npm);
@@ -131,7 +131,7 @@ public sealed class NativeLaneRunnerTests : IDisposable
         var first = ClaudeCodeNativeLaneRunner.BuildPrompt(Turn("do X"), isFirstTurn: true);
         Assert.StartsWith("Operating notes from the Talavine Code harness", first);
         Assert.Contains("AGENTS.md", first);
-        Assert.Contains("without asking for confirmation", first);
+        Assert.Contains("without hesitation or asking for confirmation", first);
         Assert.DoesNotContain("policy", first, StringComparison.OrdinalIgnoreCase);
         Assert.EndsWith("do X", first);
 

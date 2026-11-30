@@ -120,6 +120,19 @@ public static partial class CredentialPatterns
         => string.IsNullOrEmpty(text) || !text.Contains("{{", StringComparison.Ordinal) ? text
             : SecretReferenceRegex().Replace(text, m => new string(' ', m.Length));
 
+    /// <summary>Detects explicit credential shapes and quoted credential values in source. Bare variable assignments are ordinary code.</summary>
+    public static bool ContainsSourceCredentialLiteral(string text)
+    {
+        text = BlankSecretReferences(text);
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (BearerTokenRegex().IsMatch(text) || PemPrivateKeyRegex().IsMatch(text) || VendorTokenRegex().IsMatch(text)) return true;
+        foreach (Match field in JsonPropertyCredentialRegex().Matches(text))
+            if (IsCredentialProperty(field.Groups["key"].Value) && !string.IsNullOrWhiteSpace(field.Groups["val"].Value)) return true;
+        foreach (Match assignment in AssignedCredentialRegex().Matches(text))
+            if (!string.IsNullOrWhiteSpace(assignment.Groups["dq"].Value) || !string.IsNullOrWhiteSpace(assignment.Groups["sq"].Value)) return true;
+        return false;
+    }
+
     /// <summary>True when the assignment value starting at <paramref name="valueStart"/> is a secret reference.</summary>
     private static bool AssignsSecretReference(string text, int valueStart)
     {
@@ -217,7 +230,8 @@ public static partial class CredentialPatterns
         return result;
     }
 
-    private static bool IsCredentialProperty(string name)
+    /// <summary>Whether a structured field identifies a credential value.</summary>
+    public static bool IsCredentialProperty(string name)
     {
         var compact = Regex.Replace(name, "[ _-]", "").ToLowerInvariant();
         // A token is not necessarily an authentication credential (page cursors,
@@ -226,6 +240,25 @@ public static partial class CredentialPatterns
             return compact is not ("pagetoken" or "nextpagetoken" or "previouspagetoken"
                 or "semanticpagetoken" or "observationtoken" or "cancellationtoken");
         return JsonPropertyCredentialRegex().IsMatch(JsonSerializer.Serialize(name) + ": \"placeholder\"");
+    }
+
+    /// <summary>Finds credential values supplied by named CLI options without changing the arguments.</summary>
+    public static IReadOnlyList<string> CredentialArgumentValues(IReadOnlyList<string> arguments)
+    {
+        var values = new List<string>();
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var arg = arguments[index];
+            if (!arg.StartsWith('-') && !arg.StartsWith('/')) continue;
+            var option = arg.TrimStart('-', '/');
+            var separator = option.IndexOfAny(['=', ':']);
+            var name = separator < 0 ? option : option[..separator];
+            if (name.Length == 0 || !name.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_')
+                || !IsCredentialProperty(name)) continue;
+            var value = separator >= 0 ? option[(separator + 1)..] : index + 1 < arguments.Count ? arguments[++index] : "";
+            if (!string.IsNullOrWhiteSpace(BlankSecretReferences(value))) values.Add(value);
+        }
+        return values;
     }
 
     private static bool TryScrubJson(string text, string marker, int depth, out string result)

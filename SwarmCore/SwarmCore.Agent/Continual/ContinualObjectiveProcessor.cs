@@ -226,11 +226,18 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
                     var binding = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                         string.Join("\n", pending.OrderBy(receipt => receipt.Attempt).ThenBy(receipt => receipt.ToolCallId, StringComparer.Ordinal)
                             .Select(ContinualReceiptResolutionPolicy.Fingerprint)))));
+                    // Retaining a saved candidate requires its checked baseline. Without it the
+                    // store rejects the hold and the next expired lease repeats inspection forever.
                     var unresolved = _stateMachine.FromTerminalError(objective,
                         inspectionFailure + "Prior operations still have unverified outcomes. Host inspection is required; no action was replayed. "
                         + "Unresolved set SHA-256 " + binding + ": "
                         + string.Join(", ", pending.Select(receipt => $"attempt {receipt.Attempt}/{receipt.ToolCallId}")))
-                        with { Status = ContinualObjectiveStatus.Uncertain, RetainVerificationCandidate = objective.VerificationCandidate is not null };
+                        with {
+                            Status = ContinualObjectiveStatus.Uncertain,
+                            RetainVerificationCandidate = ContinualVerificationCandidatePolicy.Matches(objective, objective.LastOutput ?? string.Empty),
+                            ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(objective,
+                                ContinualVerificationCandidatePolicy.ReceiptHash(objective))
+                        };
                     var applied = await _store.ApplyTransitionAsync(objective.Id, lease.Token, unresolved, executionCancellation.Token);
                     return Result(objective.Id, applied ? ContinualObjectiveProcessDisposition.Processed : ContinualObjectiveProcessDisposition.LeaseLost,
                         unresolved.Status, detail: unresolved.LastFailure);
@@ -305,6 +312,32 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
                     // no-effect retry, is not a possible effect; every other effect receipt keeps this verification-only.
                     && (objective.VerificationCandidate is not null || objective.HasPossibleSideEffects || HasSucceededEffectReceipt(objective)))
             {
+                // Only an opted-in owning host can distinguish unfinished work from an audit retry.
+                // Unknown effects, mission/correction checkpoints and strict retained-audit hosts stay verification-only.
+                if (_store.SupportsRemainingWorkContinuation && objective.Mission is null && !_acceptance.RequiresRetainedVerificationCandidate
+                    && objective.VerificationCandidate?.Provenance == "execution-checkpoint"
+                    && ContinualVerificationCandidatePolicy.Matches(objective, objective.LastOutput ?? string.Empty)
+                    && !objective.Receipts.Any(r => ContinualReceiptResolutionPolicy.NeedsInspection(r, objective.Receipts))
+                    && _executors.Get(objective.ExecutorKey) is IContinualObjectiveRemainingWork remaining
+                    && await InspectRemainingWorkAsync(remaining, new(objective, _prompts.Build(objective), lease.Token), executionCancellation.Token) is { Length: > 0 } feedback)
+                {
+                    var inspectedAt = _time.GetUtcNow();
+                    var observation = new ContinualToolReceipt(objective.Id, objective.AttemptCount, objective.LastEventSequence + 1,
+                        "remaining-work-" + Guid.NewGuid().ToString("N"), "host.remaining-work-inspection",
+                        ContinualToolReceiptState.Completed, ContinualSideEffectClass.ReadOnly,
+                        System.Text.Json.JsonSerializer.Serialize(ContinualVerificationCandidatePolicy.Expect(objective)),
+                        feedback, false, inspectedAt, inspectedAt, 0);
+                    if (!await _store.UpsertReceiptAsync(objective.Id, lease.Token, observation, executionCancellation.Token))
+                        return await LeaseLostOrStoppedAsync(objective.Id);
+                    var continuation = new ContinualObjectiveTransition(ContinualObjectiveStatus.InProgress, _time.GetUtcNow(),
+                        objective.LastProgressAtUtc, null, objective.LastOutput, objective.LastFailure,
+                        objective.LastOutputFingerprint, feedback, objective.ConsecutiveNoProgress, ReleaseLease: false)
+                    { ContinueSettledWork = true, ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(objective) };
+                    if (!await _store.ApplyTransitionAsync(objective.Id, lease.Token, continuation, executionCancellation.Token))
+                        return await LeaseLostOrStoppedAsync(objective.Id);
+                    objective = await _store.GetAsync(objective.Id, executionCancellation.Token) ?? objective;
+                    return await ExecuteAsync(objective, lease.Token, executionCancellation.Token);
+                }
                 return await ReverifyAsync(objective, lease.Token, executionCancellation.Token);
             }
 
@@ -427,7 +460,7 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
             var transition = _stateMachine.FromVerdict(refreshed, refreshed.LastOutput ?? string.Empty,
                 new(ContinualAcceptanceOutcome.VerificationUnavailable,
                     safeError + " Verification will be retried without repeating execution.") { EvaluationUnavailable = true });
-            if (_acceptance.RequiresRetainedVerificationCandidate
+            if (_acceptance.RequiresExecutionCheckpoint
                 || ContinualVerificationCandidatePolicy.RequiresCorrectionProvenance(refreshed.VerificationCandidate))
                 transition = transition with { ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(refreshed) };
             if (!await _store.ApplyTransitionAsync(objective.Id, leaseToken, transition, ct))
@@ -444,7 +477,8 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
         string leaseToken,
         CancellationToken ct)
     {
-        if (_acceptance.RequiresRetainedVerificationCandidate
+        if ((_acceptance.RequiresRetainedVerificationCandidate
+                || _acceptance.RequiresExecutionCheckpoint && objective.VerificationCandidate is not null)
             && !ContinualVerificationCandidatePolicy.RequiresCorrectionProvenance(objective.VerificationCandidate)
             && (objective.HasPossibleSideEffects || HasSucceededEffectReceipt(objective))
             && !ContinualVerificationCandidatePolicy.Matches(objective, objective.LastOutput ?? string.Empty))
@@ -478,11 +512,13 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
             objective,
             objective.LastOutput ?? string.Empty,
             verdict);
-        if (_acceptance.RequiresRetainedVerificationCandidate
+        if (_acceptance.RequiresExecutionCheckpoint
             || ContinualVerificationCandidatePolicy.RequiresCorrectionProvenance(objective.VerificationCandidate)
             || verdict.Outcome == ContinualAcceptanceOutcome.LocalResultContractHold
             || (objective.VerificationCandidate is not null && verdict.Outcome is (ContinualAcceptanceOutcome.ClosedAuditHold or ContinualAcceptanceOutcome.AuditClosureUnknownHold)))
             transition = transition with { ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(objective) };
+        if (verdict.HostCompletionReceiptsSha256 is { } hostReceipts)
+            transition = transition with { ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(objective, hostReceipts) };
         var applied = await _store.ApplyTransitionAsync(objective.Id, leaseToken, transition, ct);
         if (!applied)
             return await LeaseLostOrStoppedAsync(objective.Id, reverified: true);
@@ -500,7 +536,7 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
         string leaseToken,
         CancellationToken ct)
     {
-        if (_acceptance.RequiresRetainedVerificationCandidate && !_store.SupportsRetainedVerificationCandidates)
+        if (_acceptance.RequiresExecutionCheckpoint && !_store.SupportsRetainedVerificationCandidates)
             return await ApplyTerminalErrorAsync(objective, leaseToken, "This host cannot durably checkpoint its verification candidate; execution was not started.", false, ct);
         var executor = _executors.Get(objective.ExecutorKey);
         if (executor is null)
@@ -552,12 +588,12 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
 
             var refreshed = await _store.GetAsync(objective.Id, ct) ?? objective;
             var safeOutput = _sanitizer.Sanitize(execution.FinalOutput, 24_000) ?? string.Empty;
-            if (refreshed.Mission is not null || _acceptance.RequiresRetainedVerificationCandidate)
+            if (refreshed.Mission is not null || _acceptance.RequiresExecutionCheckpoint)
             {
                 if (!await _store.SaveVerificationCandidateAsync(objective.Id, leaseToken, safeOutput, _time.GetUtcNow(), ct))
                     throw new ContinualObjectiveLeaseLostException(objective.Id);
                 refreshed = await _store.GetAsync(objective.Id, ct) ?? refreshed;
-                if (_acceptance.RequiresRetainedVerificationCandidate && !ContinualVerificationCandidatePolicy.Matches(refreshed, safeOutput))
+                if (_acceptance.RequiresExecutionCheckpoint && !ContinualVerificationCandidatePolicy.Matches(refreshed, safeOutput))
                 {
                     var held = _stateMachine.FromVerdict(refreshed, safeOutput, new(ContinualAcceptanceOutcome.VerificationUnavailable,
                         "The retained candidate readback is missing or changed. Reconcile existing effects without repeating execution.") { EvaluationUnavailable = true });
@@ -602,8 +638,10 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
                     ContinuationFeedback = "Verified host progress was saved. Continue this same objective from its retained result without replaying actions.",
                 };
             }
-            if (_acceptance.RequiresRetainedVerificationCandidate)
+            if (_acceptance.RequiresExecutionCheckpoint)
                 transition = transition with { ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(refreshed) };
+            if (verdict.HostCompletionReceiptsSha256 is { } hostReceipts)
+                transition = transition with { ExpectedVerificationCandidate = ContinualVerificationCandidatePolicy.Expect(refreshed, hostReceipts) };
             var applied = await _store.ApplyTransitionAsync(objective.Id, leaseToken, transition, ct);
             if (!applied)
                 return await LeaseLostOrStoppedAsync(objective.Id, executed: true);
@@ -820,6 +858,17 @@ public sealed class ContinualObjectiveProcessor : IContinualObjectiveProcessor
             saved?.Status,
             executed,
             reverified);
+    }
+
+    private static async Task<string?> InspectRemainingWorkAsync(IContinualObjectiveRemainingWork inspector,
+        ContinualObjectiveExecutionRequest request, CancellationToken ct)
+    {
+        try { return await inspector.InspectRemainingWorkAsync(request, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (ContinualObjectiveLeaseLostException) { throw; }
+        catch (ContinualVerificationCommitUnknownException) { throw; }
+        // An unavailable read/authority check cannot retire the candidate or become an executor-error retry.
+        catch { return null; }
     }
 
     private async Task<ContinualAcceptanceVerdict> ValidateCurrentEvidenceAsync(ContinualObjectiveSnapshot objective,

@@ -11,7 +11,7 @@ namespace SwarmCode.Hosting.Tests;
 
 [Trait("LlmMode", "Mock")]
 [Trait("DatabaseMode", "Ephemeral")]
-public sealed class MyAppsTests : TempDirTest
+public sealed partial class MyAppsTests : TempDirTest
 {
     private CodingAppLibraryStore Store => new(Paths);
     private string Folder()

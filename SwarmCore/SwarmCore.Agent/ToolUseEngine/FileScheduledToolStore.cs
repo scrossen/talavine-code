@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -17,11 +18,19 @@ namespace SwarmCore.Agent.ToolUseEngine;
 /// and skipped by bulk reads; it never makes the rest of the journal unreadable.
 /// </summary>
 public sealed class FileScheduledToolStore(string directory, IToolJournalProtector protector,
-    string? executionLockDirectory = null, ILogger? logger = null) : IScheduledToolStore
+    string? executionLockDirectory = null, ILogger? logger = null, bool userInitiated = false) : IScheduledToolStore
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     // Unreadable records are reported once per process, not on every read.
     private static readonly ConcurrentDictionary<string, byte> ReportedUnreadable = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object HostGatesLock = new();
+    private static readonly Dictionary<string, HostGate> HostGates = new(
+        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private sealed class HostGate
+    {
+        internal readonly SemaphoreSlim Semaphore = new(1, 1);
+        internal int References;
+    }
     private const int TurnDirectoryNameLength = 32;
     private readonly string _root = Path.GetFullPath(directory);
     public static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -33,9 +42,140 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
     private string PathFor(ToolScheduleIdentity identity, string operation) => Path.Combine(TurnDirectory(identity), RecordName(operation));
 
     public async Task<IAsyncDisposable> AcquireProfileLeaseAsync(string profile, CancellationToken ct)
+    {
         // One cross-process batch owns the host's tools. Its reviewed siblings may overlap;
         // unrelated batches wait, including different profiles that could name the same tab/repo.
-        => await LockAsync("host-tool-batch", ct, executionLockDirectory);
+        // Queue local waiters before polling the OS lock. Otherwise a hot worker
+        // repeatedly reacquires the file while an older request backs off for a
+        // full second, starving interactive reads and control requests.
+        var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(executionLockDirectory ?? _root));
+        HostGate gate;
+        lock (HostGatesLock)
+        {
+            if (!HostGates.TryGetValue(key, out gate!)) HostGates[key] = gate = new();
+            gate.References++;
+        }
+        var acquired = false;
+        HostTicket? ticket = null;
+        try
+        {
+            // Publish before taking the local gate so a user request can move
+            // ahead of queued maintenance in this process as well as others.
+            ticket = HostTicket.Create(key, userInitiated);
+            await ticket.WaitForTurnAsync(ct);
+            await gate.Semaphore.WaitAsync(ct);
+            acquired = true;
+            var file = await LockAsync("host-tool-batch", ct, executionLockDirectory);
+            return new HostLease(file, ticket, key, gate);
+        }
+        catch
+        {
+            try { if (ticket is not null) await ticket.DisposeAsync(); }
+            finally
+            {
+                if (acquired) gate.Semaphore.Release();
+                ForgetHostGate(key, gate);
+            }
+            throw;
+        }
+    }
+
+    // The in-process semaphore cannot order waiters in other desktop/worker
+    // processes. An exclusively held ticket publishes each request's place.
+    // The OS releases its handle on a crash, letting the next waiter remove it.
+    private sealed class HostTicket(string path, FileStream file) : IAsyncDisposable
+    {
+        private FileStream? _file = file;
+
+        internal static HostTicket Create(string root, bool userInitiated)
+        {
+            var queue = Path.Combine(root, "host-batch-queue");
+            Directory.CreateDirectory(queue);
+            var path = Path.Combine(queue, $"{(userInitiated ? 0 : 1)}-{Stopwatch.GetTimestamp():X16}-{Guid.NewGuid():N}.ticket");
+            return new(path, new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None));
+        }
+
+        internal async Task WaitForTurnAsync(CancellationToken ct)
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var first = true;
+                foreach (var candidate in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, "*.ticket")
+                    .Where(IsTicket)
+                    .OrderBy(OrderKey, StringComparer.Ordinal))
+                {
+                    if (candidate == path) break;
+                    try
+                    {
+                        // Never retire a live request, regardless of its age.
+                        using (new FileStream(candidate, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+                        File.Delete(candidate);
+                    }
+                    catch (IOException)
+                    {
+                        if (!File.Exists(candidate)) continue;
+                        first = false;
+                        break;
+                    }
+                }
+                if (first) return;
+                await Task.Delay(25, ct);
+            }
+        }
+
+        private static bool IsTicket(string candidate)
+        {
+            var name = Path.GetFileNameWithoutExtension(candidate);
+            var prefix = name.Length == 51 ? 2 : 0;
+            return (name.Length == 49 || name.Length == 51 && name[0] is '0' or '1' && name[1] == '-')
+                && name[prefix + 16] == '-'
+                && name.Substring(prefix, 16).All(char.IsAsciiHexDigit)
+                && Guid.TryParseExact(name.AsSpan(prefix + 17), "N", out _);
+        }
+
+        private static string OrderKey(string candidate)
+        {
+            var name = Path.GetFileNameWithoutExtension(candidate);
+            return name.Length == 49 ? "1-" + name : name;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _file, null) is not { } owned) return;
+            try { await owned.DisposeAsync(); }
+            finally { File.Delete(path); }
+        }
+    }
+
+    private static void ForgetHostGate(string key, HostGate gate)
+    {
+        lock (HostGatesLock)
+        {
+            if (--gate.References != 0) return;
+            HostGates.Remove(key);
+            gate.Semaphore.Dispose();
+        }
+    }
+
+    private sealed class HostLease(FileStream file, HostTicket ticket, string key, HostGate gate) : IAsyncDisposable
+    {
+        private FileStream? _file = file;
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _file, null) is not { } owned) return;
+            try { await owned.DisposeAsync(); }
+            finally
+            {
+                try { await ticket.DisposeAsync(); }
+                finally
+                {
+                    gate.Semaphore.Release();
+                    ForgetHostGate(key, gate);
+                }
+            }
+        }
+    }
 
     public async Task<ScheduledToolRecord> RegisterAsync(ScheduledToolRecord record, JsonObject arguments, CancellationToken ct)
     {

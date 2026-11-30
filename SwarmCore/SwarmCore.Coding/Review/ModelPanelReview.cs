@@ -115,6 +115,9 @@ public sealed record ModelPanelReviewResult(
 public interface IModelPanelCompletion
 {
     Task<string> CompleteAsync(CodingLane lane, string prompt, int maxTokens, CancellationToken ct);
+    Task<ChatToolUseResponse> CompleteInertAsync(CodingLane lane, string instructions, string material, int maxTokens,
+        Func<CancellationToken, Task> admit, CancellationToken ct)
+        => throw new NotSupportedException("This host has no verified tool-free review transport.");
 }
 
 /// <summary>
@@ -123,10 +126,22 @@ public interface IModelPanelCompletion
 /// </summary>
 public sealed class RouterModelPanelCompletion(IServiceScopeFactory scopes) : IModelPanelCompletion
 {
+    public async Task<ChatToolUseResponse> CompleteInertAsync(CodingLane lane, string instructions, string material, int maxTokens,
+        Func<CancellationToken, Task> admit, CancellationToken ct)
+    {
+        using var scope = scopes.CreateScope();
+        var proof = await SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.IsCappedAsync(ct).ConfigureAwait(false)
+            && lane.LocalInferenceRoute?.Matches(lane.Provider, lane.Model) == true ? lane.LocalInferenceRoute : null;
+        var admission = new LlmProviderExecutionStartCallback(() => admit(ct).GetAwaiter().GetResult());
+        return await CodingTurnOrchestrator.RequestEditorTextAsync(scope.ServiceProvider, lane, proof, maxTokens,
+            instructions, material, ct, admission).ConfigureAwait(false);
+    }
+
     public async Task<string> CompleteAsync(CodingLane lane, string prompt, int maxTokens, CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
-        return await scope.ServiceProvider.GetRequiredService<ILlmRouter>().GenerateResponseAsync(FunctionTypes.CodingAssistant, prompt, new LlmRouterOptions
+        var router = scope.ServiceProvider.GetRequiredService<ILlmRouter>();
+        var options = new LlmRouterOptions
         {
             SourceType = "model-panel-review",
             OverrideProvider = lane.Provider,
@@ -137,7 +152,16 @@ public sealed class RouterModelPanelCompletion(IServiceScopeFactory scopes) : IM
             Temperature = 0.2f,
             RequestCancellationToken = ct,
             Interactivity = LlmInteractivity.Background,
-        }).ConfigureAwait(false);
+        };
+        if (await SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.IsCappedAsync(ct).ConfigureAwait(false))
+        {
+            options.LocalInferenceRoute = lane.LocalInferenceRoute;
+            if (options.LocalInferenceRoute is not null) options.PrivacyClass = LlmPrivacyClass.LocalOnly;
+            var response = await router.ChatWithToolsAsync(FunctionTypes.CodingAssistant, new()
+                { Options = options, Messages = [ChatMessage.Text(ChatRole.User, prompt)], Tools = [], DisableToolCalls = true }, ct).ConfigureAwait(false);
+            return response.Text ?? "";
+        }
+        return await router.GenerateResponseAsync(FunctionTypes.CodingAssistant, prompt, options).ConfigureAwait(false);
     }
 }
 
@@ -148,11 +172,12 @@ public sealed class RouterModelPanelCompletion(IServiceScopeFactory scopes) : IM
 /// another does the work correctly loses the vote, and the person sees every answer and every critique.
 /// Host-neutral: lanes come from <see cref="ICodingLaneSource"/>, completions from <see cref="IModelPanelCompletion"/>.
 /// </summary>
-public sealed class ModelPanelReviewService(
+public sealed partial class ModelPanelReviewService(
     IModelPanelCompletion completion,
     IServiceScopeFactory scopes,
     IOptions<ModelPanelReviewOptions> options,
-    ILogger<ModelPanelReviewService>? logger = null)
+    ILogger<ModelPanelReviewService>? logger = null,
+    ITaskInferenceDestinationPolicy? taskDestinations = null, SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore? taskBudgets = null)
 {
     private readonly ILogger _logger = (ILogger?)logger ?? NullLogger.Instance;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = false };
@@ -175,15 +200,13 @@ public sealed class ModelPanelReviewService(
     {
         ArgumentNullException.ThrowIfNull(request);
         var o = options.Value;
+        using var budget = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(taskBudgets, request.ConversationId);
         var question = request.Question?.Trim() ?? "";
+        if (await LocalOnlyAsync(request.ConversationId, ct).ConfigureAwait(false))
+            return Fail("Model comparison has no verified local inference destination for this task.", question, [], []);
         if (question.Length == 0) return Fail("Give the question or the text to review.", question, [], []);
 
-        IReadOnlyList<CodingLane> all;
-        using (var scope = scopes.CreateScope())
-        {
-            var source = scope.ServiceProvider.GetService<ICodingLaneSource>();
-            all = source is null ? [] : (await source.GetLanesAsync(request.ConversationId ?? "", ct).ConfigureAwait(false)).Lanes;
-        }
+        var all = await ReadLanesAsync(request.ConversationId, ct).ConfigureAwait(false);
         var apiLanes = all.Where(l => !l.IsNative).ToList();
         string ApiLaneList() => apiLanes.Count > 0 ? string.Join(", ", apiLanes.Select(l => l.Name)) : "none";
         IReadOnlyList<CodingLane> lanes;
@@ -444,10 +467,13 @@ public sealed class ModelPanelReviewService(
     }
 
     private async Task<string> CompleteAsync(CodingLane lane, string prompt, int maxTokens, ModelPanelReviewOptions o, CancellationToken ct)
+        => await DispatchAnswerAsync(lane, o, token => completion.CompleteAsync(lane, prompt, maxTokens, token), ct).ConfigureAwait(false) ?? "";
+
+    private static async Task<T> DispatchAnswerAsync<T>(CodingLane lane, ModelPanelReviewOptions o, Func<CancellationToken, Task<T>> call, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, o.TimeoutSeconds)));
-        try { return await completion.CompleteAsync(lane, prompt, maxTokens, timeout.Token).ConfigureAwait(false) ?? ""; }
+        try { return await call(timeout.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw new TimeoutException($"{lane.Route} did not answer within {o.TimeoutSeconds} seconds.");
@@ -818,7 +844,7 @@ public static class ModelPanelReviewTools
 }
 
 /// <summary>Publishes <c>review.panel</c> when the panel is enabled; the owner is the current turn's conversation.</summary>
-public sealed class ModelPanelReviewToolRegistration(IServiceProvider services) : IHostedService
+public sealed class ModelPanelReviewToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

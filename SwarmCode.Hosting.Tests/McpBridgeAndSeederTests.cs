@@ -118,14 +118,16 @@ public class LaneSeederTests
     public void Both_clis_installed_seed_native_lanes_first_and_tool_fallbacks_last()
     {
         var lanes = Seed(_ => true);
-        Assert.Equal(["claude", "codex", "gemini-cli", "openai", "claude-tools", "codex-tools"], lanes.Select(l => l.Name));
+        Assert.Equal(["claude", "codex", "gemini-cli", "openai", "claude-tools", "codex-tools", "gemini-tools"], lanes.Select(l => l.Name));
         Assert.Equal(GeminiCliNativeLaneRunner.ProviderId, lanes[2].Provider);
         Assert.Equal(ClaudeCodeNativeLaneRunner.ProviderId, lanes[0].Provider);
         Assert.Equal(CodexNativeLaneRunner.ProviderId, lanes[1].Provider);
         Assert.True(lanes[0].IsNative && lanes[1].IsNative);
         Assert.Equal(SubscriptionCliCatalog.ClaudeCodeProvider, lanes[4].Provider);
         Assert.Equal(SubscriptionCliCatalog.CodexCliProvider, lanes[5].Provider);
+        Assert.Equal(SubscriptionCliCatalog.GeminiCliProvider, lanes[6].Provider);
         Assert.False(lanes[4].IsNative);
+        Assert.False(lanes[6].IsNative);
     }
 
     [Fact]

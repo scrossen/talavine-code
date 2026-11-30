@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using SwarmCore.Agent.Abstractions;
+using SwarmCore.Coding.Commands;
 using SwarmCore.Coding.Tools.BackgroundShell;
 using SwarmCore.Missions;
 using SwarmCore.Services.Abstractions;
@@ -30,6 +31,148 @@ public sealed class BackgroundShellTests : IDisposable
         : $"sleep {seconds}";
 
     private static string Then => OperatingSystem.IsWindows() ? " & " : "; ";
+
+    [Theory]
+    [InlineData(0, false, "Review and save the command")]
+    [InlineData(1, true, "metadata or working folder changed")]
+    public async Task Project_executor_refuses_unreviewed_revision_before_admission_or_credential_lookup(
+        long revision, bool requiresSave, string reason)
+    {
+        var work = new RuntimeWorkAdmission();
+        using var manager = new BackgroundShellManager(() => throw new Exception("Command capacity was accessed."),
+            () => throw new Exception("Credentials were requested."), work: work);
+        var binding = new TaskCommandBinding("task", Guid.NewGuid(), _root, DateTime.UtcNow, _root, null, null, "directory");
+        var candidate = new ProjectCommandCandidate("test", ProjectCommandPurpose.Test, "Test", "package.json", "Declared test",
+            "npm", ["run", "test"], ".", TimeSpan.FromMinutes(1), ProjectCommandExpectedEvidence.ProcessExit, "metadata");
+        var definition = TaskProjectCommandDefinition.From(candidate) with { EnvironmentReferences = ["FIXTURE_KEY"] };
+        var reviewed = new TaskProjectCommandRevision(candidate, revision, definition)
+            { RequiresSave = requiresSave, Scope = "scope", DirectoryIdentity = "directory" };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StartProjectAsync(binding, reviewed,
+            _ => throw new Exception("Dispatch started."), _ => throw new Exception("Worker resumed."),
+            _ => throw new Exception("Report published."), null, _root, default));
+        Assert.Contains(reason, error.Message);
+        Assert.Equal(0, work.Revision);
+        Assert.Empty(manager.ListForTask(binding.TaskId));
+    }
+
+    [SwarmCore.Testing.WindowsFact]
+    public async Task Project_executor_derives_the_saved_working_folder_for_an_alternate_host()
+    {
+        using var manager = Manager();
+        var (binding, reviewed) = await ReviewedCommandAsync();
+        var shell = await manager.StartProjectAsync(binding, reviewed, _ => Task.CompletedTask, resume => resume(),
+            _ => throw new Exception("Report published."), null, _root, default);
+        var workingFolder = Path.Combine(binding.WorkingDirectory, "app");
+        Assert.Equal(workingFolder, shell.WorkingDirectory);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        BackgroundShellInfo finished;
+        do
+        {
+            finished = Assert.Single(manager.ListForTask(binding.TaskId));
+            if (finished.IsRunning) await Task.Delay(20, timeout.Token);
+        } while (finished.IsRunning);
+        Assert.Equal(0, finished.ExitCode);
+        Assert.Equal("approved", File.ReadAllText(Path.Combine(workingFolder, "pwd-proof.txt")).Trim());
+        Assert.False(File.Exists(Path.Combine(binding.WorkingDirectory, "pwd-proof.txt")));
+    }
+
+    [SwarmCore.Testing.WindowsTheory]
+    [InlineData("checkout", "working folder changed")]
+    [InlineData("command directory", "working folder changed")]
+    [InlineData("metadata", "Project metadata changed")]
+    public async Task Project_executor_refuses_stale_checkout_or_candidate_before_admission(string change, string reason)
+    {
+        var work = new RuntimeWorkAdmission();
+        using var manager = new BackgroundShellManager(() => throw new Exception("Command capacity was accessed."),
+            () => throw new Exception("Credentials were requested."), work: work);
+        var (binding, reviewed) = await ReviewedCommandAsync();
+        var root = binding.WorkingDirectory;
+        var folder = Path.Combine(root, "app");
+        var metadata = Path.Combine(root, "package.json");
+        switch (change)
+        {
+            case "checkout":
+                Directory.Move(root, root + "-original");
+                Directory.CreateDirectory(folder);
+                File.Copy(Path.Combine(root + "-original", "package.json"), metadata);
+                break;
+            case "command directory":
+                Directory.Move(folder, folder + "-original");
+                Directory.CreateDirectory(folder);
+                break;
+            case "metadata":
+                await File.WriteAllTextAsync(metadata, """{"scripts":{"build":"changed"}}""");
+                break;
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StartProjectAsync(binding, reviewed,
+            _ => Task.CompletedTask, _ => throw new Exception("Worker resumed."), _ => throw new Exception("Report published."),
+            null, _root, default));
+        Assert.Contains(reason, error.Message);
+        Assert.Equal(0, work.Revision);
+        Assert.Empty(manager.ListForTask(binding.TaskId));
+        Assert.False(File.Exists(Path.Combine(folder, "pwd-proof.txt")));
+    }
+
+    [SwarmCore.Testing.WindowsTheory]
+    [InlineData(false, "working folder changed")]
+    [InlineData(true, "Project metadata changed")]
+    public async Task Project_executor_rechecks_checkout_and_candidate_at_owned_resume(bool editMetadata, string reason)
+    {
+        using var manager = Manager();
+        var (binding, reviewed) = await ReviewedCommandAsync();
+        var folder = Path.Combine(binding.WorkingDirectory, "app");
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StartProjectAsync(binding, reviewed,
+            _ => Task.CompletedTask, resume =>
+            {
+                if (editMetadata)
+                    File.WriteAllText(Path.Combine(binding.WorkingDirectory, "package.json"), """{"scripts":{"build":"changed"}}""");
+                else
+                    File.WriteAllText(Path.Combine(folder, ".git"), "gitdir: changed");
+                resume();
+            }, _ => throw new Exception("Report published."), null, _root, default));
+        Assert.Contains(reason, error.Message);
+        Assert.Empty(manager.ListForTask(binding.TaskId));
+        Assert.False(File.Exists(Path.Combine(folder, "pwd-proof.txt")));
+    }
+
+    private async Task<(TaskCommandBinding Binding, TaskProjectCommandRevision Reviewed)> ReviewedCommandAsync()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, "checkout")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(root, "app")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(folder, "command-input.txt"), "approved\r\n");
+        await File.WriteAllTextAsync(Path.Combine(root, "command-input.txt"), "wrong folder\r\n");
+        await File.WriteAllTextAsync(Path.Combine(root, "package.json"), """{"scripts":{"build":"declared"}}""");
+        var candidate = Assert.Single((await new ProjectCommandDiscovery().DiscoverAsync(root)).Candidates);
+        var definition = TaskProjectCommandDefinition.From(candidate) with
+        {
+            RelativeDirectory = "app",
+            Executable = Path.Combine(Environment.SystemDirectory, "sort.exe"),
+            Arguments = ["command-input.txt", "/O", "pwd-proof.txt"],
+        };
+        var binding = new TaskCommandBinding("task", Guid.NewGuid(), root, DateTime.UtcNow, root, null, null,
+            Ide.TaskCreationIdentity.Capture(root));
+        var saved = new SavedTaskProjectCommand(1, candidate.MetadataFingerprint,
+            Ide.TaskCreationIdentity.Capture(Path.Combine(root, "app")), definition);
+        return (binding, TaskProjectCommandRevision.Observe(candidate, "scope", saved, root));
+    }
+
+    [Fact]
+    public void Structured_dotnet_uses_the_configured_host_and_final_child_path()
+    {
+        var name = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        var chosen = Directory.CreateDirectory(Path.Combine(_root, "chosen")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(_root, "other")).FullName;
+        File.WriteAllText(Path.Combine(chosen, name), "");
+        File.WriteAllText(Path.Combine(other, name), "");
+        var info = new ProcessStartInfo("dotnet") { WorkingDirectory = _root };
+        info.Environment["DOTNET_HOST_PATH"] = Path.Combine(chosen, name);
+        info.Environment["PATH"] = other;
+        BackgroundShellManager.ConfigureProjectExecutable(info, ["test"]);
+        Assert.Equal(Path.Combine(chosen, name), info.FileName);
+        Assert.Equal(chosen + Path.PathSeparator + other, info.Environment["PATH"]);
+        Assert.Equal(["test"], info.ArgumentList);
+    }
 
     private string BlockedDescendant(string marker, string release)
     {
@@ -186,6 +329,108 @@ public sealed class BackgroundShellTests : IDisposable
         Assert.Empty(manager.List("alice"));
         Assert.True(manager.List("bob").Single().IsRunning);
         manager.Stop("bob", theirs.Id);
+    }
+
+    [Fact]
+    public async Task Agent_operations_cannot_read_or_control_human_commands_even_with_the_id()
+    {
+        using var manager = Manager(credentials: new Credentials { ["fixture"] = "disposable-sentinel" });
+        var human = await manager.StartUserAsync("one", "echo {{secret:fixture}}" + Then + Sleep(60), _root, _ => Task.CompletedTask);
+        var agent = await manager.StartAsync("one", "echo agent-output" + Then + Sleep(60), _root);
+        Assert.Equal(BackgroundShellKind.User, human.Kind);
+        Assert.Equal(BackgroundShellKind.Agent, agent.Kind);
+        Assert.Equal(agent.Id, Assert.Single(manager.List("one")).Id);
+        Assert.Equal(2, manager.ListForTask("one").Count);
+        Assert.Throws<InvalidOperationException>(() => manager.Peek("one", human.Id));
+        Assert.Throws<InvalidOperationException>(() => manager.Forget("one", human.Id));
+        Assert.Throws<InvalidOperationException>(() => manager.Stop("one", human.Id));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ReadAsync("one", human.Id));
+        Assert.Throws<InvalidOperationException>(() => manager.StopForTask("two", human.Id));
+        var timeout = Stopwatch.StartNew();
+        while ((!manager.Peek("one", agent.Id).Contains("agent-output") ||
+            !(await manager.InspectForTaskAsync("one", human.Id, null)).Output.Contains("{{secret:fixture}}")) && timeout.Elapsed < TimeSpan.FromSeconds(10))
+            await Task.Delay(20);
+        var output = await manager.InspectForTaskAsync("one", human.Id, "SECRET:FIXTURE");
+        Assert.Equal(1, output.MatchCount);
+        Assert.DoesNotContain("disposable-sentinel", output.Output);
+        Assert.Equal(1, (await manager.InspectForTaskAsync("one", agent.Id, "AGENT-output")).MatchCount);
+        Assert.Contains("agent-output", (await manager.ReadAsync("one", agent.Id)).Output);
+        Assert.Equal(1, manager.StopAll("one"));
+        Assert.True(Assert.Single(manager.ListForTask("one")).IsRunning);
+        Assert.Equal(BackgroundShellStatus.Stopped, manager.StopForTask("one", human.Id).Status);
+        Assert.True(manager.ForgetForTask("one", human.Id));
+    }
+
+    [SwarmCore.Testing.WindowsFact]
+    public async Task Replaced_checkout_after_preflight_never_executes_in_the_replacement()
+    {
+        using var manager = Manager();
+        var root = Directory.CreateDirectory(Path.Combine(_root, "checkout")).FullName;
+        var original = Ide.TaskCreationIdentity.Capture(root);
+        var checks = 0;
+        Task Check(CancellationToken ct)
+        {
+            if (Ide.TaskCreationIdentity.Capture(root) != original) throw new InvalidOperationException("Checkout replaced.");
+            if (++checks == 1)
+            {
+                // The last successful identity check has returned its observation; another process
+                // moves the directory before CreateProcess consumes the working-directory path.
+                Directory.Move(root, root + "-old");
+                Directory.CreateDirectory(root);
+            }
+            return Task.CompletedTask;
+        }
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            manager.StartUserAsync("one", "echo wrong>wrong.txt", root, Check));
+        Assert.Equal("Checkout replaced.", error.Message);
+        Assert.Empty(manager.ListForTask("one"));
+        Assert.False(File.Exists(Path.Combine(root, "wrong.txt")));
+    }
+
+    [Fact]
+    public void Literal_search_crosses_contiguous_ring_boundary_but_never_omitted_output()
+    {
+        var buffer = new ShellOutputBuffer(3, 3);
+        buffer.Append("abcdef");
+        Assert.Equal(1, ShellOutputBuffer.Inspect(buffer.Capture(), 6, "CD").MatchCount);
+        buffer.Append("def");
+        var output = ShellOutputBuffer.Inspect(buffer.Capture(), 6, "cd");
+        Assert.Equal(0, output.MatchCount);
+        Assert.Equal(3, output.RetentionOmittedCharacters);
+        Assert.Equal(0, output.OmittedCharacters);
+        Assert.StartsWith("abc", output.Output);
+        Assert.EndsWith("def", output.Output);
+        Assert.Equal(1, ShellOutputBuffer.Inspect(buffer.Capture(), 2, "ABC").MatchCount);
+        Assert.Equal(4, ShellOutputBuffer.Inspect(buffer.Capture(), 2, ".*").OmittedCharacters);
+        Assert.Equal(0, ShellOutputBuffer.Inspect(buffer.Capture(), 2, ".*").MatchCount);
+    }
+
+    [Fact]
+    public void Search_shows_literal_hits_in_retained_text_outside_the_default_view()
+    {
+        var buffer = new ShellOutputBuffer(1000, 1000);
+        buffer.Append(new string('a', 480) + "first-[hit]" + new string('b', 2000) + "second-[HIT]" + new string('c', 480));
+        var captured = buffer.Capture();
+        Assert.DoesNotContain("hit", ShellOutputBuffer.Inspect(captured, 300, null).Output, StringComparison.OrdinalIgnoreCase);
+        var results = ShellOutputBuffer.Inspect(captured, 300, "[Hit]");
+        Assert.Equal(2, results.MatchCount);
+        Assert.StartsWith("[hit]", results.Output);
+        Assert.Contains("second-[HIT]", results.Output);
+        Assert.Equal(buffer.Written - 2000, results.RetentionOmittedCharacters);
+        Assert.Equal(2000 - (5 + 64) - (64 + 5 + 64), results.OmittedCharacters);
+    }
+
+    [Fact]
+    public void Search_opens_on_the_first_match_even_when_a_tall_log_fits_the_character_limit()
+    {
+        var buffer = new ShellOutputBuffer(2048, 2048);
+        var before = string.Concat(Enumerable.Repeat("short\n", 200));
+        buffer.Append(before + "found: details\n");
+        var view = ShellOutputBuffer.Inspect(buffer.Capture(), 4096, "FOUND");
+        Assert.StartsWith("found: details", view.Output);
+        Assert.Equal(1, view.MatchCount);
+        Assert.Equal(before.Length, view.OmittedCharacters);
+        Assert.Equal(0, view.RetentionOmittedCharacters);
     }
 
     [Fact]

@@ -106,6 +106,8 @@ public sealed class JsonFileCodingScheduleStore : ICodingScheduleStore
                 CreatedUtc = current.CreatedUtc,
                 CreatedBySessionId = current.CreatedBySessionId,
                 Revision = current.Revision + 1,
+                PromptHistory = edited.Prompt == current.Prompt ? current.PromptHistory
+                    : SwarmCore.Agent.Runtime.AgentInstructionRevisionPolicy.Retain(current.PromptHistory, current.Prompt, DateTimeOffset.UtcNow),
                 Run = current.Run with { NextRunUtc = edited.Run.NextRunUtc },
             };
             await WriteAsync(path, stored, ct).ConfigureAwait(false);

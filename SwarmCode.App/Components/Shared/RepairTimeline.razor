@@ -1,0 +1,21 @@
+@namespace SwarmCode.App.Components.Shared
+@using SwarmCore.Coding.Observability
+@using SwarmCode.App.Services
+<section class="sc-repair-timeline" aria-label="Repair progress">
+    <h3>@GoalProgressView.Text(Progress.Title, 200)</h3>
+    <p class="sc-muted">Recorded milestones for this repair. Dates between stages are not reconstructed.</p>
+    <ol class="sc-repair-track">
+        @foreach (var step in Progress.Steps)
+        {
+            <li class="sc-repair-step sc-repair-step--@step.State" aria-current="@(step.State == "current" ? "step" : null)">
+                <span class="sc-repair-step__dot" aria-hidden="true">@(step.State == "complete" ? "✓" : step.State == "attention" ? "!" : "○")</span>
+                <strong>@step.Label</strong><span class="sc-muted">@step.State</span>
+                <span class="sc-repair-step__explain">@step.Detail</span>
+            </li>
+        }
+    </ol>
+    <p role="status">@GoalProgressView.Text(Progress.Note, 1000)</p>
+    @if (Progress.GoalId is { } goal) { <a class="sc-btn" href="@($"/goals/{goal}/progress")">Inspect linked goal</a> }
+    @if (Progress.SessionId is { } session) { <a class="sc-btn" href="@AppNavigation.SessionUrl(session)">Open repair session</a> }
+</section>
+@code { [Parameter, EditorRequired] public RepairProgressView Progress { get; set; } = null!; }

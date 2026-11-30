@@ -33,16 +33,41 @@ public static class CodingGoalAcceptancePolicy
                 "A retained operation still has an unverified outcome. Host inspection is required before completion can be audited; do not replay it.")
                 { EvaluationUnavailable = true });
 
-        var current = history.Where(receipt => receipt.Attempt == objective.AttemptCount).ToArray();
-        var prior = history.Where(receipt => receipt.Attempt != objective.AttemptCount).ToArray();
+        var evidenceAttempt = objective.AttemptCount;
+        if (objective.VerificationCandidatePending && objective.VerificationCandidate is { } candidate)
+        {
+            // A verification-only lease advances AttemptCount without executing tools. Only the
+            // immutable host checkpoint can bind its prior execution receipts to this exact output.
+            if (candidate.Provenance != "execution-checkpoint"
+                || !ContinualVerificationCandidatePolicy.Matches(objective, objective.LastOutput ?? string.Empty)
+                || !string.Equals(request.FinalOutput, objective.LastOutput, StringComparison.Ordinal)
+                || candidate.CapturedAtUtc == default || candidate.CapturedAtUtc > DateTimeOffset.UtcNow
+                || history.Any(receipt => receipt.Attempt == candidate.ExecutionAttempt
+                    && (receipt.StartedAtUtc == default || receipt.StartedAtUtc > candidate.CapturedAtUtc
+                        || receipt.State == ContinualToolReceiptState.Completed
+                            && (receipt.CompletedAtUtc is null || receipt.CompletedAtUtc < receipt.StartedAtUtc
+                                || receipt.CompletedAtUtc > candidate.CapturedAtUtc)))
+                || history.Any(receipt => receipt.Attempt > candidate.ExecutionAttempt && receipt.WasDispatched
+                    && ContinualSideEffects.MayAffectTaskResources(receipt.SideEffect)))
+                return Task.FromResult(new ContinualAcceptanceVerdict(ContinualAcceptanceOutcome.VerificationUnavailable,
+                    "The saved execution checkpoint does not bind this exact output, task authority and receipt chronology. Preserve the result and inspect its host proof without replaying actions.")
+                    { EvaluationUnavailable = true });
+            evidenceAttempt = candidate.ExecutionAttempt;
+        }
+
+        var current = history.Where(receipt => receipt.Attempt == evidenceAttempt).ToArray();
+        var prior = history.Where(receipt => receipt.Attempt != evidenceAttempt).ToArray();
         var summary = prior.Length == 0 ? null : PriorOutcomeSummary(objective.Id, prior, history, ct);
         var evidence = current.Select(receipt => new DeliveryAuditEvidenceReceipt(receipt.ToolCallId, receipt.ToolName,
             !receipt.WasDispatched ? "SKIPPED/NOT EXECUTED"
                 : receipt.State == ContinualToolReceiptState.Started ? "STARTED/OUTCOME UNKNOWN"
                 : receipt.IsError ? "ERROR" : "ok", receipt.SideEffect.ToString(), receipt.InputJson, receipt.Result)
             { HostResolution = ContinualReceiptResolutionPolicy.IsResolved(receipt, history) ? receipt.HostResolution : null });
-        if (!ContinualDeliveryAuditEvidence.TryFormat(evidence, out var formatted)
-            || (long)formatted.Length + (summary?.Length ?? 0) > ContinualDeliveryAuditEvidence.MaximumCharacters)
+        var fits = ContinualDeliveryAuditEvidence.TryFormat(evidence, out var formatted)
+            && (long)formatted.Length + (summary?.Length ?? 0) <= ContinualDeliveryAuditEvidence.MaximumCharacters;
+        if (!fits) fits = ContinualAuditEvidenceEncoding.TryFormat(current, true, history, out formatted)
+            && (long)formatted.Length + (summary?.Length ?? 0) <= ContinualDeliveryAuditEvidence.MaximumCharacters;
+        if (!fits)
             return FreshProof("The current attempt's complete evidence exceeds one lossless delivery audit, or contains previously truncated evidence.");
 
         var possibleEffects = request.HasPossibleSideEffects || history.Any(receipt => receipt.WasDispatched
@@ -58,6 +83,7 @@ public static class CodingGoalAcceptancePolicy
         return inner.EvaluateAsync(request with
         {
             Receipts = current, HasPossibleSideEffects = possibleEffects,
+            UseProviderInvocationBudget = true,
             UseHostReceiptResolutions = true, HostPriorOutcomeSummary = summary,
         }, ct);
     }

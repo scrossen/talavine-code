@@ -1,0 +1,11 @@
+@page "/goals/{GoalId:guid}/progress"
+@inject AppState App
+<PageTitle>Goal progress - @DesktopHost.ApplicationTitle</PageTitle>
+<div class="sc-page"><header class="sc-topbar"><div><h1 class="sc-topbar__title">Goal progress</h1><p class="sc-topbar__copy">See what happened and what needs you next.</p></div></header>
+    <GoalProgressPanel GoalId="GoalId" Reader="App.GoalProgressReader" ReadConversationTitle="ReadTitleAsync" />
+</div>
+@code {
+    [Parameter] public Guid GoalId { get; set; }
+    private async Task<string?> ReadTitleAsync(string conversation, CancellationToken ct)
+        => (await App.Sessions.GetAsync(conversation, ct))?.Title;
+}

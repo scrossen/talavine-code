@@ -67,6 +67,8 @@ public sealed class CodexNativeLaneRunnerTests : IDisposable
         Assert.Contains($"mcp_servers.swarmcode.args=['--mcp-server','--repo','{_repo}']", args);
         // The launch names the conversation it serves, so host services the bridge forwards to act for it.
         Assert.Contains(@"mcp_servers.swarmcode.env={SWARMCODE_HOME='C:\data',SWARMCODE_CONVERSATION_ID='conv'}", args);
+        Assert.Contains("features.computer_use=false", args);
+        Assert.Contains("features.browser_use=false", args);
     }
 
     [Theory]

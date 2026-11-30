@@ -7,22 +7,30 @@ public sealed class FileConversationJobStore(SwarmCodeDataPaths paths)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly object _gate = new();
+    private readonly FileTaskOwnership _ownership = new(paths);
+    internal FileTaskOwnership Ownership => _ownership;
 
     public ConversationJob? Load(string conversationId)
     {
         lock (_gate)
         {
             var path = PathFor(conversationId);
-            return File.Exists(path) ? JsonSerializer.Deserialize<ConversationJob>(File.ReadAllText(path), Json)
-                ?? throw new InvalidDataException("The saved job could not be read.") : null;
+            if (!File.Exists(path)) return null;
+            var bytes = File.ReadAllBytes(path);
+            var saved = JsonSerializer.Deserialize<ConversationJob>(bytes, Json) ?? throw new InvalidDataException("The saved job could not be read.");
+            return saved with { ReadBaseline = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) };
         }
     }
 
     public void Save(string conversationId, ConversationJob job)
     {
+        var attached = _ownership.IsBound(conversationId);
+        using var owner = _ownership.Write(conversationId);
         lock (_gate)
         {
             var path = PathFor(conversationId);
+            if (!attached && (File.Exists(path) ? Load(conversationId)?.ReadBaseline : null) != job.ReadBaseline)
+                throw new InvalidOperationException("The saved task changed. Reload it before saving.");
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -41,7 +49,8 @@ public sealed class FileConversationJobStore(SwarmCodeDataPaths paths)
 
     public void Delete(string conversationId)
     {
-        lock (_gate) File.Delete(PathFor(conversationId));
+        using var owner = _ownership.Write(conversationId, cleanup: true);
+        lock (_gate) { var path = PathFor(conversationId); if (File.Exists(path)) File.Delete(path); }
     }
 
     private string PathFor(string conversationId)
@@ -53,6 +62,17 @@ public sealed class FileConversationJobStore(SwarmCodeDataPaths paths)
 
 public sealed record ConversationJob
 {
+    public bool PlanMode { get; init; }
+    public long PlanRevision { get; init; }
+    public Guid? LastPlanCommand { get; init; }
+    public DateTime ProposalPlanUpdatedUtc { get; init; }
+    public string? ProposalId { get; init; }
+    public string? ProposalText { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? ReadBaseline { get; init; }
+    public IReadOnlyList<SwarmCore.Agent.Runtime.RouteSwitchReceipt> RouteSwitches { get; init; } = [];
+    public string? RouteSwitchTurnId { get; init; }
+    public bool LocalInferenceOnly { get; init; }
     public string State { get; init; } = "Idle";
     public bool IsGoal { get; init; }
     public SwarmCore.Abstractions.Collaboration.TurnAssistanceOptions? Assistance { get; init; }

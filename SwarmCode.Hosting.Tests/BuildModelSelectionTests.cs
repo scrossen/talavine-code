@@ -3,6 +3,10 @@ using Microsoft.Extensions.DependencyInjection;
 using SwarmCore.Coding.Routing;
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.LlmRouting.Configuration;
 
 namespace SwarmCode.Hosting.Tests;
 
@@ -11,6 +15,34 @@ namespace SwarmCode.Hosting.Tests;
 public sealed class BuildModelSelectionTests : TempDirTest
 {
     private const string LocalEndpoint = "http://127.0.0.1:19432";
+
+    [Fact]
+    public async Task EmptyProfileCatalogOffersInstalledSubscriptionWithoutRepositoryOrDefaultMutation()
+    {
+        Directory.CreateDirectory(Paths.RootDirectory);
+        var preferences = Path.Combine(Paths.RootDirectory, "preferences.json");
+        const string saved = "{\"defaultLane\":\"preserved\",\"defaultModel\":\"preserved-model\"}";
+        File.WriteAllText(preferences, saved);
+        var started = new StartProbe();
+        await using var catalog = new ModelSelectionCatalog(new()
+        {
+            RepositoryRoot = Paths.RootDirectory, DataPaths = Paths,
+            Configuration = new ConfigurationBuilder().Build(),
+            ConfigureServices = services =>
+            {
+                services.RemoveAll<IPostConfigureOptions<CodingLaneOptions>>();
+                services.AddSingleton<IPostConfigureOptions<CodingLaneOptions>>(sp => new DefaultLaneSeeder(
+                    sp.GetRequiredService<ILlmApiKeyProvider>(), sp.GetRequiredService<LlmProvidersOptions>(),
+                    provider => provider == SubscriptionCliCatalog.CodexCliProvider));
+                services.AddSingleton<Microsoft.Extensions.Hosting.IHostedService>(started);
+            }
+        });
+        var subscription = catalog.Lanes.Where(lane => SubscriptionCliCatalog.IsSubscriptionCliProvider(catalog.Provider(lane))).ToArray();
+        Assert.Contains(subscription, lane => !lane.IsNative && lane.Provider == SubscriptionCliCatalog.CodexCliProvider);
+        Assert.All(subscription, lane => Assert.False(string.IsNullOrWhiteSpace(lane.Model)));
+        Assert.Equal(saved, File.ReadAllText(preferences)); Assert.False(started.Started);
+        Assert.Empty(await new WorkspaceSessionCatalog(Paths).ListAsync(Paths.RootDirectory));
+    }
 
     [Fact]
     public async Task Pre_build_catalog_discovers_installed_Ollama_models_without_starting_a_workspace_or_inference()

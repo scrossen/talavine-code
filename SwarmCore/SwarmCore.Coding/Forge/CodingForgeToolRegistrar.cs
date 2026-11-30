@@ -16,7 +16,7 @@ namespace SwarmCore.Coding.Forge
     /// <see cref="ForgeServiceCollectionExtensions.AddSwarmCoreCodingForge"/> publishes them; publication grants no
     /// authority (profile, scope, broker and mission fence still decide).
     /// </summary>
-    public sealed class CodingForgeToolRegistrar(IServiceProvider services) : IHostedService
+    public sealed class CodingForgeToolRegistrar(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
     {
         public static IReadOnlyList<string> ForgeToolIds { get; } =
         [

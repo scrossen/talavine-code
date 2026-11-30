@@ -486,7 +486,8 @@ Reply now with only the JSON object.
             StopReason = toolCalls.Count > 0 ? ChatStopReason.ToolUse : ChatStopReason.EndTurn,
             Usage = null,
             Provider = ProviderName,
-            Model = model
+            Model = model,
+            ModelIdentity = new(null),
         };
     }
 
@@ -667,4 +668,17 @@ public sealed class CodexCliToolUseProvider : SubscriptionCliToolUseProviderBase
 
     public override string ProviderName => SubscriptionCliProviders.CodexCli;
     protected override string DefaultModel => SubscriptionCliModels.CodexCliDefault;
+}
+
+public sealed class GeminiCliToolUseProvider : SubscriptionCliToolUseProviderBase
+{
+    public GeminiCliToolUseProvider(
+        GeminiCliLlmProvider provider,
+        ILogger<GeminiCliToolUseProvider> logger)
+        : base(provider, logger)
+    {
+    }
+
+    public override string ProviderName => SubscriptionCliProviders.GeminiCli;
+    protected override string DefaultModel => SubscriptionCliModels.GeminiCliDefault;
 }

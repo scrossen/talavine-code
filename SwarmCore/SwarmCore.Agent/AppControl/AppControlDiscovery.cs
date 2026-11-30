@@ -127,13 +127,13 @@ public sealed class LoopbackDiscoveryDirectory(string directory)
 
     public string PathFor(string app) => Path.Combine(Directory, Sanitize(app) + ".json");
 
-    public bool Publish(AppControlEndpoint endpoint)
+    public bool Publish(AppControlEndpoint endpoint, bool requirePrivateAcl = false)
     {
         System.IO.Directory.CreateDirectory(Directory);
         var path = PathFor(endpoint.App);
         if (Read(path) is { } existing && existing.ProcessId != endpoint.ProcessId && IsLive(existing)) return false;
         endpoint = endpoint with { ProcessStartUtc = endpoint.ProcessStartUtc ?? StartTime(endpoint.ProcessId) };
-        WritePrivate(path, JsonSerializer.Serialize(endpoint, Json));
+        WritePrivate(path, JsonSerializer.Serialize(endpoint, Json), requirePrivateAcl);
         return true;
     }
 
@@ -195,16 +195,32 @@ public sealed class LoopbackDiscoveryDirectory(string directory)
         return endpoint.ProcessStartUtc is not { } recorded || Math.Abs((started.Value - recorded).TotalSeconds) < 2;
     }
 
-    private void WritePrivate(string path, string content)
+    private void WritePrivate(string path, string content, bool requirePrivateAcl = false)
     {
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         // Created owner-only from the start: no window in which another local user can read the token.
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        using (var stream = new FileStream(temporary, options))
-        using (var writer = new StreamWriter(stream))
-            writer.Write(content);
-        File.Move(temporary, path, overwrite: true);
+        try
+        {
+            using (var stream = OperatingSystem.IsWindows() && requirePrivateAcl ? CreateUserOnly(temporary) : new FileStream(temporary, options))
+            using (var writer = new StreamWriter(stream))
+                writer.Write(content);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static FileStream CreateUserOnly(string path)
+    {
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new UnauthorizedAccessException("Could not identify the task owner.");
+        var acl = new System.Security.AccessControl.FileSecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(user, System.Security.AccessControl.FileSystemRights.FullControl,
+            System.Security.AccessControl.AccessControlType.Allow));
+        return new FileInfo(path).Create(FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.FullControl, FileShare.None, 4096, FileOptions.None, acl);
     }
 
     private static AppControlEndpoint? Read(string path, bool requireReadable = false)

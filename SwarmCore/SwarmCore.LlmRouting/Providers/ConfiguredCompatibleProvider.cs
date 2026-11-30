@@ -21,7 +21,7 @@ public class ConfiguredCompatibleProvider : OpenAILlmProvider, IToolUseProviderS
         ToolUseProvider = new OpenAIStyleToolUseProvider(source.Provider, BaseUrl + "/chat/completions",
             async ct => source.RequiresApiKey
                 ? new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", await GetApiKeyAsync().WaitAsync(ct)) : null,
-            http, logging.CreateLogger<OpenAIStyleToolUseProvider>());
+            http, logging.CreateLogger<OpenAIStyleToolUseProvider>(), preserveReasoning: source.PreserveReasoning);
     }
     public override string ProviderName => source.Provider;
     protected override bool RequiresApiKey => source.RequiresApiKey;
@@ -31,7 +31,8 @@ public class ConfiguredCompatibleProvider : OpenAILlmProvider, IToolUseProviderS
     protected override IReadOnlyList<string> CatalogModelPrefixes => [];
     protected override IReadOnlyList<string> PreferredModels => DefaultModels;
     protected override IReadOnlyList<string> VisionModels => [];
-    public override bool SupportsVision(string model) => false; // Do not invent endpoint capabilities.
+    public override bool SupportsVision(string model) => source.SupportsImages &&
+        string.Equals(source.Model, model, StringComparison.OrdinalIgnoreCase);
     public override bool SupportsEmbeddings => false;
     public override string? DefaultEmbeddingModel => null;
     public override bool SupportsModel(string model) => !string.IsNullOrWhiteSpace(model);

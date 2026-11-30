@@ -7,6 +7,12 @@ namespace SwarmCore.Coding.Tests;
 
 public sealed class CodingRoutingPolicyTests
 {
+    [Theory]
+    [InlineData("Exact Policy route Local/model is unavailable or unsupported for agent-chat.", LaneOutcomeKind.RouteUnavailable)]
+    [InlineData("No progress after 3 consecutive attempts. Exact Profile route Local/model is unavailable or unsupported for agent-chat.", LaneOutcomeKind.RouteUnavailable)]
+    [InlineData("The route document is unavailable in this folder.", LaneOutcomeKind.Failed)]
+    public void Exact_route_admission_failures_are_cooled_down(string error, LaneOutcomeKind expected)
+        => Assert.Equal(expected, RefusalDetector.ClassifyError(error));
     private sealed class Runner(bool refuse = false) : IAgentTurnRunner
     {
         public List<AgentTurnRequest> Seen { get; } = [];
@@ -72,19 +78,79 @@ public sealed class CodingRoutingPolicyTests
     }
 
     [Fact]
-    public async Task WithoutStopOnRefusalADeclineHandsOffToTheDeclinePreferredLaneFirst()
+    public async Task WithoutStopOnRefusalADeclineTriesOtherStandardModelsFirstAndAbliteratedLast()
     {
-        var runner = new SelectiveRunner("OpenRouter");
+        var runner = new SelectiveRunner("OpenRouter", "GeminiCli");
         var events = await Run(runner, Request with { StopOnRefusal = false, DisableRouteFallback = true },
-            new("first", "OpenRouter", "one"), new("local", "Ollama", "two"), new("open", "Venice", "uncensored") { PreferOnDecline = true });
-        // The decline-preferred lane is tried before the lane order would reach it, and the inner router stays pinned to each lane's route.
-        Assert.Equal(new[] { "OpenRouter", "Venice" }, runner.Seen.Select(r => r.ProviderOverride));
+            new("first", "OpenRouter", "one"),
+            new("second", "GeminiCli", "gemini-4-neon-high"),
+            new("abliterated", "Ollama", "qwen-abliterated") { PreferOnDecline = true, ModelLocation = CodingModelLocation.ThisDevice });
+        // Standard models from other providers are tried first; the local abliterated model is the final option.
+        Assert.Equal(new[] { "OpenRouter", "GeminiCli", "Ollama" }, runner.Seen.Select(r => r.ProviderOverride));
         Assert.All(runner.Seen, r => Assert.True(r.DisableRouteFallback));
-        var handOff = Assert.Single(events.OfType<CodingLaneHandOff>());
-        Assert.Equal(LaneOutcomeKind.Refused, handOff.Outcome);
-        Assert.Equal("open", handOff.To.Name);
+        Assert.Equal(2, events.OfType<CodingLaneHandOff>().Count());
         Assert.Empty(events.OfType<CodingLanesExhausted>());
         Assert.Contains(events.OfType<TurnCompleted>(), t => t.FinalText == "Here is the complete answer.");
+    }
+
+    [Fact]
+    public async Task ComputerUseToolPolicyBlockTriggersRefusalHandoffToNextModel()
+    {
+        var seen = new List<AgentTurnRequest>();
+        var runner = new ScriptedToolPolicyRunner(seen);
+        var events = await Run(runner, Request with { StopOnRefusal = false },
+            new("codex", "CodexCli", "codex-cli:default"),
+            new("gemini", "GeminiCli", "gemini-cli:default"),
+            new("abliterated", "Ollama", "huihui/qwen3.8-abliterated") { PreferOnDecline = true, ModelLocation = CodingModelLocation.ThisDevice });
+        Assert.Equal(new[] { "CodexCli", "GeminiCli" }, seen.Select(r => r.ProviderOverride));
+        var handOff = Assert.Single(events.OfType<CodingLaneHandOff>());
+        Assert.Equal(LaneOutcomeKind.Refused, handOff.Outcome);
+        Assert.Equal("gemini", handOff.To.Name);
+        Assert.Empty(events.OfType<CodingLanesExhausted>());
+    }
+
+    private sealed class ScriptedToolPolicyRunner(List<AgentTurnRequest> seen) : IAgentTurnRunner
+    {
+        public async IAsyncEnumerable<TurnEvent> RunAsync(AgentTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            seen.Add(request); await Task.Yield();
+            if (request.ProviderOverride == "CodexCli")
+            {
+                yield return new ToolCallCompleted("t1", "c1", "codex.mcp_tool",
+                    "Computer Use has been stopped for this turn because it could not determine the current browser URL on Windows with enough confidence to enforce policy.",
+                    true, TimeSpan.Zero);
+                yield return new TurnCompleted("t1", "The browser safety check stopped access to comment statistics.", TimeSpan.Zero);
+            }
+            else
+            {
+                yield return new TurnCompleted("t2", "Posted the reply cleanly.", TimeSpan.Zero);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task RefusalBackstopReachesAbliteratedModelEvenWhenMaxLanesReached()
+    {
+        var runner = new SelectiveRunner("CodexCli", "GeminiCli");
+        var services = new ServiceCollection(); services.AddSingleton<IAgentTurnRunner>(runner);
+        var orchestrator = TestOrchestrator.Create(services, new()
+        {
+            MaxLanesPerRequest = 2,
+            Lanes =
+            [
+                new("codex", "CodexCli", "codex-cli:default"),
+                new("gemini", "GeminiCli", "gemini-cli:default"),
+                new("abliterated", "Ollama", "huihui/qwen3.8-abliterated") { PreferOnDecline = true, ModelLocation = CodingModelLocation.ThisDevice },
+            ],
+        }, new(), out var provider);
+        using (provider)
+        {
+            var events = new List<TurnEvent>();
+            await foreach (var evt in orchestrator.RunAsync(Request with { StopOnRefusal = false })) events.Add(evt);
+            Assert.Equal(new[] { "CodexCli", "GeminiCli", "Ollama" }, runner.Seen.Select(r => r.ProviderOverride));
+            Assert.Contains(events.OfType<TurnCompleted>(), t => t.FinalText == "Here is the complete answer.");
+            Assert.Empty(events.OfType<CodingLanesExhausted>());
+        }
     }
 
     [Fact]
@@ -98,13 +164,23 @@ public sealed class CodingRoutingPolicyTests
     }
 
     [Fact]
-    public void HandOffCandidatesPutDeclinePreferredLanesFirstOnlyAfterADecline()
+    public void HandOffCandidatesTryOtherStandardModelsFirstAndLocalAbliteratedLastOnRefusal()
     {
-        CodingLane a = new("a", "P", "1"), b = new("b", "Q", "2") { PreferOnDecline = true }, c = new("c", "R", "3"), d = new("d", "S", "4") { PreferOnDecline = true };
-        Assert.Equal(["b", "d", "c"], CodingRoutingPolicy.HandOffCandidates([a, b, c, d], [a], LaneOutcomeKind.Refused).Select(l => l.Name));
-        Assert.Equal(["b", "d", "c"], CodingRoutingPolicy.HandOffCandidates([a, b, c, d], [a], LaneOutcomeKind.PartialRefusal).Select(l => l.Name));
-        Assert.Equal(["b", "c", "d"], CodingRoutingPolicy.HandOffCandidates([a, b, c, d], [a], LaneOutcomeKind.RouteUnavailable).Select(l => l.Name));
-        Assert.Equal(["b", "c", "d"], CodingRoutingPolicy.HandOffCandidates([a, b, c, d], [a], LaneOutcomeKind.Failed).Select(l => l.Name));
+        CodingLane a = new("codex", "CodexNative", "default"),
+            b = new("gemini", "GeminiCliNative", "default"),
+            c = new("venice", "Venice", "uncensored") { PreferOnDecline = true },
+            d = new("abliterated", "Ollama", "qwen-abliterated") { PreferOnDecline = true, ModelLocation = CodingModelLocation.ThisDevice },
+            e = new("codex-tools", "CodexCli", "default");
+        // Refusal: other provider family standard model first, then same family, then cloud reduced-refusal, then local abliterated last.
+        Assert.Equal(["gemini", "codex-tools", "venice", "abliterated"],
+            CodingRoutingPolicy.HandOffCandidates([a, b, c, d, e], [a], LaneOutcomeKind.Refused).Select(l => l.Name));
+        Assert.Equal(["gemini", "codex-tools", "venice", "abliterated"],
+            CodingRoutingPolicy.HandOffCandidates([a, b, c, d, e], [a], LaneOutcomeKind.PartialRefusal).Select(l => l.Name));
+        // Non-refusal keeps ordinary lane order.
+        Assert.Equal(["gemini", "venice", "abliterated", "codex-tools"],
+            CodingRoutingPolicy.HandOffCandidates([a, b, c, d, e], [a], LaneOutcomeKind.RouteUnavailable).Select(l => l.Name));
+        Assert.Equal(["gemini", "venice", "abliterated", "codex-tools"],
+            CodingRoutingPolicy.HandOffCandidates([a, b, c, d, e], [a], LaneOutcomeKind.Failed).Select(l => l.Name));
     }
 
     [Fact]

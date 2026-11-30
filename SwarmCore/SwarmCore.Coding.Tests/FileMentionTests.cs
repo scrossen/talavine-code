@@ -69,6 +69,75 @@ public sealed class FileMentionTests : IDisposable
     }
 
     [Fact]
+    public async Task Explicit_files_preserve_ordinary_ignored_content_and_protect_sensitive_ignored_sources()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "*.txt\n.env.local\n");
+        await File.WriteAllTextAsync(Path.Combine(_root, "local.txt"), "ordinary-local-file");
+        await File.WriteAllTextAsync(Path.Combine(_root, ".env.local"), "hidden-local-file");
+        var result = await FileMentions.ExpandAsync("@local.txt @.env.local", _root, null, default);
+        Assert.Contains("ordinary-local-file", result.LaneMessage);
+        Assert.DoesNotContain("hidden-local-file", result.LaneMessage);
+        Assert.Equal(["Included", "Withheld"], result.Sources.Select(s => s.Decision));
+        Assert.Null(result.Sources[1].Label);
+    }
+
+    [Fact]
+    public async Task Editor_selection_keeps_its_buffer_range_and_withholds_credential_sources()
+    {
+        var editor = new SwarmCore.Coding.Ide.IdeDocumentContext("src/Program.cs", "csharp", Guid.NewGuid().ToString(),
+            2, new string('a', 64), true, 3, 4, 3, 7, "abc");
+        var (message, row) = await EditorPromptEvidence.AppendAsync("explain", _root, editor, default);
+        Assert.Contains("\"selectionText\":\"abc\"", message);
+        Assert.Equal((3, 4, 3, 7), (row.StartLine, row.StartColumn, row.EndLine, row.EndColumn));
+        Assert.Equal(3, row.Characters);
+        var denied = await EditorPromptEvidence.AppendAsync("explain", _root,
+            editor with { SelectionText = "password=\"fixture-private-pass\"" }, default);
+        Assert.Equal("explain", denied.Message);
+        Assert.Null(denied.Source.Label);
+        Assert.Equal("Withheld", denied.Source.Decision);
+    }
+
+    [SwarmCore.Testing.GitFact]
+    public async Task Near_limit_folder_checks_current_ignore_rules_for_all_safe_children()
+    {
+        var init = await SwarmCore.Coding.Tools.GitProcess.RunAsync(_root, ["init", "-q"], TimeSpan.FromSeconds(10), default);
+        Assert.Equal(0, init.ExitCode);
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "many")).FullName;
+        for (var i = 0; i < FileMentions.MaxListedEntries - 4; i++)
+            File.WriteAllText(Path.Combine(folder, $"file{i}.txt"), "fixture");
+        string[] special = ["space name.txt", "caf\u00e9.txt", "ignored.txt", ".env.private"];
+        foreach (var name in special) File.WriteAllText(Path.Combine(folder, name), "fixture");
+        await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "ignored.txt\n");
+        var first = await FileMentions.ExpandAsync("@many", _root, null, default);
+        Assert.Equal("Included", Assert.Single(first.Sources).Decision);
+        Assert.Contains("file195.txt", first.LaneMessage);
+        Assert.Contains("space name.txt", first.LaneMessage);
+        Assert.Contains("caf\u00e9.txt", first.LaneMessage);
+        Assert.DoesNotContain("ignored.txt", first.LaneMessage);
+        Assert.DoesNotContain(".env.private", first.LaneMessage);
+
+        await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "space name.txt\ncaf\u00e9.txt\n");
+        var next = await FileMentions.ExpandAsync("@many", _root, null, default);
+        Assert.Contains("ignored.txt", next.LaneMessage);
+        Assert.DoesNotContain("space name.txt", next.LaneMessage);
+        Assert.DoesNotContain("caf\u00e9.txt", next.LaneMessage);
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => FileMentions.ExpandAsync("@many", _root, null, stopped.Token));
+    }
+
+    [Fact]
+    public async Task Folder_reports_the_scan_limit_even_when_all_entries_are_withheld()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "many")).FullName;
+        for (var i = 0; i <= FileMentions.MaxListedEntries; i++)
+            await File.WriteAllTextAsync(Path.Combine(folder, $".env.{i}"), "fixture");
+        var expanded = await FileMentions.ExpandAsync("@many", _root, null, default);
+        Assert.Equal("Clipped", Assert.Single(expanded.Sources).Decision);
+        Assert.DoesNotContain(".env", expanded.LaneMessage);
+    }
+
+    [Fact]
     public void Expand_TruncatesLargeFiles_AndStopsAtTheTotalBudget()
     {
         File.WriteAllText(Path.Combine(_root, "big.txt"), new string('x', FileMentions.MaxFileCharacters + 500));

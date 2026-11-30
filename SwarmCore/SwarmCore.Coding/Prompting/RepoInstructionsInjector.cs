@@ -60,30 +60,47 @@ public sealed class RepoInstructionsInjector(
         if (files.Count > 0)
         {
             sb.Append("\n## Repository instructions\n");
-            var loaded = new List<(string Relative, string Content)>();
+            var loaded = new List<(string Relative, string? Label, string? Text, string Decision)>();
             foreach (var file in files)
             {
-                string content;
-                try { content = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false); }
-                catch (IOException) { continue; }
-                catch (UnauthorizedAccessException) { continue; }
-                loaded.Add((Path.GetRelativePath(root, file).Replace('\\', '/'), content));
+                var directory = Path.GetDirectoryName(file)!;
+                var name = Path.GetFileName(file);
+                var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
+                var external = Path.IsPathRooted(relative) || relative.StartsWith("../", StringComparison.Ordinal);
+                var label = external ? "Ancestor " + name : relative;
+                var sourceRoot = external ? directory : root;
+                var sourcePath = external ? name : relative;
+                var capture = await PromptEvidence.MayNameAsync(sourceRoot, sourcePath, ct).ConfigureAwait(false)
+                    ? await PromptEvidence.ReadAsync(sourceRoot, sourcePath, ct).ConfigureAwait(false)
+                    : (Text: (string?)null, Decision: "Withheld");
+                loaded.Add((relative, capture.Decision == "Withheld" ? null : label, capture.Text, capture.Decision));
             }
-            // Emitted outermost first (the repository's own file lands last and wins), but budgeted innermost first:
-            // a large file in a parent folder (home, drive root) must not crowd out the repository's own instructions.
+            // Reserve space for the innermost rules first, then append in actual precedence order.
             var budget = Math.Max(1000, o.MaxInstructionCharacters);
-            var kept = new string?[loaded.Count];
-            for (var i = loaded.Count - 1; i >= 0 && budget > 0; i--)
+            var retained = new int[loaded.Count];
+            for (var i = loaded.Count - 1; i >= 0; i--)
             {
-                var content = loaded[i].Content;
-                if (content.Length > budget)
-                    content = content[..budget] + "\n[truncated]";
-                kept[i] = content;
-                budget -= content.Length;
+                if (loaded[i].Text is not { } text || budget <= 0) continue;
+                retained[i] = Math.Min(budget, text.Length);
+                budget -= retained[i] + (retained[i] < text.Length ? "\n[truncated]".Length : 0);
             }
             for (var i = 0; i < loaded.Count; i++)
-                if (kept[i] is { } content)
-                    sb.Append("\n### ").Append(loaded[i].Relative).Append('\n').Append(content.TrimEnd()).Append('\n');
+            {
+                var entry = loaded[i];
+                if (entry.Text is null || retained[i] == 0 && entry.Text.Length > 0)
+                {
+                    request.ObserveSource?.Invoke(new("Instruction", null, entry.Label, entry.Text is null ? entry.Decision : "Size limit", 0));
+                    continue;
+                }
+                var clipped = retained[i] < entry.Text.Length;
+                var body = entry.Text[..retained[i]];
+                if (!clipped) body = body.TrimEnd();
+                sb.Append("\n### ").Append(entry.Relative).Append('\n').Append(body);
+                if (clipped) sb.Append("\n[truncated]");
+                sb.Append('\n');
+                request.ObserveSource?.Invoke(new("Instruction", null, entry.Label, clipped ? "Clipped" : "Included",
+                    body.Length, body.Length > 0 ? 1 : null, PromptEvidence.LastLine(body)));
+            }
         }
         if (receipt is not null) sb.Append("\n\n").Append(receipt.Format());
         return sb.ToString();

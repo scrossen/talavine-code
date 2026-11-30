@@ -13,6 +13,13 @@ public interface IContinualObjectiveExecutor
         CancellationToken ct = default);
 }
 
+/// <summary>Opt-in owning executor may prove that a settled ordinary checkpoint still has specific unfinished work.
+/// This cannot settle unknown effects, grant permissions or replay a completed operation.</summary>
+public interface IContinualObjectiveRemainingWork
+{
+    Task<string?> InspectRemainingWorkAsync(ContinualObjectiveExecutionRequest request, CancellationToken ct = default);
+}
+
 public sealed record ContinualObjectiveExecutionRequest(
     ContinualObjectiveSnapshot Objective,
     string ContinuationPrompt,

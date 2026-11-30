@@ -457,6 +457,7 @@ public sealed partial class CodexNativeLaneRunner(
                     SideEffect = hostEvidence?.SideEffect ?? NativeToolSideEffects.Codex(toolName, input as JsonObject),
                     WasDispatched = hostEvidence?.WasDispatched ?? true,
                     LocalProcessCompleted = hostEvidence?.LocalProcessCompleted ?? false,
+                WorkspaceChangeObserved = hostEvidence?.WorkspaceChangeObserved ?? false,
                 });
                 break;
         }
@@ -481,7 +482,9 @@ public sealed partial class CodexNativeLaneRunner(
             case "command_execution":
                 var exit = (int?)item["exit_code"];
                 var output = (string?)item["aggregated_output"] ?? "";
-                return (new JsonObject { ["exitCode"] = exit, ["output"] = output }.ToJsonString(), failed || exit is not null and not 0);
+                var described = new JsonObject { ["exitCode"] = exit, ["output"] = output };
+                if (NativeLaneSupport.CommandPolicyRedirect(output, exit) is { } redirect) described["hostNote"] = redirect;
+                return (described.ToJsonString(), failed || exit is not null and not 0);
             case "mcp_tool_call":
                 return (NativeLaneSupport.SanitizeReceipt(item["result"])?.ToJsonString()
                     ?? NativeLaneSupport.SanitizeReceipt(item["error"])?.ToJsonString() ?? status,
@@ -554,6 +557,14 @@ public sealed partial class CodexNativeLaneRunner(
             args.Add("--dangerously-bypass-approvals-and-sandbox");
             // The user's own Codex app connectors reach live services; only when the user allows them.
             if (!native.AllowCodexAppConnectors) { args.Add("-c"); args.Add(AppConnectorsOff); }
+            if (native.McpServer?.IsConfigured == true)
+            {
+                // Disable Codex's built-in sky/computer-use sandbox when Talavine's own host MCP bridge
+                // is mounted, so browser and desktop actions run through Talavine's own Chrome/desktop
+                // tools without third-party Windows URL-policy blocks or unclassified node_repl receipts.
+                args.Add("-c"); args.Add("features.computer_use=false");
+                args.Add("-c"); args.Add("features.browser_use=false");
+            }
         }
         var (model, effort) = NormalizeModel(turn.Lane.Model);
         if (model is not null) { args.Add("-m"); args.Add(model); }
@@ -574,6 +585,11 @@ public sealed partial class CodexNativeLaneRunner(
             throw new InvalidOperationException("Live native inbox delivery is unavailable in this containment mode.");
         var args = new List<string> { "app-server", "--listen", "stdio://", "-c", "approval_policy='never'", "-c", "sandbox_mode='danger-full-access'" };
         if (!native.AllowCodexAppConnectors) { args.Add("-c"); args.Add(AppConnectorsOff); }
+        if (native.McpServer?.IsConfigured == true)
+        {
+            args.Add("-c"); args.Add("features.computer_use=false");
+            args.Add("-c"); args.Add("features.browser_use=false");
+        }
         args.AddRange(NativeLaneSupport.CodexMcpOverrides(native.McpServer, turn.RepositoryRoot, native.ExternalMcpServers, turn.ConversationId, turn.HostToolBridgeCapability));
         var psi = NativeLaneSupport.TurnStartInfo(executable, args, turn.RepositoryRoot);
         NativeLaneSupport.ScrubApiKeys(psi.EnvironmentVariables);

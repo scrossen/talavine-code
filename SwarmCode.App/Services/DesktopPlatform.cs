@@ -11,6 +11,32 @@ namespace SwarmCode.App.Services;
 public static class DesktopPlatform
 {
 #if MACOS
+    private static nint? _attentionRequest;
+    public static Task ClearAttentionAsync() => InvokeAsync(() =>
+    {
+        NSApplication.SharedApplication.DockTile.BadgeLabel = null;
+        if (_attentionRequest is { } request) NSApplication.SharedApplication.CancelUserAttentionRequest(request);
+        _attentionRequest = null;
+        UserNotifications.UNUserNotificationCenter.Current.RemoveDeliveredNotifications(["goal-supervision-attention"]);
+    });
+    public static Task NotifyAttentionAsync(string message) => InvokeAsync(async () =>
+    {
+        NSApplication.SharedApplication.DockTile.BadgeLabel = "!";
+        if (_attentionRequest is { } previous) NSApplication.SharedApplication.CancelUserAttentionRequest(previous);
+        _attentionRequest = NSApplication.SharedApplication.RequestUserAttention(NSRequestUserAttentionType.CriticalRequest);
+        var center = UserNotifications.UNUserNotificationCenter.Current;
+        var settings = await center.GetNotificationSettingsAsync();
+        if (settings.AuthorizationStatus == UserNotifications.UNAuthorizationStatus.NotDetermined)
+            await center.RequestAuthorizationAsync(UserNotifications.UNAuthorizationOptions.Alert | UserNotifications.UNAuthorizationOptions.Sound);
+        settings = await center.GetNotificationSettingsAsync();
+        if (settings.AuthorizationStatus is UserNotifications.UNAuthorizationStatus.Authorized or UserNotifications.UNAuthorizationStatus.Provisional)
+        {
+            using var content = new UserNotifications.UNMutableNotificationContent
+            { Title = DesktopHost.ApplicationTitle + " needs attention", Body = message, Sound = UserNotifications.UNNotificationSound.Default };
+            using var request = UserNotifications.UNNotificationRequest.FromIdentifier("goal-supervision-attention", content, null);
+            await center.AddNotificationRequestAsync(request);
+        }
+    });
     public static Task InvokeAsync(Action action) => InvokeAsync(() => { action(); return Task.CompletedTask; });
     public static Task InvokeAsync(Func<Task> action)
     {
@@ -71,6 +97,13 @@ public static class DesktopPlatform
             _ => null,
         });
 #else
+    public static Task ClearAttentionAsync() => Task.CompletedTask;
+    public static Task NotifyAttentionAsync(string message) => MainThread.InvokeOnMainThreadAsync(async () =>
+    {
+        if (Application.Current?.Windows.FirstOrDefault()?.Page is { } page)
+            await page.DisplayAlertAsync(DesktopHost.ApplicationTitle + " needs attention", message, "OK");
+        else throw new InvalidOperationException("The desktop attention surface is unavailable.");
+    });
     public static Task InvokeAsync(Action action) => MainThread.InvokeOnMainThreadAsync(action);
     public static Task InvokeAsync(Func<Task> action) => MainThread.InvokeOnMainThreadAsync(action);
     public static Task<T> InvokeAsync<T>(Func<T> action) => MainThread.InvokeOnMainThreadAsync(action);
@@ -88,7 +121,31 @@ public static class DesktopPlatform
         });
         return file?.FullPath;
     }
-    public static void Quit() => Application.Current?.Quit();
+    public static void Quit() => _ = QuitAfterDownloadsAsync();
+    private static async Task QuitAfterDownloadsAsync()
+    {
+        await DrainDownloadsAsync().ConfigureAwait(false);
+        await DrainTaskPreviewsAsync().ConfigureAwait(false);
+        await InvokeAsync(() => Application.Current?.Quit()).ConfigureAwait(false);
+    }
+    internal static async Task DrainDownloadsAsync()
+    {
+        try
+        {
+            if (DesktopHost.GetServiceProvider()?.GetService(typeof(SwarmCode.Hosting.OllamaDownloadCoordinator)) is SwarmCode.Hosting.OllamaDownloadCoordinator downloads)
+                await downloads.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) { DesktopHost.LogToFile("Local model download shutdown: " + ex.GetType().Name); }
+    }
+    internal static async Task DrainTaskPreviewsAsync()
+    {
+        try
+        {
+            if (DesktopHost.GetServiceProvider()?.GetService(typeof(SwarmCode.Hosting.Projects.ITaskPreviewService)) is IAsyncDisposable previews)
+                await previews.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) { DesktopHost.LogToFile("Task preview shutdown: " + ex.GetType().Name); }
+    }
     public static void SetTheme(string theme)
     {
         if (Application.Current is { } app)

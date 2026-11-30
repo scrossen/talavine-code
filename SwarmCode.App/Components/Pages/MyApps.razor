@@ -16,11 +16,11 @@
     <header class="sc-topbar">
         <div>
             <h1 class="sc-topbar__title">My Apps and Projects</h1>
-            <p class="sc-topbar__copy">Apps are created and managed by Talavine Code. Projects are folders for code, documents, and one or more apps.</p>
+            <p class="sc-topbar__copy">Build an app, or work in a folder you have.</p>
         </div>
         <div class="sc-topbar__actions">
-            <button type="button" class="sc-btn" @onclick="AddAsync">Add project…</button>
             <a class="sc-btn" href="/new-project">New project…</a>
+            <button type="button" class="sc-btn" @onclick="AddAsync">Add project…</button>
             <button type="button" class="sc-btn sc-btn--primary" @onclick="ShowCreate">Create an app</button>
         </div>
     </header>
@@ -33,6 +33,16 @@
     {
         <p class="sc-muted" role="status"><span class="sc-spinner"></span> @_progress</p>
     }
+    <SetupCard ShowFallback="@(_selected is null && !_create)">
+        <ConfiguredContent>
+            @if (_selected is null && !_create)
+            {
+                <div class="sc-apps__ask">
+                    <AskBar Placeholder="Ask anything, start a task, or change a setting…" Examples="AskExamples()" />
+                </div>
+            }
+        </ConfiguredContent>
+    </SetupCard>
     @if (_library is null)
     {
         @if (_loadFailed) { <button type="button" class="sc-btn" @onclick="LoadAsync">Reload apps and projects</button> }
@@ -40,14 +50,6 @@
     }
     else
     {
-        <section class="sc-card sc-apps__folder">
-            <div class="sc-grow">
-                <h2 class="sc-card__title">@(_library.AppsFolder is null ? "Choose a home for your apps" : "Your apps folder")</h2>
-                <p class="sc-card__copy">@(_library.AppsFolder is null ? "Choose where Talavine Code will create new apps. You can also add existing projects from other folders." : "New apps go here. Changing this folder keeps your existing apps in their current locations.")</p>
-                @if (_library.AppsFolder is not null) { <div class="sc-muted sc-mono sc-apps__path">@_library.AppsFolder</div> }
-            </div>
-            <button type="button" class="sc-btn" @onclick="ChooseFolderAsync">@(_library.AppsFolder is null ? "Choose apps folder…" : "Change folder…")</button>
-        </section>
 
         @if (_create)
         {
@@ -129,16 +131,13 @@
         }
         else
         {
-            <label class="sc-field"><span class="sc-field__label">Find an app or project</span><input class="sc-input" type="search" @bind="_search" @bind:event="oninput" placeholder="Search your apps and projects" /></label>
-            @if (_library.Apps.Count == 0)
+            @if (_library.Apps.Count + _projects.Count > 0)
             {
-                <p class="sc-muted">Create an app from a description, or add a project folder you already have.</p>
+                <input class="sc-input sc-apps__search" type="search" aria-label="Find an app or project" @bind="_search" @bind:event="oninput" placeholder="Find an app or project" />
             }
-            else if (!FilteredApps.Any() && !FilteredProjects.Any()) { <p class="sc-muted">No apps or projects match this search.</p> }
             <section class="sc-apps__group" aria-label="Apps">
-            <h2 class="sc-card__title">Apps</h2>
-            <p class="sc-card__copy">Created and managed by Talavine Code, with their own build chat and launch setup.</p>
-            @if (!FilteredApps.Any()) { <p class="sc-muted">No managed apps to show.</p> }
+            <h2 class="sc-apps__heading">Apps</h2>
+            @if (!FilteredApps.Any()) { <p class="sc-muted sc-apps__empty">@(string.IsNullOrWhiteSpace(_search) ? "Apps you create appear here, each with its own build chat." : "No apps match.")</p> }
             <div class="sc-apps__grid">
                 @foreach (var app in FilteredApps)
                 {
@@ -159,9 +158,8 @@
             </div>
             </section>
             <section class="sc-apps__group" aria-label="Projects">
-            <h2 class="sc-card__title">Projects</h2>
-            <p class="sc-card__copy">Folders for repositories, documents, and shared code. One project can contain multiple apps.</p>
-            @if (!FilteredProjects.Any()) { <p class="sc-muted">Add a project folder, or create a new project.</p> }
+            <h2 class="sc-apps__heading">Projects</h2>
+            @if (!FilteredProjects.Any()) { <p class="sc-muted sc-apps__empty">@(string.IsNullOrWhiteSpace(_search) ? "Folders you open or add appear here." : "No projects match.")</p> }
             <div class="sc-apps__grid">
                 @foreach (var project in FilteredProjects)
                 {
@@ -176,7 +174,11 @@
                 }
             </div>
             </section>
-            <a href="/workspace">Current workspace and recent sessions</a>
+            <footer class="sc-apps__footer">
+                <span class="sc-muted">New apps are saved in <span class="sc-mono" title="@_library.AppsFolder">@(_library.AppsFolder ?? "a folder you choose")</span></span>
+                <button type="button" class="sc-btn sc-btn--ghost sc-btn--sm" @onclick="ChooseFolderAsync">@(_library.AppsFolder is null ? "Choose folder…" : "Change…")</button>
+                <a class="sc-apps__footer-link" href="/workspace">Recent sessions</a>
+            </footer>
         }
     }
 
@@ -197,6 +199,7 @@
     [Parameter] public string? AppId { get; set; }
     private CodingAppLibrary? _library;
     private CodingModelChoice? _buildSelection;
+    private IReadOnlyList<string> AskExamples() => ["Build a small to-do app", "Explain this folder's code", State.Preferences.Current.Theme == "dark" ? "Use light mode" : "Use dark mode"];
     private CodingAppProject? _selected;
     private CodingAppProject? _approval;
     private string? _approvalPlan;

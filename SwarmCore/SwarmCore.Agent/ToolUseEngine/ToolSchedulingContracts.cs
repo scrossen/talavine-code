@@ -36,7 +36,11 @@ public sealed record ToolScheduleIdentity(string Profile, string Conversation, s
     }
 }
 public sealed record ScheduledToolResult(string Content, bool IsError, bool WasDispatched, bool LocalProcessCompleted = false,
-    bool WasCancelled = false, bool TimedOut = false);
+    bool WasCancelled = false, bool TimedOut = false)
+{
+    public bool WorkspaceChangeObserved { get; init; }
+    public bool PermissionDeniedByUser { get; init; }
+}
 public sealed record ScheduledToolRecord
 {
     public int SchemaVersion { get; init; } = 1;

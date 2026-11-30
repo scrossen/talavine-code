@@ -4,6 +4,7 @@ using Foundation;
 using Microsoft.Extensions.DependencyInjection;
 using SwarmCode.App.Design;
 using SwarmCode.App.Services;
+using SwarmCode.Hosting;
 
 namespace SwarmCode.App.Platforms.macOS;
 
@@ -117,9 +118,9 @@ public sealed class AppDelegate : NSApplicationDelegate
 
     public override NSApplicationTerminateReply ApplicationShouldTerminate(NSApplication sender)
     {
-        if (_shuttingDown) return NSApplicationTerminateReply.Now;
+        if (_shuttingDown) return NSApplicationTerminateReply.Later;
         _shuttingDown = true;
-        _ = ShutdownAsync(sender);
+        sender.BeginInvokeOnMainThread(() => _ = ShutdownAsync(sender));
         return NSApplicationTerminateReply.Later;
     }
 
@@ -133,11 +134,15 @@ public sealed class AppDelegate : NSApplicationDelegate
         {
             if (_services is not null)
             {
-                if (_view is not null) await _view.DisposeAsync();
-                await _services.DisposeAsync();
+                try { await _services.GetRequiredService<OllamaDownloadCoordinator>().DisposeAsync(); }
+                finally
+                {
+                    try { if (_view is not null) await _view.DisposeAsync(); }
+                    finally { await _services.DisposeAsync(); }
+                }
             }
         }
         catch (Exception ex) { DesktopHost.LogToFile($"Native shutdown failed: {ex}"); }
-        finally { app.ReplyToApplicationShouldTerminate(true); }
+        finally { app.BeginInvokeOnMainThread(() => app.ReplyToApplicationShouldTerminate(true)); }
     }
 }

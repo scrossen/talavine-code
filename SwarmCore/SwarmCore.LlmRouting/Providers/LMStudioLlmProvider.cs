@@ -16,7 +16,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// LM Studio provider for the local OpenAI-compatible server. No API key is
 /// required; users must have LM Studio running with the server enabled.
 /// </summary>
-public sealed class LMStudioLlmProvider : ILlmProvider, ILlmProviderExecutionContract
+public sealed class LMStudioLlmProvider : ILlmProvider, ILlmModelCatalogProvider, ILlmProviderExecutionContract
 {
     private readonly OpenAICompatibleExecutionContract _executionContract =
         new(OpenAICompatibleContractFlavor.LMStudio);
@@ -67,45 +67,60 @@ public sealed class LMStudioLlmProvider : ILlmProvider, ILlmProviderExecutionCon
     }
 
     public async Task<List<string>> GetAvailableModelsAsync()
+        => (await GetModelCatalogAsync().ConfigureAwait(false)).Models.ToList();
+
+    public async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_cachedModels is not null && DateTime.UtcNow - _lastModelCheck < ModelCacheDuration)
         {
-            return _cachedModels.ToList();
+            return new(_cachedModels, "Cached LM Studio catalog");
         }
 
         if (IsLocalEndpointUnavailable())
         {
             _logger.LogDebug("LM Studio model discovery skipped; no local listener at {BaseUrl}", BaseUrl);
-            return _cachedModels?.ToList() ?? [];
+            return Unavailable();
         }
 
         try
         {
             using var client = CreateClient(TimeSpan.FromSeconds(3));
-            using var response = await client.GetAsync($"{BaseUrl}/models").ConfigureAwait(false);
+            using var response = await client.GetAsync($"{BaseUrl}/models", cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogDebug("LM Studio /models returned {Status}", response.StatusCode);
-                return _cachedModels?.ToList() ?? [];
+                return Unavailable();
             }
 
-            var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             var modelResponse = JsonSerializer.Deserialize<LMStudioModelsResponse>(json, SwarmJsonOptions.ExternalApi);
-            var models = modelResponse?.Data?
+            if (modelResponse?.Data is null) return Unavailable();
+            var models = modelResponse.Data
                 .Select(m => m.Id)
                 .Where(id => !string.IsNullOrWhiteSpace(id))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
-                .ToList() ?? [];
+                .ToList();
 
+            cancellationToken.ThrowIfCancellationRequested();
             _cachedModels = models!;
             _lastModelCheck = DateTime.UtcNow;
-            return _cachedModels.ToList();
+            return new(_cachedModels, "LM Studio server catalog");
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is (HttpRequestException or TaskCanceledException or JsonException))
         {
             _logger.LogDebug(ex, "LM Studio model discovery failed");
-            return _cachedModels?.ToList() ?? [];
+            return Unavailable();
+        }
+
+        LlmModelCatalog Unavailable()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new(_cachedModels ?? [], _cachedModels is null ? "LM Studio catalog" : "Cached LM Studio catalog")
+            {
+                UnavailableReason = "LM Studio catalog unavailable. Check the server connection and refresh."
+            };
         }
     }
 

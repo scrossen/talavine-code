@@ -167,12 +167,20 @@ public interface IAgentTurnRunner
 /// </summary>
 public sealed record AgentTurnRequest
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ContextAttemptObservation? ContextObservation { get; init; }
+    /// <summary>Host-owned admission check after the conversation lock is acquired and before turn preparation.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Func<CancellationToken, Task<string?>>? CheckTurnAdmissionAsync { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore] public AgentRouteSwitchBoundary? RouteSwitch { get; init; }
     /// <summary>Host-authenticated restriction retained across attempts. Only narrows tool access; runtime only.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HostToolsWithheld { get; init; }
     public Guid? GoalId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public string? GoalMessageLeaseToken { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IHostToolCompletionBarrier? HostCompletionBarrier { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public SwarmCore.Agent.Communication.IGoalMailbox? GoalMailbox { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -191,6 +199,7 @@ public sealed record AgentTurnRequest
     [System.Text.Json.Serialization.JsonIgnore]
     public SwarmCore.Agent.Learning.AgentRoutineLearningTurnScope? RoutineLearningTurnScope { get; init; }
     public SwarmCore.Abstractions.LlmRouting.LlmModelRequest? ModelRequest { get; init; }
+    public SwarmCore.Abstractions.LlmRouting.LocalInferenceRoute? LocalInferenceRoute { get; init; }
     public required string ConversationId { get; init; }
     public required string UserMessage { get; init; }
     /// <summary>
@@ -200,6 +209,14 @@ public sealed record AgentTurnRequest
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? AuthenticatedOriginalUserMessage { get; init; }
+
+    /// <summary>
+    /// Optional host-supplied standing instructions (such as a goal's living operating manual)
+    /// appended directly to the system prompt on every spin-up so agents follow standing directions
+    /// without re-reading older chat history.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? SystemPromptSupplement { get; init; }
 
     /// <summary>
     /// Required communication-data authority for this turn. A null supplied

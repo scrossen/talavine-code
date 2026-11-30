@@ -42,15 +42,20 @@ public sealed class InMemoryCapabilityCatalog : ICapabilityCatalog
             : _tools.Values.Where(t =>
                 string.Equals(t.OwnerAgentId, ownerAgentId, StringComparison.OrdinalIgnoreCase));
 
+        return Rank(pool, goal, topK);
+    }
+
+    internal static IReadOnlyList<ToolDescriptor> Rank(IEnumerable<ToolDescriptor> pool, string goal, int topK)
+    {
         if (string.IsNullOrWhiteSpace(goal))
         {
-            return pool.Take(topK).ToList();
+            return pool.OrderBy(tool => tool.ToolId, StringComparer.Ordinal).Take(topK).ToList();
         }
 
         var goalTokens = Tokenize(goal);
         if (goalTokens.Count == 0)
         {
-            return pool.Take(topK).ToList();
+            return pool.OrderBy(tool => tool.ToolId, StringComparer.Ordinal).Take(topK).ToList();
         }
 
         // Score every candidate; ties resolved by cost ascending so cheap tools
@@ -58,8 +63,10 @@ public sealed class InMemoryCapabilityCatalog : ICapabilityCatalog
         return pool
             .Select(t => new { Tool = t, Score = Score(t, goalTokens) })
             .Where(x => x.Score > 0)
-            .OrderByDescending(x => x.Score)
+            .OrderByDescending(x => x.Tool.ToolId.Equals(goal.Trim(), StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(x => x.Score)
             .ThenBy(x => (int)x.Tool.Cost)
+            .ThenBy(x => x.Tool.ToolId, StringComparer.Ordinal)
             .Take(topK)
             .Select(x => x.Tool)
             .ToList();

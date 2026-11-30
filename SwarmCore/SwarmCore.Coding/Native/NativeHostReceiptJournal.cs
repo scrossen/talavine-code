@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Catalog;
 
 namespace SwarmCore.Coding.Native;
@@ -13,13 +14,18 @@ namespace SwarmCore.Coding.Native;
 /// </summary>
 internal static class NativeHostReceiptJournal
 {
-    internal sealed record Evidence(bool WasDispatched, bool LocalProcessCompleted, ToolSideEffect? SideEffect);
+    internal sealed record Evidence(bool WasDispatched, bool LocalProcessCompleted, ToolSideEffect? SideEffect, bool WorkspaceChangeObserved);
     private sealed class Attempt
     {
         public bool Enabled = true;
         public readonly Dictionary<string, List<Evidence>> Entries = new(StringComparer.Ordinal);
+        // Bridged calls this attempt has made, in order, so a repeated-call guard inspects a native
+        // lane's history exactly as it would an API lane's session.Transcript. Bounded independently
+        // of Entries/Count: a long attempt still needs only its most recent calls for that purpose.
+        public readonly List<ChatMessage> Transcript = [];
         public int Count;
     }
+    private const int MaxTranscriptMessages = 200;
 
     private static readonly object Gate = new();
     private static readonly Dictionary<string, Attempt> Attempts = new(StringComparer.Ordinal);
@@ -63,7 +69,36 @@ internal static class NativeHostReceiptJournal
                 return;
             }
             if (!attempt.Entries.TryGetValue(key, out var entries)) attempt.Entries.Add(key, entries = []);
-            entries.Add(new(result.WasDispatched, result.LocalProcessCompleted, result.SideEffect));
+            entries.Add(new(result.WasDispatched, result.LocalProcessCompleted, result.SideEffect, result.WorkspaceChangeObserved));
+        }
+    }
+
+    /// <summary>The bridged calls recorded so far for this attempt, or null when there is no active attempt
+    /// (no capability, or it was superseded). A repeated-call guard reads this exactly like an API lane's
+    /// own session transcript, so a native lane gets the same protection against a stuck tool.</summary>
+    public static IReadOnlyList<ChatMessage>? Transcript(string conversationId, string? capability)
+    {
+        if (string.IsNullOrWhiteSpace(capability)) return null;
+        lock (Gate)
+            return Attempts.TryGetValue(AttemptKey(conversationId, capability), out var attempt) && attempt.Enabled
+                ? attempt.Transcript.ToArray() : null;
+    }
+
+    /// <summary>Appends one bridged call's arguments and the text/error the native agent read, so the next call
+    /// through the same attempt is inspected with this one in its history.</summary>
+    public static void AppendCall(string conversationId, string? capability, string tool, JsonElement? input, string resultText, bool isError)
+    {
+        if (string.IsNullOrWhiteSpace(capability)) return;
+        var attemptKey = AttemptKey(conversationId, capability);
+        var args = input is { ValueKind: JsonValueKind.Object } value ? JsonObject.Create(value) ?? new JsonObject() : new JsonObject();
+        var toolUseId = Guid.NewGuid().ToString("N");
+        lock (Gate)
+        {
+            if (!Attempts.TryGetValue(attemptKey, out var attempt) || !attempt.Enabled) return;
+            attempt.Transcript.Add(new ChatMessage(ChatRole.Assistant, [new ToolUsePart(toolUseId, tool, args)]));
+            attempt.Transcript.Add(new ChatMessage(ChatRole.Tool, [new ToolResultPart(toolUseId, resultText, isError)]));
+            if (attempt.Transcript.Count > MaxTranscriptMessages)
+                attempt.Transcript.RemoveRange(0, attempt.Transcript.Count - MaxTranscriptMessages);
         }
     }
 

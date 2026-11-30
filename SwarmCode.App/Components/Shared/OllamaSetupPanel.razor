@@ -3,11 +3,12 @@
 @inject AppState App
 @inject OllamaSetupClient Ollama
 @inject OpenModelDiscovery Discovery
+@inject OllamaDownloadCoordinator Downloads
 @implements IDisposable
 
 <section class="sc-card ollama-setup" aria-labelledby="ollama-title">
     <h2 id="ollama-title" class="sc-card__title">Ollama · local models and refusal fallbacks</h2>
-    <p class="sc-card__copy">Run open models on your computer. When another model declines a request, Talavine Code can continue with an installed abliterated or uncensored model.</p>
+    <p class="sc-card__copy">Run open models with Ollama. When another model declines a request, Talavine Code can continue with an enabled abliterated or uncensored model.</p>
     <p class="sc-muted">Abliteration is a model modification intended to reduce refusals. “Uncensored” is a publisher's description and may use a different method. Neither label proves that answers are unbiased, accurate, or good at coding.</p>
     @if (_status is not null) { <p class="sc-muted" role="status" aria-live="polite">@_status</p> }
     @if (_busy) { <button class="sc-btn" @onclick="Cancel">Cancel current operation</button> }
@@ -22,10 +23,13 @@
     <p class="sc-muted">Install from the official download page, complete its setup, then Start Ollama. On Mac, move Ollama to Applications. Models need disk space and additional memory while running; smaller downloads usually fit more computers.</p>
     @if (_inventory is not null)
     {
-        <p class="sc-muted">Connected to Ollama @_inventory.Version · @_inventory.Models.Count installed models · @_checkedAt?.ToLocalTime().ToString("g")</p>
-        @if (_document.Sources.FirstOrDefault(s => s.Kind == "Ollama") is { Enabled: false })
-        { <p class="sc-muted">This source is disabled. Choose Connect to Talavine Code to enable it.</p> }
-        <button class="sc-btn" @onclick="ConnectAsync">Connect to Talavine Code</button>
+        <p class="sc-muted" aria-label="Ollama inventory address">Inventory at <code>@_inventoryEndpoint</code> · Ollama @_inventory.Version · @_inventory.Models.Count installed models · @_checkedAt?.ToLocalTime().ToString("g")</p>
+        @if (DraftMatchesInventory())
+        {
+            @if (_document.Sources.FirstOrDefault(s => s.Kind == "Ollama") is { Enabled: false })
+            { <p class="sc-muted">The saved Ollama source is disabled. Choose Connect to Talavine Code to enable it.</p> }
+            <button class="sc-btn" @onclick="ConnectAsync">Connect to Talavine Code</button>
+        }
     }
 
     <h3>2. Find and download models</h3>
@@ -63,40 +67,112 @@
         <div class="ollama-model">
             <strong>@_details.Candidate.Repository</strong>
             <select class="sc-select" aria-label="Model download size" @bind="_model" disabled="@_busy">
-                @foreach (var download in _details.Downloads)
-                { <option value="@download.Model">@download.Quantization · @Size(download.SizeBytes)</option> }
+                @foreach (var option in _details.Downloads)
+                { <option value="@option.Model">@option.Quantization · @Size(option.SizeBytes)</option> }
             </select>
             <p class="sc-muted">Download size is disk storage, not total working memory. Leave room for context and other apps.</p>
         </div>
     }
     <div class="sc-row">
         <div class="sc-field"><label class="sc-field__label" for="ollama-model">Exact model ID or ollama pull/run command</label><input id="ollama-model" class="sc-input sc-input--mono" @bind="_model" disabled="@_busy" /></div>
-        <button class="sc-btn sc-btn--primary" @onclick="PullAsync">Download model</button>
+        <button type="button" class="sc-btn sc-btn--primary" disabled="@(_busy || _download?.IsRunning == true)" @onclick="StartDownloadAsync">Download model</button>
     </div>
-    @if (_progress?.Percent is { } percent)
-    { <progress max="100" value="@percent" aria-label="Model download progress"></progress><span class="sc-muted">@percent.ToString("F0")% · @Size(_progress.Completed) / @Size(_progress.Total)</span> }
+    <p class="sc-muted">Download storage is on the Ollama server at @_endpoint. You can leave Settings and keep chatting while the download runs.</p>
+    @if (_download is { } download)
+    {
+        <div class="ollama-model" aria-label="Model download">
+            <strong>@download.Model</strong>
+            <span class="sc-muted">@download.Endpoint</span>
+            <p class="sc-muted" role="status">@download.Message</p>
+            @if (download.IsRunning)
+            {
+                @if (download.Progress is { Percent: { } percent } progress)
+                {
+                    <progress max="100" value="@percent" aria-label="Current model layer download progress"></progress>
+                    <span class="sc-muted">Current layer · @percent.ToString("F0")% · @Size(progress.Completed) / @Size(progress.Total)</span>
+                }
+                else
+                {
+                    <progress aria-label="Model download progress"></progress>
+                }
+                <button type="button" class="sc-btn sc-btn--sm" disabled="@(download.Phase == OllamaDownloadPhase.Cancelling)" @onclick="() => Downloads.Cancel(download.Id)">Cancel download</button>
+            }
+            else
+            {
+                <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" @onclick="() => ReviewDownloadAsync(download)">Review installed model</button>
+            }
+        </div>
+    }
+    @foreach (var hold in _document.ManagedArtifacts.Where(artifact => artifact.State == ManagedOllamaState.Pulling
+        && (_download is not { IsRunning: true } running || !artifact.Matches(running.Endpoint, running.Model))).Take(5))
+    {
+        <p class="sc-muted" @key="hold.OperationId">@hold.Model · @hold.Endpoint · Download unconfirmed. Download this model again to resume and verify it.</p>
+    }
 
-    <h3>3. Choose fallback models</h3>
+    <h3>3. Review installed models and fallbacks</h3>
     <label class="sc-toggle"><input type="checkbox" checked="@_document.PreferLocalModelsOnDecline" @onchange="TogglePreferenceAsync" disabled="@_busy" /><span class="sc-toggle__track" aria-hidden="true"></span><span>Prefer installed abliterated and uncensored models after a refusal</span></label>
-    <p class="sc-muted">Uses your hand-off setting and attempt limit below. An explicitly selected model stays fixed. Only installed models advertising tool support join automatic local routes. A test checks an actual tool call; it does not run tools or measure coding quality.</p>
+    <p class="sc-muted">Your model choice starts the request. Handoff and the lane limit control retries. Installed models need advertised tool support to join local fallback. A model test checks whether it can request a tool call.</p>
     @if (_inventory is not null)
     {
         <div class="sc-field"><label class="sc-field__label" for="ollama-installed-filter">Filter installed models</label><input id="ollama-installed-filter" class="sc-input" @bind="_filter" @bind:event="oninput" /></div>
         <div class="ollama-list" aria-label="Installed Ollama models">
-            @foreach (var model in _inventory.Models.Where(m => m.Name.Contains(_filter, StringComparison.OrdinalIgnoreCase)).OrderByDescending(m => Classification(m).ReducedRefusal).ThenBy(m => m.Name))
+            @{ var document = _document; var inventoryEndpoint = _inventoryEndpoint!; }
+            @foreach (var model in _inventory.Models.Where(m => m.Name.Contains(_filter, StringComparison.OrdinalIgnoreCase)
+                || ManagedOllamaArtifact.ModelKey(m.Name).Contains(_filter, StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(m => Classification(m).ReducedRefusal).ThenBy(m => m.Name))
             {
                 var classification = Classification(model);
+                var held = !ManagedOllamaArtifact.Allows(document.ManagedArtifacts, inventoryEndpoint, model);
+                var needsReview = DownloadStateNeedsReview(document, inventoryEndpoint, model.Name);
+                var testTarget = new OllamaArtifactBinding(inventoryEndpoint, model.Name, model.Digest);
+                var probeKey = ProbeKey(testTarget);
+                var pullPending = document.ManagedArtifacts.Any(artifact => artifact.State == ManagedOllamaState.Pulling
+                    && artifact.Matches(inventoryEndpoint, model.Name));
+                var completed = document.ManagedArtifacts.FirstOrDefault(artifact => artifact.State == ManagedOllamaState.Downloaded && artifact.MatchesInstalled(inventoryEndpoint, model));
                 <div class="ollama-model" @key="model.Name">
                     <strong>@model.Name</strong><span class="sc-muted">@Size(model.SizeBytes) · @(!model.IsOnDevice ? "On-device execution unconfirmed; not a local fallback" : model.SupportsTools ? "Tool support advertised" : "Tool support unconfirmed; not an automatic fallback")</span>
                     <span class="sc-muted">@classification.Evidence</span>
                     <div class="sc-row">
-                        <select class="sc-select" aria-label="@($"Classification for {model.Name}")" value="@classification.Behavior" @onchange="e => ChangeClassificationAsync(model, e)" disabled="@_busy">
+                        <select class="sc-select" aria-label="@($"Classification for {model.Name}")" value="@classification.Behavior" @onchange="e => ChangeClassificationAsync(model, e)" disabled="@(_busy || needsReview)">
                             @foreach (var kind in Enum.GetValues<LocalModelBehavior>()) { <option value="@kind">@kind</option> }
                         </select>
-                        <label class="sc-toggle"><input type="checkbox" aria-label="@($"Prefer {model.Name} after refusals")" checked="@UseOnDecline(model)" @onchange="e => ChangeFallbackAsync(model, e)" disabled="@_busy" /><span class="sc-toggle__track" aria-hidden="true"></span><span>Prefer after refusals</span></label>
-                        <button class="sc-btn sc-btn--sm" aria-label="@($"Test model {model.Name}")" @onclick="() => TestAsync(model)">Test model</button>
+                        @if (!held && !needsReview)
+                        {
+                            <label class="sc-toggle"><input type="checkbox" aria-label="@($"Prefer {model.Name} after refusals")" checked="@UseOnDecline(model)" @onchange="e => ChangeFallbackAsync(model, e)" disabled="@_busy" /><span class="sc-toggle__track" aria-hidden="true"></span><span>Prefer after refusals</span></label>
+                        }
+                        <button class="sc-btn sc-btn--sm" disabled="@(_busy || needsReview || pullPending || !model.IsOnDevice || probeKey is null)"
+                                aria-label="@($"Test model {model.Name}")" @onclick="() => TestAsync(document, testTarget)">Test model</button>
                     </div>
-                    @if (_tests.TryGetValue(model.Name, out var result)) { <p class="sc-muted">@result.Message (@result.Elapsed.TotalSeconds.ToString("F1") s)</p> }
+                    @if (needsReview)
+                    {
+                        <p class="sc-muted">Download status changed. Review the installed model before changing its settings.</p>
+                    }
+                    else if (held)
+                    {
+                        @if (completed is not null && model.SupportsTools && model.IsOnDevice)
+                        {
+                            <p class="sc-muted">Installed and held. Enabling this version makes it eligible for chat and uses your current handoff preferences.</p>
+                            <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" aria-label="@($"Enable {model.Name}")" @onclick="() => ActivateAsync(document, completed)">Enable this model</button>
+                        }
+                        else
+                        {
+                            <p class="sc-muted">Held for review. Confirm the download and check tool support before enabling this version.</p>
+                        }
+                    }
+                    @if (probeKey is not null && _tests.TryGetValue(probeKey, out var result))
+                    {
+                        <p class="sc-muted">Saved tool test · <strong>@result.Verdict</strong></p>
+                        <details>
+                            <summary>Tool test details</summary>
+                            <p>Completed <time datetime="@result.CompletedUtc.ToString("O")">@result.CompletedUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")</time> · @result.Duration.TotalSeconds.ToString("F1") s</p>
+                            <p>Artifact <code>@probeKey.Digest</code> · Probe version @probeKey.Revision</p>
+                            <p>This checks one tool call. Coding quality depends on the task.</p>
+                        </details>
+                    }
+                    else
+                    {
+                        <p class="sc-muted">Tool test · Untested</p>
+                    }
                 </div>
             }
         </div>
@@ -110,42 +186,58 @@
     private ModelSourcesDocument _document = new(0, []);
     private string _endpoint = OllamaSetupClient.DefaultEndpoint, _query = "", _model = "", _filter = "";
     private string? _inventoryEndpoint, _status;
-    private bool _busy, _newest, _disposed;
+    private bool _busy, _newest;
+    private volatile bool _disposed;
     private DateTimeOffset? _checkedAt;
     private OllamaInventory? _inventory;
-    private OllamaPullProgress? _progress;
+    private OllamaDownloadSnapshot? _download;
+    private int _downloadRenderQueued;
     private IReadOnlyList<OpenModelCandidate> _candidates = [];
     private OpenModelDetails? _details;
-    private readonly Dictionary<string, OllamaModelTest> _tests = new();
+    private IReadOnlyDictionary<OllamaToolProbeKey, OllamaToolProbeResult> _tests = new Dictionary<OllamaToolProbeKey, OllamaToolProbeResult>();
     private CancellationTokenSource? _operation;
 
-    protected override async Task OnInitializedAsync() { await ReloadAsync(); await CheckAsync(false); }
+    protected override async Task OnInitializedAsync()
+    {
+        Downloads.Changed += DownloadChanged;
+        _download = Downloads.Current;
+        await ReadPreferencesAsync(useSavedEndpoint: true);
+        await CheckAsync(false);
+    }
     private async Task RunAsync(string status, Func<CancellationToken, Task> work)
     {
         if (_busy || _disposed) return;
-        _busy = true; _status = status; _progress = null;
+        _busy = true; _status = status;
         using var operation = new CancellationTokenSource(); _operation = operation;
         try { await work(operation.Token); }
-        catch (OperationCanceledException) { _status = operation.IsCancellationRequested ? "Operation cancelled. Partial downloads can be resumed; refresh to check the server's state." : "The server took too long. Check that Ollama is running and has enough memory, then retry."; }
+        catch (OperationCanceledException) { _status = operation.IsCancellationRequested ? "Operation cancelled." : "The server took too long. Check that Ollama is running and has enough memory, then retry."; }
         catch (HttpRequestException) { _status = "Could not reach the server. Check the address, start or update Ollama, and try again."; }
         catch (InvalidOperationException ex) { _status = ex.Message; }
         catch (Exception) { _status = "The operation could not finish. Existing settings were preserved. Check the connection and reload before retrying."; }
         finally { _busy = false; _operation = null; }
     }
-    private Task ReloadAsync() => RunAsync("Reading preferences…", async ct =>
+    private Task ReloadAsync() => ReadPreferencesAsync(useSavedEndpoint: false);
+    private Task ReadPreferencesAsync(bool useSavedEndpoint) => RunAsync("Reading preferences…", async ct =>
     {
-        _document = await Task.Run(Store.Read, ct);
-        _endpoint = _document.Sources.FirstOrDefault(s => s.Kind == "Ollama")?.Endpoint ?? OllamaSetupClient.DefaultEndpoint;
+        await ReadSavedTestsAsync(ct);
+        if (useSavedEndpoint)
+            _endpoint = _document.Sources.FirstOrDefault(s => s.Kind == "Ollama")?.Endpoint ?? OllamaSetupClient.DefaultEndpoint;
         _status = "Preferences loaded.";
     });
     private Task CheckAsync(bool start) => RunAsync(start ? "Starting Ollama…" : "Checking Ollama…", async ct =>
     {
         var endpoint = OllamaSetupClient.ValidateEndpoint(_endpoint);
-        _inventory = null; _tests.Clear();
-        _inventory = await Task.Run(() => start ? OllamaDesktopSetup.StartAsync(Ollama, endpoint, ct) : Ollama.InventoryAsync(endpoint, ct), ct);
-        _inventoryEndpoint = endpoint; _checkedAt = DateTimeOffset.Now;
-        _status = "Ollama is ready. Download a model, or test one already installed.";
+        await ReadInventoryAsync(endpoint, start, ct);
+        _status = "Ollama answered. Download a model, or test one already installed.";
     });
+    private async Task ReadInventoryAsync(string endpoint, bool start, CancellationToken ct)
+    {
+        _inventory = null; _inventoryEndpoint = null;
+        var inventory = await Task.Run(() => start ? OllamaDesktopSetup.StartAsync(Ollama, endpoint, ct) : Ollama.InventoryAsync(endpoint, ct), ct);
+        await ReadSavedTestsAsync(ct);
+        _inventory = inventory;
+        _inventoryEndpoint = endpoint; _checkedAt = DateTimeOffset.Now;
+    }
     private Task SearchAsync() => RunAsync("Searching current Hugging Face listings…", async ct =>
     {
         var query = _query; var newest = _newest;
@@ -158,40 +250,84 @@
         _model = _details.Downloads.FirstOrDefault(d => d.Model == preferred)?.Model ?? _details.Downloads.FirstOrDefault()?.Model ?? "";
         _status = _details.Downloads.Count == 0 ? "No supported GGUF quantization files found. Review the model card." : "Choose a download size, then Download model.";
     });
-    private Task PullAsync() => RunAsync("Downloading model…", async ct =>
+    private Task StartDownloadAsync() => RunAsync("Preparing download…", async ct =>
     {
-        var endpoint = OllamaSetupClient.ValidateEndpoint(_endpoint); var model = OllamaSetupClient.NormalizeModel(_model);
-        await Task.Run(async () =>
-        {
-            var nextUpdate = DateTime.UtcNow;
-            await foreach (var progress in Ollama.PullAsync(endpoint, model, ct))
-            {
-                if (DateTime.UtcNow < nextUpdate && progress.Status != "success") continue;
-                nextUpdate = DateTime.UtcNow.AddMilliseconds(250);
-                if (!_disposed) await InvokeAsync(() => { _progress = progress; _status = progress.Status; StateHasChanged(); });
-            }
-        }, ct);
-        _inventory = await Task.Run(() => Ollama.InventoryAsync(endpoint, ct), ct); _inventoryEndpoint = endpoint; _checkedAt = DateTimeOffset.Now;
-        var installed = _inventory.Models.FirstOrDefault(m => m.Name.Equals(model, StringComparison.OrdinalIgnoreCase) || m.Name.Equals(model + ":latest", StringComparison.OrdinalIgnoreCase));
-        var evidence = installed is not null && _details?.Downloads.Any(d => d.Model == model) == true
-            ? new LocalModelPreference(endpoint, installed.Name, installed.Digest, _details.Candidate.Classification.Behavior, PublisherUrl: _details.Candidate.Url) : null;
-        await ConnectCoreAsync(ct, evidence);
-        _status = "Download verified in Ollama. Talavine Code can now offer its model route if tool support is advertised. Test the model below.";
+        var endpoint = OllamaSetupClient.ValidateEndpoint(_endpoint);
+        var model = OllamaSetupClient.NormalizeModel(_model);
+        await ReadSavedTestsAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        _status = Downloads.TryStart(_document, endpoint, model) ? null : "A download is running or the app is closing.";
+        _download = Downloads.Current;
     });
+    private void DownloadChanged()
+    {
+        if (!_disposed && Interlocked.CompareExchange(ref _downloadRenderQueued, 1, 0) == 0) _ = RenderDownloadAsync();
+    }
+    private async Task RenderDownloadAsync()
+    {
+        try
+        {
+            await InvokeAsync(() =>
+            {
+                Interlocked.Exchange(ref _downloadRenderQueued, 0);
+                if (_disposed) return;
+                _download = Downloads.Current;
+                StateHasChanged();
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) when (_disposed) { }
+    }
+    private Task ReviewDownloadAsync(OllamaDownloadSnapshot download) => RunAsync("Reviewing installed models…", async ct =>
+    {
+        _filter = ManagedOllamaArtifact.ModelKey(download.Model);
+        await ReadInventoryAsync(download.Endpoint, false, ct);
+        var installed = _inventory?.Models.FirstOrDefault(model => ManagedOllamaArtifact.ModelKey(model.Name) == _filter);
+        if (installed is not null && download.Artifact is { InstalledDigest: not null } completed
+            && !completed.MatchesInstalled(download.Endpoint, installed))
+        {
+            _inventory = null;
+            _status = "The installed version changed after this download. Check the connection to review the current version.";
+            return;
+        }
+        _status = installed is not null ? "Installed models checked. Review this model below."
+            : "This model is missing from the installed list for the download address.";
+    });
+    private bool DraftMatchesInventory()
+    {
+        if (_inventoryEndpoint is null) return false;
+        try { return LocalModelBehaviors.EndpointKey(_inventoryEndpoint) == LocalModelBehaviors.EndpointKey(OllamaSetupClient.ValidateEndpoint(_endpoint)); }
+        catch (InvalidOperationException) { return false; }
+    }
+    private Task ActivateAsync(ModelSourcesDocument baseline, ManagedOllamaArtifact artifact) => RunAsync("Checking and enabling this exact model…", async ct =>
+    {
+        await Task.Run(() => Store.ActivateAsync(baseline, artifact, Ollama, ct), ct);
+        var reloaded = await App.ReloadWorkspaceAsync();
+        if (_disposed) return;
+        await ReadSavedTestsAsync(ct);
+        await OnSaved.InvokeAsync();
+        _status = !reloaded ? "Model enabled, but the workspace could not reload. Reopen the repository to apply it."
+            : App.RuntimeSettingsReloadPending ? App.RuntimeSettingsReloadMessage
+            : "Model enabled for this Ollama address. Existing handoff settings apply.";
+    });
+    private bool DownloadStateNeedsReview(ModelSourcesDocument document, string endpoint, string model) =>
+        _download?.Artifact is { } downloaded && downloaded.Matches(endpoint, model)
+        && !document.ManagedArtifacts.Any(saved => saved.OperationId == downloaded.OperationId
+            && (saved.State == downloaded.State || saved.State == ManagedOllamaState.Active));
     private Task ConnectAsync() => RunAsync("Connecting Ollama to Talavine Code…", async ct => { await ConnectCoreAsync(ct); _status = "Ollama connected. Installed tool-capable models are available in the session picker and hand-offs."; });
-    private async Task ConnectCoreAsync(CancellationToken ct, LocalModelPreference? evidence = null)
+    private async Task ConnectCoreAsync(CancellationToken ct)
     {
         if (App.AnyTurnRunning) throw new InvalidOperationException("The download can stay installed. Finish the running request, then Connect to Talavine Code.");
         var endpoint = OllamaSetupClient.ValidateEndpoint(_endpoint);
         var inventory = await Task.Run(() => Ollama.InventoryAsync(endpoint, ct), ct);
-        var model = inventory.Models.FirstOrDefault(m => m.SupportsTools && m.IsOnDevice)?.Name
-            ?? throw new InvalidOperationException("Ollama is connected but no installed model advertises tool support. Download a compatible model or update Ollama.");
+        var eligible = inventory.Models.Where(m => m.SupportsTools && m.IsOnDevice
+            && ManagedOllamaArtifact.Allows(_document.ManagedArtifacts, endpoint, m)).ToArray();
+        var model = eligible.FirstOrDefault()?.Name
+            ?? throw new InvalidOperationException("No enabled installed model advertises tool support. Review downloaded models or check the server first.");
         var previous = _document.Sources.FirstOrDefault(s => s.Kind == "Ollama");
         var source = (previous ?? new ConfiguredModelSource { Name = "ollama", Kind = "Ollama", RequiresApiKey = false }) with
-        { Endpoint = endpoint, Model = previous is not null && inventory.Models.Any(m => m.Name == previous.Model && m.SupportsTools && m.IsOnDevice) ? previous.Model : model, Enabled = true };
-        var preferences = _document.LocalModels;
-        if (evidence is not null && !preferences.Any(p => p.Endpoint == evidence.Endpoint && p.Model == evidence.Model && p.Digest == evidence.Digest)) preferences = preferences.Append(evidence).ToArray();
-        await SaveAsync(_document with { Sources = _document.Sources.Where(s => s.Kind != "Ollama").Append(source).ToArray(), LocalModels = preferences }, ct);
+        { Endpoint = endpoint, Model = previous is not null && eligible.Any(m => m.Name == previous.Model) ? previous.Model : model, Enabled = true };
+        await SaveAsync(_document with { Sources = _document.Sources.Where(s => s.Kind != "Ollama").Append(source).ToArray() }, ct);
         _inventory = inventory; _inventoryEndpoint = endpoint;
     }
     private Task TogglePreferenceAsync(ChangeEventArgs e) => RunAsync("Saving fallback preference…", async ct =>
@@ -205,23 +341,55 @@
         var fresh = await Task.Run(() => Ollama.InventoryAsync(endpoint, ct), ct);
         if (!fresh.Models.Any(m => m.Name == model.Name && m.Digest == model.Digest)) throw new InvalidOperationException("This model changed or was removed. Check the connection again before saving.");
         var preference = new LocalModelPreference(endpoint, model.Name, model.Digest, kind, use);
-        await SaveAsync(_document with { LocalModels = _document.LocalModels.Where(p => !(LocalModelBehaviors.EndpointKey(p.Endpoint) == LocalModelBehaviors.EndpointKey(endpoint) && p.Model == model.Name)).Append(preference).ToArray() }, ct);
+        await SaveAsync(_document with { LocalModels = _document.LocalModels.Where(p => !(LocalModelBehaviors.EndpointKey(p.Endpoint) == LocalModelBehaviors.EndpointKey(endpoint) && p.Model == model.Name && p.Digest == model.Digest)).Append(preference).ToArray() }, ct);
         _status = "Saved for this installed version. A replacement model will be classified again.";
     });
     private async Task SaveAsync(ModelSourcesDocument draft, CancellationToken ct)
     {
-        if (App.AnyTurnRunning) throw new InvalidOperationException("Finish the running request before changing model routing.");
         await Task.Run(() => Store.SaveAsync(draft, ct), ct);
-        _document = await Task.Run(Store.Read, ct);
-        if (App.Workspace is not null && !await App.ReloadWorkspaceAsync()) throw new InvalidOperationException("Saved, but the workspace could not reload. Reopen the repository to apply it.");
+        await ReadSavedTestsAsync(ct);
+        if (!await App.ReloadWorkspaceAsync()) throw new InvalidOperationException("Saved, but the workspace could not reload. Reopen the repository to apply it.");
         await OnSaved.InvokeAsync();
+        if (App.RuntimeSettingsReloadPending) _status = App.RuntimeSettingsReloadMessage;
     }
-    private Task TestAsync(OllamaInstalledModel model) => RunAsync("Testing a real tool call; loading a large model can take a few minutes…", async ct =>
+    private Task TestAsync(ModelSourcesDocument baseline, OllamaArtifactBinding target) => RunAsync("Testing a real tool call. Loading a large model can take a few minutes…", async ct =>
     {
-        var endpoint = _inventoryEndpoint ?? throw new InvalidOperationException("Check the connection first.");
-        _tests[model.Name] = await Task.Run(() => Ollama.TestAsync(endpoint, model.Name, ct), ct);
-        _status = _tests[model.Name].Message;
+        OllamaToolProbeEvidence evidence;
+        try
+        {
+            evidence = await Task.Run(() => Store.TestArtifactAndSaveAsync(baseline, target.Endpoint, target.Model, target.Digest, Ollama, ct), ct);
+        }
+        catch (Exception ex)
+        {
+            // The first attempt may have assigned the source generation even without a completed result.
+            if (!_disposed && baseline.Generation == Guid.Empty)
+            {
+                try { await ReadSavedTestsAsync(CancellationToken.None); }
+                catch (Exception readError) when (readError is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
+            }
+            if (ex is not (InvalidDataException or System.Text.Json.JsonException)) throw;
+            _status = "Ollama's tool test response could not be verified. Check the connection and try again.";
+            return;
+        }
+        if (_disposed) return;
+        await ReadSavedTestsAsync(CancellationToken.None);
+        _status = evidence.Result.AsModelTest().Message;
     });
+    private async Task ReadSavedTestsAsync(CancellationToken ct)
+    {
+        var snapshot = await Task.Run(() =>
+        {
+            var store = Store;
+            var document = store.Read();
+            return (document, store.ReadToolProbeEvidence(document).ToDictionary(item => item.Key, item => item.Result));
+        }, ct);
+        if (!_disposed) (_document, _tests) = snapshot;
+    }
+    private static OllamaToolProbeKey? ProbeKey(OllamaArtifactBinding target)
+    {
+        try { return OllamaToolProbeKey.Create(target.Endpoint, target.Model, target.Digest); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return null; }
+    }
     private LocalModelClassification Classification(OllamaInstalledModel model) => LocalModelBehaviors.Classify(_inventoryEndpoint ?? _endpoint, model, _document.LocalModels);
     private bool UseOnDecline(OllamaInstalledModel model) => LocalModelBehaviors.Preference(_inventoryEndpoint ?? _endpoint, model, _document.LocalModels)?.UseOnDecline ?? Classification(model).ReducedRefusal;
     private static string Repository(string model) => model["hf.co/".Length..].Split(':')[0];
@@ -229,5 +397,10 @@
     private Task GetOllamaAsync() => OpenUrlAsync("https://ollama.com/download");
     private async Task OpenUrlAsync(string url) { try { await DesktopPlatform.OpenUriAsync(new Uri(url)); } catch { _status = "Could not open the browser. Visit " + url; } }
     private void Cancel() => _operation?.Cancel();
-    public void Dispose() { _disposed = true; _operation?.Cancel(); }
+    public void Dispose()
+    {
+        _disposed = true;
+        Downloads.Changed -= DownloadChanged;
+        _operation?.Cancel();
+    }
 }

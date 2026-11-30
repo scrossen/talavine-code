@@ -32,7 +32,6 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
     // must delay background work for seconds rather than strand it.
     internal ForegroundWorkPendingSignal ForegroundPendingSignal { get; set; } =
         new(timeToLive: TimeSpan.FromSeconds(3));
-    internal TimeSpan UserWaitingAdmissionTimeout { get; set; } = TimeSpan.FromMinutes(2);
     private readonly SemaphoreSlim _slot = new(1, 1);
     private readonly object _priorityGate = new();
     private readonly object _stateGate = new();
@@ -77,8 +76,9 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
         ct.ThrowIfCancellationRequested();
         if (TryAcquireNestedExclusive(request, out var nestedLease)) return nestedLease;
         if (!Enum.IsDefined(request.SchedulingClass)) throw new ArgumentOutOfRangeException(nameof(request));
-        var limit = request.AdmissionTimeout ?? (request.Interactivity == LlmInteractivity.UserWaiting
-            ? UserWaitingAdmissionTimeout : (TimeSpan?)null);
+        // The caller owns its deadline. A foreground request may need to wait
+        // behind a long inference and remains cancellable without losing its turn.
+        var limit = request.AdmissionTimeout;
         if (limit is { } invalid && (invalid <= TimeSpan.Zero || invalid.TotalMilliseconds > uint.MaxValue - 1))
             throw new ArgumentOutOfRangeException(nameof(request.AdmissionTimeout));
         var queueEntry = _queueJournal.Begin(request);

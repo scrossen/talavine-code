@@ -29,6 +29,8 @@
     [Parameter] public required string SessionId { get; set; }
     [Parameter] public IReadOnlyList<CodingAttachment> Files { get; set; } = [];
     [Parameter] public EventCallback<IReadOnlyList<CodingAttachment>> FilesChanged { get; set; }
+    [Parameter] public long FilesRevision { get; set; }
+    [Parameter] public Func<long, IReadOnlyList<CodingAttachment>, Task<bool>>? ApplyFiles { get; set; }
     [Parameter] public EventCallback<bool> BusyChanged { get; set; }
     [Parameter] public EventCallback<string> OnOpen { get; set; }
     [Parameter] public RenderFragment? ChildContent { get; set; }
@@ -60,40 +62,49 @@
     private async Task ImportBrowserFilesAsync(InputFileChangeEventArgs e)
     {
         if (_busy) return;
+        var expectedRevision = FilesRevision;
+        var apply = ApplyFiles;
+        var changed = FilesChanged;
+        var conversationId = SessionId;
+        var added = Files.ToList();
         await SetBusyAsync(true);
         _error = null;
-        var added = Files.ToList();
+        var imports = new List<SessionComposerDraftHost.Import>();
         try
         {
             var batch = e.GetMultipleFiles(int.MaxValue);
             Limits.ValidateBatch(added.Count + batch.Count, added.Sum(f => f.Length) + batch.Sum(f => f.Size));
-            var store = new AttachmentStore(App.Paths, Limits);
             foreach (var source in batch)
             {
                 try
                 {
                     Limits.ValidateFile(source.Size);
                     await using var stream = source.OpenReadStream(Limits.MaxFileBytes > 0 ? Limits.MaxFileBytes : long.MaxValue);
-                    var file = await store.ImportAsync(SessionId, source.Name, stream);
+                    var file = await ImportFileAsync(conversationId, source.Name, stream, imports, apply is not null);
                     added.Add(file);
                     if (file.IsImage && file.Length <= 2 * 1024 * 1024)
                         _thumbnails[file.Id] = "data:" + file.MediaType + ";base64," + Convert.ToBase64String(await System.IO.File.ReadAllBytesAsync(file.LocalPath));
                 }
                 catch (Exception ex) { _error = $"Could not attach '{source.Name}': {ex.Message}"; }
             }
-            if (!_disposed) await FilesChanged.InvokeAsync(added);
+            if (!_disposed) await PublishFilesAsync(expectedRevision, added, apply, changed);
         }
         catch (Exception ex) { _error = ex.Message; }
-        finally { await SetBusyAsync(false); }
+        finally { foreach (var imported in imports) imported.Dispose(); await SetBusyAsync(false); }
     }
 
     [JSInvokable]
     public async Task PasteLocalFilesAsync()
     {
         if (_busy) return;
+        var expectedRevision = FilesRevision;
+        var apply = ApplyFiles;
+        var changed = FilesChanged;
+        var conversationId = SessionId;
+        var added = Files.ToList();
         await SetBusyAsync(true);
         _error = null;
-        var added = Files.ToList();
+        var imports = new List<SessionComposerDraftHost.Import>();
         try
         {
 #if WINDOWS
@@ -105,15 +116,14 @@
             });
             if (items is not null)
             {
-                var store = new AttachmentStore(App.Paths, Limits);
                 foreach (var source in items.OfType<Windows.Storage.StorageFile>())
                 {
                     var size = (long)(await source.GetBasicPropertiesAsync()).Size;
                     Limits.ValidateBatch(added.Count + 1, added.Sum(f => f.Length) + size);
                     await using var stream = await source.OpenStreamForReadAsync();
-                    added.Add(await store.ImportAsync(SessionId, source.Name, stream));
+                    added.Add(await ImportFileAsync(conversationId, source.Name, stream, imports, apply is not null));
                 }
-                if (!_disposed) await FilesChanged.InvokeAsync(added);
+                if (!_disposed) await PublishFilesAsync(expectedRevision, added, apply, changed);
             }
 #elif MACOS
             // Files copied in Finder reach the pasteboard as file URLs, which the web view's
@@ -134,25 +144,40 @@
             }
             else
             {
-                var store = new AttachmentStore(App.Paths, Limits);
                 foreach (var path in pastedFiles)
                 {
                     Limits.ValidateBatch(added.Count + 1, added.Sum(f => f.Length) + new FileInfo(path).Length);
                     await using var stream = File.OpenRead(path);
-                    added.Add(await store.ImportAsync(SessionId, Path.GetFileName(path), stream));
+                    added.Add(await ImportFileAsync(conversationId, Path.GetFileName(path), stream, imports, apply is not null));
                 }
-                if (!_disposed) await FilesChanged.InvokeAsync(added);
+                if (!_disposed) await PublishFilesAsync(expectedRevision, added, apply, changed);
             }
 #else
             _error = "Pasting copied files isn't supported on this computer. Use Attach files, or drag the files in.";
 #endif
         }
         catch (Exception ex) { _error = "Could not paste files: " + ex.Message; }
-        finally { await SetBusyAsync(false); }
+        finally { foreach (var imported in imports) imported.Dispose(); await SetBusyAsync(false); }
     }
 
     private async Task SetBusyAsync(bool value) { _busy = value; if (!_disposed) { await BusyChanged.InvokeAsync(value); StateHasChanged(); } }
-    private Task RemoveAsync(string id) { _thumbnails.Remove(id); return FilesChanged.InvokeAsync(Files.Where(f => f.Id != id).ToArray()); }
+    private async Task<CodingAttachment> ImportFileAsync(string conversationId, string name, Stream stream, List<SessionComposerDraftHost.Import> imports, bool versioned)
+    {
+        // Other consumers (for example the goal inbox) keep their existing session-owned
+        // import lifetime. Only a versioned draft editor adopts these temporary reservations.
+        if (!versioned) return await new AttachmentStore(App.Paths, Limits).ImportAsync(conversationId, name, stream);
+        var imported = await App.ComposerDrafts.ImportAsync(conversationId, name, stream, Limits);
+        imports.Add(imported);
+        return imported.File;
+    }
+    private async Task PublishFilesAsync(long expectedRevision, IReadOnlyList<CodingAttachment> files,
+        Func<long, IReadOnlyList<CodingAttachment>, Task<bool>>? apply, EventCallback<IReadOnlyList<CodingAttachment>> changed)
+    {
+        if (apply is null) await changed.InvokeAsync(files);
+        else if (!await apply(expectedRevision, files))
+            _error = "Attachments changed while these files were being added. Try again.";
+    }
+    private Task RemoveAsync(string id) { _thumbnails.Remove(id); return PublishFilesAsync(FilesRevision, Files.Where(f => f.Id != id).ToArray(), ApplyFiles, FilesChanged); }
     private static string FormatSize(long size) => size >= 1024 * 1024 ? $"{size / 1048576d:0.#} MB" : $"{Math.Max(1, size / 1024d):0.#} KB";
     public async ValueTask DisposeAsync()
     {

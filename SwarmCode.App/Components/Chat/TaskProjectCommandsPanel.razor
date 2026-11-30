@@ -1,0 +1,150 @@
+@using SwarmCore.Coding.Commands
+@implements IDisposable
+
+<section id="@PanelId" class="sess-shell-panel sess-project-commands"
+         aria-label="Build, run and test commands" hidden="@(!Active)">
+    <fieldset disabled="@(_busy is not null)">
+        <div class="sess-project-commands__row">
+            <label>
+                Project folder in this checkout
+                <input class="sc-input sc-input--mono" maxlength="1024" autocomplete="off" spellcheck="false"
+                       value="@_folder" @oninput="args => _folder = Value(args)" />
+            </label>
+            <button type="button" class="sess-btn" @onclick="DiscoverAsync">Discover commands</button>
+        </div>
+        @if (_discovery is { } discovery && _binding is { } binding)
+        {
+            <p class="sess-muted">Checked folder <code>@binding.WorkingDirectory</code>
+                @if (discovery.RelativeDirectory != ".") { <span> / <code>@discovery.RelativeDirectory</code></span> }
+            </p>
+            @if (discovery.Candidates.Count == 0)
+            {
+                <p role="status">No build, run or test commands found in this folder.</p>
+            }
+            else
+            {
+                @if (discovery.Candidates.GroupBy(candidate => candidate.Purpose).Any(group => group.Count() > 1))
+                {
+                    <p class="sess-muted">Some actions have multiple commands. Choose by project and source file.</p>
+                }
+                <div class="sess-project-commands__row">
+                    <label>
+                        Project command
+                        <select class="sc-input" value="@_candidateId" @onchange="args => _candidateId = Value(args)">
+                            <option value="">Choose a command</option>
+                            @foreach (var candidate in discovery.Candidates)
+                            {
+                                <option @key="candidate.Id" value="@candidate.Id">@candidate.Purpose · @candidate.DisplayName (@candidate.SourcePath)</option>
+                            }
+                        </select>
+                    </label>
+                    <button type="button" class="sess-btn" @onclick="() => ReviewAsync(discovery, binding)">Review command</button>
+                </div>
+            }
+            @if (discovery.Issues.Count > 0)
+            {
+                <details>
+                    <summary>@(discovery.Issues.Count == 1 ? "1 discovery note" : $"{discovery.Issues.Count} discovery notes")</summary>
+                    <ul class="sess-project-commands__notes">
+                        @foreach (var issue in discovery.Issues)
+                        {
+                            <li><code>@issue.SourcePath</code> @issue.Message</li>
+                        }
+                    </ul>
+                </details>
+            }
+        }
+
+        @if (_expected is { } expected && expected.Candidate.Id == _candidateId
+            && _draft is { } draft && _binding is { } reviewedBinding)
+        {
+            var displayedEdit = _edit;
+            var timeout = _timeout;
+            <div class="sess-project-commands__review" @key="expected.Candidate.Id">
+                <p><strong>@expected.Candidate.Purpose · @expected.Candidate.DisplayName</strong>
+                    <span class="sess-muted"> · @RevisionLabel(expected)</span>
+                </p>
+                <p class="sess-muted"><code>@expected.Candidate.SourcePath</code> @expected.Candidate.Reason</p>
+                <div class="sess-project-commands__pair">
+                    <label>Executable
+                        <input class="sc-input sc-input--mono" maxlength="1024" autocomplete="off" spellcheck="false"
+                               value="@draft.Executable" @oninput="args => EditExecutable(expected, Value(args))" />
+                    </label>
+                    <label>Working folder in this checkout
+                        <input class="sc-input sc-input--mono" maxlength="1024" autocomplete="off" spellcheck="false"
+                               value="@draft.RelativeDirectory" @oninput="args => EditDirectory(expected, Value(args))" />
+                    </label>
+                </div>
+                <div class="sess-project-commands__arguments" role="group" aria-label="Command arguments">
+                    @for (var index = 0; index < draft.Arguments.Count; index++)
+                    {
+                        var argumentIndex = index;
+                        <div class="sess-project-commands__row">
+                            <label>Argument @(index + 1)
+                                <input class="sc-input sc-input--mono" maxlength="8192" autocomplete="off" spellcheck="false"
+                                       value="@draft.Arguments[index]" @oninput="args => SetArgument(argumentIndex, Value(args))" />
+                            </label>
+                            <button type="button" class="sess-btn" aria-label="@($"Remove argument {index + 1}")"
+                                    @onclick="() => RemoveArgument(argumentIndex)">Remove</button>
+                        </div>
+                    }
+                    <button type="button" class="sess-btn" @onclick="AddArgument">Add argument</button>
+                </div>
+                <details>
+                    <summary>@timeout seconds · @EvidenceLabel(draft.ExpectedEvidence) · Environment references</summary>
+                    <div class="sess-project-commands__pair">
+                        <label>Timeout in seconds
+                            <input class="sc-input" type="number" min="1" step="1" value="@timeout" @oninput="EditTimeout" />
+                        </label>
+                        <label>Expected evidence
+                            <select class="sc-input" value="@draft.ExpectedEvidence" @onchange="EditEvidence">
+                                <option value="@ProjectCommandExpectedEvidence.ProcessExit">Process exit</option>
+                                <option value="@ProjectCommandExpectedEvidence.Trx">TRX report</option>
+                                <option value="@ProjectCommandExpectedEvidence.JUnit">JUnit report</option>
+                            </select>
+                        </label>
+                    </div>
+                    @if (draft.ExpectedEvidence != ProjectCommandExpectedEvidence.ProcessExit)
+                    {
+                        <p class="sess-muted">Include <code>{reportPath}</code> once in the arguments to write a report for this run.</p>
+                    }
+                    <label>Environment reference names, one per line
+                        <textarea class="sc-input sc-input--mono" rows="2" maxlength="8192" autocomplete="off"
+                                  spellcheck="false" @bind:get="_environment" @bind:set="EditEnvironment" @bind:event="oninput"></textarea>
+                    </label>
+                </details>
+                @if (_latest is { } latest)
+                {
+                    <details open>
+                        <summary>@(latest.RequiresSave || latest.Revision == 0 ? "Current project definition" : $"{RevisionLabel(latest)} on disk")</summary>
+                        <pre>@DefinitionText(latest.Definition)</pre>
+                    </details>
+                }
+                @if (expected.RequiresSave) { <p class="sess-muted" role="status">The metadata or working folder changed. Review and save this definition before running.</p> }
+                else if (_dirty) { <p class="sess-muted" role="status">Save your edits before running.</p> }
+                <div class="sess-project-commands__actions">
+                    <button type="button" class="sess-btn" @onclick="() => SaveAsync(reviewedBinding, expected)">Save revision</button>
+                    <button type="button" class="sess-btn sess-btn--primary" disabled="@(_dirty || _actionFailed || expected.Revision == 0 || expected.RequiresSave)"
+                            @onclick="() => RunAsync(reviewedBinding, expected, displayedEdit)">Run saved revision</button>
+                    @if (_actionFailed)
+                    {
+                        <button type="button" class="sess-btn" @onclick="() => ReviewLatestAsync(reviewedBinding, expected)">Review latest revision</button>
+                    }
+                    @if (_dirty || _latest is not null)
+                    {
+                        <button type="button" class="sess-btn" @onclick="() => ResetDraft(expected)">Discard edits</button>
+                    }
+                </div>
+            </div>
+        }
+    </fieldset>
+    @if (_preparation is { } preparation)
+    {
+        <CheckoutPreparationPanel Source="preparation" Active="Active" IsCurrent="IsCurrent"
+                                  OpenCommandRun="OnRun.HasDelegate ? OpenPreparationRunAsync : null"
+                                  ButtonClass="sess-btn" PrimaryButtonClass="sess-btn sess-btn--primary" />
+    }
+    @if (_busy is not null) { <p role="status">@_busy</p> }
+    @if (_notice is not null) { <p role="status">@_notice</p> }
+    @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
+</section>

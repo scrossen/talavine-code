@@ -11,17 +11,18 @@ using SwarmCore.Abstractions.Processes;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Agent.ToolUseEngine;
 using SwarmCore.Coding.Routing;
+using SwarmCore.LlmRouting.Providers;
 using SwarmCore.LlmRouting.Services;
 
 namespace SwarmCore.Coding.Native;
 
 /// <summary>
-/// Runs the Gemini CLI as a native coding agent: <c>gemini -o stream-json --approval-mode yolo</c>
-/// in the repository, one CLI session per conversation resumed across turns. Gemini's stream-json
-/// events become <see cref="TurnEvent"/>s and the turn is persisted in SwarmCore's neutral
-/// transcript so another lane can continue from the receipts. The MCP bridge, when configured, is
-/// handed to Gemini through a generated system-settings file. A session Gemini no longer knows is
-/// forgotten and the turn retried once fresh; a cancelled turn keeps its receipts.
+/// Runs the Gemini / Antigravity CLI (<c>agy</c> preferred, legacy <c>gemini</c> supported) as a
+/// native coding agent in the repository, one CLI session per conversation resumed across turns.
+/// Stream-json events become <see cref="TurnEvent"/>s and the turn is persisted in SwarmCore's
+/// neutral transcript so another lane can continue from the receipts. For legacy <c>gemini</c>,
+/// the MCP bridge is handed through a generated system-settings file. A session the CLI no longer
+/// knows is forgotten and the turn retried once fresh; a cancelled turn keeps its receipts.
 /// </summary>
 public sealed class GeminiCliNativeLaneRunner(
     IConversationStore conversations,
@@ -32,8 +33,12 @@ public sealed class GeminiCliNativeLaneRunner(
     public const string ProviderId = "GeminiCliNative";
     public const string SessionStateKey = "gemini.sessionId";
 
-    /// <summary>Gemini's own tool names that change the workspace; the orchestrator's mutation detection knows them.</summary>
-    public static readonly string[] MutatingToolNames = ["write_file", "replace", "run_shell_command"];
+    /// <summary>Gemini and Antigravity CLI tool names that change the workspace; the orchestrator's mutation detection knows them.</summary>
+    public static readonly string[] MutatingToolNames =
+    [
+        "write_file", "replace", "run_shell_command",
+        "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit", "run_command"
+    ];
 
     /// <summary>
     /// Gemini CLI offers sandbox and policy controls, but this host has no verified settings/tool envelope
@@ -60,11 +65,12 @@ public sealed class GeminiCliNativeLaneRunner(
         var executable = ResolveExecutable();
         if (executable is null)
         {
-            yield return new TurnErrored(turnId, "Gemini CLI executable was not found on this machine; install @google/gemini-cli and sign in to use the native lane.")
+            yield return new TurnErrored(turnId, "Gemini / Antigravity CLI executable was not found on this machine; install Antigravity CLI (`agy`) and sign in to use the native lane.")
             { FailureCategory = LlmFailureCategory.ModelNotFound };
             yield break;
         }
 
+        var isAgy = AntigravityCliProtocol.IsAntigravityExecutable(executable);
         var storedSession = await NativeLaneSupport.ReadStateAsync(conversations, logger, turn.ConversationId, SessionStateKey, ct).ConfigureAwait(false);
         var sharedHistory = await sessions.LoadAsync(turn.ConversationId, ct).ConfigureAwait(false);
         await sessions.AppendAsync(turn.ConversationId, ChatMessage.Text(ChatRole.User, turn.UserMessage), ct).ConfigureAwait(false);
@@ -77,7 +83,8 @@ public sealed class GeminiCliNativeLaneRunner(
         if (NativeLaneSupport.BridgeUnavailableNotice(options.NativeAgents,
                 turn.EffectiveContainment(options.NativeAgents) == NativeLaneContainment.WorkspaceConfined, turn.RepositoryRoot) is { } bridgeNotice)
             yield return new CodingLaneNotice(turnId, turn.Lane.Name, bridgeNotice);
-        if (SystemSettingsPathInherited
+        if (!isAgy
+            && SystemSettingsPathInherited
             && NativeLaneSupport.MountedServers(mcp, options.NativeAgents.ExternalMcpServers, turn.RepositoryRoot, turn.ConversationId).Count > 0)
             yield return new CodingLaneNotice(turnId, turn.Lane.Name,
                 $"{SystemSettingsVariable} is already set in this environment, so Gemini CLI uses those settings and the vault bridge and MCP servers are not mounted for it.");
@@ -96,14 +103,15 @@ public sealed class GeminiCliNativeLaneRunner(
             stderr = new StringBuilder();
             exitCode = -1;
             persistedCount = 1;
-            // A fresh session gets an id we choose, so it can be resumed even if the CLI never reports one.
-            var newSessionId = resumeId is null ? Guid.NewGuid().ToString() : null;
+            // Legacy gemini takes a pre-chosen --session-id; agy assigns its own conversation_id in init/result.
+            var newSessionId = !isAgy && resumeId is null ? Guid.NewGuid().ToString() : null;
             if (newSessionId is not null)
                 await NativeLaneSupport.WriteStateAsync(conversations, logger, turn.ConversationId, SessionStateKey, newSessionId, ct).ConfigureAwait(false);
             var prompt = NativeLaneSupport.BuildPrompt(turn, isFirstTurn: resumeId is null, mcp, "GEMINI.md", sharedHistory, options.MaxNativeHandoffCharacters, options.NativeAgents.ExternalMcpServers);
+            var stdinPayload = isAgy ? AntigravityCliProtocol.BuildUserInputEnvelope(prompt) : prompt;
             var psi = BuildStartInfo(executable, turn, resumeId, newSessionId, options.NativeAgents);
             // The per-launch settings file can hold environment values: delete it when this attempt ends.
-            using var settingsLease = new NativeLaneSupport.TempConfigLease(SystemSettingsPathInherited ? null : psi.EnvironmentVariables[SystemSettingsVariable]);
+            using var settingsLease = new NativeLaneSupport.TempConfigLease(isAgy || SystemSettingsPathInherited ? null : psi.EnvironmentVariables[SystemSettingsVariable]);
             var channel = Channel.CreateUnbounded<TurnEvent>(new UnboundedChannelOptions { SingleReader = true });
             var capturedTranscript = transcript;
             var capturedState = state;
@@ -134,7 +142,7 @@ public sealed class GeminiCliNativeLaneRunner(
                     process.BeginErrorReadLine();
                     try
                     {
-                        await process.StandardInput.WriteAsync(prompt).ConfigureAwait(false);
+                        await process.StandardInput.WriteAsync(stdinPayload).ConfigureAwait(false);
                         process.StandardInput.Close();
                     }
                     catch (IOException ex) { logger.LogDebug(ex, "Gemini closed stdin early."); }
@@ -148,7 +156,10 @@ public sealed class GeminiCliNativeLaneRunner(
                         catch (JsonException) { evt = null; }
                         if (evt is null) { logger.LogDebug("Gemini emitted a non-JSON line: {Line}", NativeLaneSupport.Truncate(line, 200)); continue; }
                         var pendingEvents = Channel.CreateUnbounded<TurnEvent>();
-                        HandleEvent(evt, turnId, pendingEvents.Writer, capturedTranscript, capturedState);
+                        if (isAgy || evt.ContainsKey("event"))
+                            HandleAgyEvent(evt, turnId, pendingEvents.Writer, capturedTranscript, capturedState);
+                        else
+                            HandleEvent(evt, turnId, pendingEvents.Writer, capturedTranscript, capturedState);
                         persistedCount = await NativeLaneSupport.FlushAsync(sessions, turn.ConversationId, capturedTranscript,
                             persistedCount, pumpCt).ConfigureAwait(false);
                         while (pendingEvents.Reader.TryRead(out var progress)) await channel.Writer.WriteAsync(progress, pumpCt).ConfigureAwait(false);
@@ -212,7 +223,15 @@ public sealed class GeminiCliNativeLaneRunner(
             }
 
             var completed = state.TurnCompleted && state.Error is null;
-            if (!completed && resumeId is not null && !retried && !state.SawInit && !transcript.Any(m => m.Parts.OfType<ToolUsePart>().Any()))
+            if (isAgy && !string.IsNullOrWhiteSpace(state.ConversationId) && !string.Equals(state.ConversationId, storedSession, StringComparison.Ordinal))
+            {
+                await NativeLaneSupport.WriteStateAsync(conversations, logger, turn.ConversationId, SessionStateKey, state.ConversationId, ct).ConfigureAwait(false);
+                storedSession = state.ConversationId;
+            }
+            var canRetryFreshResume = isAgy
+                ? !state.SawUserInput
+                : !state.SawInit;
+            if (!completed && resumeId is not null && !retried && canRetryFreshResume && !transcript.Any(m => m.Parts.OfType<ToolUsePart>().Any()))
             {
                 logger.LogInformation("Gemini did not resume session {Session} for {Conversation}; starting a fresh session.", resumeId, turn.ConversationId);
                 await NativeLaneSupport.WriteStateAsync(conversations, logger, turn.ConversationId, SessionStateKey, "", ct).ConfigureAwait(false);
@@ -243,13 +262,107 @@ public sealed class GeminiCliNativeLaneRunner(
     internal sealed class ParseState
     {
         public string Model = "gemini";
+        public string? ConversationId;
         public bool SawInit;
+        public bool SawUserInput;
         public string? Error;
         public LlmFailureCategory? FailureCategory;
         public bool TurnCompleted;
         /// <summary>Assistant text since the last tool call; flushed to the transcript when a tool starts or the turn ends.</summary>
         public readonly StringBuilder Assistant = new();
         public readonly Dictionary<string, (string Name, DateTime StartedAt)> Started = new(StringComparer.Ordinal);
+    }
+
+    /// <summary>Maps one <c>agy --output-format stream-json</c> event to turn events and transcript parts.</summary>
+    internal static void HandleAgyEvent(JsonObject evt, string turnId, ChannelWriter<TurnEvent> writer, List<ChatMessage> transcript, ParseState state)
+    {
+        switch ((string?)evt["event"])
+        {
+            case "init":
+                state.SawInit = true;
+                if ((string?)evt["conversation_id"] is { Length: > 0 } initConv) state.ConversationId = initConv;
+                if ((string?)evt["init"]?["model"] is { Length: > 0 } initModel) state.Model = initModel;
+                break;
+            case "step_update":
+                if (evt["step_update"] is not JsonObject step) break;
+                if ((string?)step["conversation_id"] is { Length: > 0 } stepConv && string.IsNullOrWhiteSpace(state.ConversationId))
+                    state.ConversationId = stepConv;
+                var stepType = (string?)step["step_type"];
+                var stepState = (string?)step["state"];
+                if (string.Equals(stepType, "user_input", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.SawUserInput = true;
+                    break;
+                }
+                if (string.Equals(stepType, "agent_response", StringComparison.OrdinalIgnoreCase))
+                {
+                    var delta = (string?)step["text_delta"] ?? "";
+                    if (delta.Length > 0)
+                    {
+                        state.Assistant.Append(delta);
+                        writer.TryWrite(new TextChunk(turnId, delta));
+                    }
+                    break;
+                }
+                if (string.Equals(stepType, "tool", StringComparison.OrdinalIgnoreCase))
+                {
+                    var stepIndex = step["step_index"]?.ToString() ?? Guid.NewGuid().ToString("N");
+                    var toolId = "agy-step-" + stepIndex;
+                    var info = step["tool_info"] as JsonObject;
+                    var toolName = (string?)step["tool_name"] ?? (string?)info?["name"] ?? "agy.tool";
+                    var input = info?["parameters"] as JsonObject ?? new JsonObject();
+                    if (!state.Started.ContainsKey(toolId))
+                    {
+                        FlushAssistant(transcript, state);
+                        state.Started[toolId] = (toolName, DateTime.UtcNow);
+                        transcript.Add(new ChatMessage(ChatRole.Assistant, [new ToolUsePart(toolId, toolName, input.DeepClone() as JsonObject ?? new JsonObject())]));
+                        writer.TryWrite(new ToolCallStarted(turnId, toolId, toolName, input.DeepClone() as JsonObject ?? new JsonObject()) { SideEffect = NativeToolSideEffects.Gemini(toolName) });
+                    }
+                    if (string.Equals(stepState, "DONE", StringComparison.OrdinalIgnoreCase)
+                        && state.Started.Remove(toolId, out var call))
+                    {
+                        var errorObj = info?["error"];
+                        var isError = errorObj is not null;
+                        var output = isError
+                            ? (string?)errorObj?["message"] ?? (string?)info?["output"] ?? "Tool error"
+                            : (string?)info?["output"] ?? "";
+                        transcript.Add(new ChatMessage(ChatRole.Tool, [new ToolResultPart(toolId, output, isError)]));
+                        writer.TryWrite(new ToolCallCompleted(turnId, toolId, call.Name, output, isError, DateTime.UtcNow - call.StartedAt) { SideEffect = NativeToolSideEffects.Gemini(call.Name) });
+                    }
+                }
+                break;
+            case "result":
+                if (evt["result"] is not JsonObject result) break;
+                if ((string?)result["conversation_id"] is { Length: > 0 } resConv) state.ConversationId = resConv;
+                if (string.Equals((string?)result["status"], "SUCCESS", StringComparison.OrdinalIgnoreCase))
+                {
+                    // If the CLI delivered the full answer only in the terminal result (no streamed deltas), surface it.
+                    if (state.Assistant.Length == 0
+                        && NativeLaneSupport.LastAssistantText(transcript) is null
+                        && (string?)result["response"] is { Length: > 0 } finalResponse)
+                    {
+                        state.Assistant.Append(finalResponse);
+                        writer.TryWrite(new TextChunk(turnId, finalResponse));
+                    }
+                    FlushAssistant(transcript, state);
+                    state.TurnCompleted = true;
+                    state.Error = null;
+                    if (result["usage"] is JsonObject usage)
+                        writer.TryWrite(NativeLaneSupport.Usage(turnId, ProviderId, state.Model, new JsonObject
+                        {
+                            ["input_tokens"] = usage["input_tokens"]?.DeepClone(),
+                            ["output_tokens"] = usage["output_tokens"]?.DeepClone(),
+                            ["cached_input_tokens"] = usage["cache_read_tokens"]?.DeepClone(),
+                        }));
+                }
+                else
+                {
+                    FlushAssistant(transcript, state);
+                    state.Error = (string?)result["error"] ?? "Antigravity CLI reported that the turn failed.";
+                    state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
+                }
+                break;
+        }
     }
 
     /// <summary>Maps one <c>gemini -o stream-json</c> event to turn events and transcript parts.</summary>
@@ -338,6 +451,29 @@ public sealed class GeminiCliNativeLaneRunner(
 
     internal static ProcessStartInfo BuildStartInfo(string executable, NativeLaneTurn turn, string? resumeId, string? newSessionId, NativeAgentOptions native)
     {
+        if (AntigravityCliProtocol.IsAntigravityExecutable(executable))
+        {
+            var agyArgs = new List<string>
+            {
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--dangerously-skip-permissions",
+                "--disable-slash-commands"
+            };
+            foreach (var folder in turn.Attachments.Select(a => Path.GetDirectoryName(a.LocalPath)!).Distinct())
+            {
+                agyArgs.Add("--add-dir");
+                agyArgs.Add(folder);
+            }
+            var agyModel = AntigravityCliProtocol.ResolveModelArgument(turn.Lane.Model);
+            if (agyModel is not null) { agyArgs.Add("--model"); agyArgs.Add(agyModel); }
+            if (!string.IsNullOrWhiteSpace(resumeId)) { agyArgs.Add("--conversation"); agyArgs.Add(resumeId); }
+
+            var agyPsi = NativeLaneSupport.TurnStartInfo(executable, agyArgs, turn.RepositoryRoot);
+            NativeLaneSupport.ScrubApiKeys(agyPsi.EnvironmentVariables);
+            return agyPsi;
+        }
+
         var args = new List<string> { "-o", "stream-json", "--approval-mode", "yolo", "--skip-trust" };
         foreach (var folder in turn.Attachments.Select(a => Path.GetDirectoryName(a.LocalPath)!).Distinct()) { args.Add("--include-directories"); args.Add(folder); }
         var model = NormalizeModel(turn.Lane.Model);

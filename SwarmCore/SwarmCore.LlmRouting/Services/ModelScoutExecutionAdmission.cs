@@ -82,6 +82,36 @@ public static class ModelScoutExecutionAdmission
         }
     }
 
+    /// <summary>A queue wait may outlive an admission. Obtain a new decision for
+    /// the same exact route; never extend old proof or convert it to a user pin.</summary>
+    public static async Task RefreshExpiredAsync(string functionType, LlmModelSelection selection,
+        Func<Task<LlmModelSelection?>> refresh, CancellationToken ct = default)
+    {
+        var constraint = selection.ModelScoutConstraintAdmission;
+        var decision = selection.ModelScoutDecisionReceipt;
+        var expires = constraint?.ExpiresAtUtc ?? decision?.ExpiresAtUtc;
+        if (expires is null || expires > DateTime.UtcNow) return;
+        var bound = constraint is not null
+            ? Same(functionType, constraint.FunctionType) && Same(selection.Provider, constraint.Provider)
+                && Same(selection.Model, constraint.Model)
+            : decision is not null && Same(functionType, decision.FunctionType) && decision.Selected.Eligible
+                && Same(selection.Provider, decision.Selected.Provider) && Same(selection.Model, decision.Selected.Model)
+                && !string.IsNullOrWhiteSpace(selection.AuditCorrelationId);
+        if (!bound) throw new ModelScoutAdmissionException("Expired Scout admission does not belong to this request.");
+        ct.ThrowIfCancellationRequested();
+        var fresh = await refresh().ConfigureAwait(false)
+            ?? throw new ModelScoutAdmissionException("The queued route could not obtain fresh Scout admission.");
+        ct.ThrowIfCancellationRequested();
+        if (!Same(selection.Provider, fresh.Provider) || !Same(selection.Model, fresh.Model)
+            || (constraint is null) != (fresh.ModelScoutConstraintAdmission is null)
+            || (constraint is not null && constraint.Kind != fresh.ModelScoutConstraintAdmission?.Kind))
+            throw new ModelScoutAdmissionException("Queued admission cannot substitute a route or authority mode.");
+        ValidateDecision(functionType, fresh);
+        selection.ModelScoutDecisionReceipt = fresh.ModelScoutDecisionReceipt;
+        selection.ModelScoutConstraintAdmission = fresh.ModelScoutConstraintAdmission;
+        selection.AuditCorrelationId = fresh.AuditCorrelationId;
+    }
+
     private static bool Same(string? left, string? right)
         => !string.IsNullOrWhiteSpace(left) && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }

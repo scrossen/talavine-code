@@ -107,9 +107,9 @@
     <PackageReference Include="Markdig" Version="1.1.2" />
     <PackageReference Include="Microsoft.Maui.Controls" Version="$(TalavineStableMauiVersion)" Condition="'$(UseMaui)' == 'true'" />
     <PackageReference Include="Microsoft.AspNetCore.Components.WebView.Maui" Version="$(TalavineStableMauiVersion)" Condition="'$(UseMaui)' == 'true'" />
-    <PackageReference Include="Microsoft.AspNetCore.Components.WebView" Version="11.0.0-rc.2.26504.105" Condition="'$(TargetFramework)' == 'net11.0-macos'" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="11.0.0-rc.2.26504.105" />
-    <PackageReference Include="Microsoft.Extensions.Http" Version="11.0.0-rc.2.26504.105" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebView" Version="11.0.0" Condition="'$(TargetFramework)' == 'net11.0-macos'" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="11.0.0" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseMaui)' == 'true'">

@@ -17,6 +17,16 @@ namespace SwarmCode.Hosting;
 public sealed class FileAgentSessionStore : IAgentSessionStore, ITranscriptRewriter
 {
     private readonly string _directory;
+    private readonly FileTaskOwnership _ownership;
+    internal FileTaskOwnership Ownership => _ownership;
+    internal void Invalidate(string id) { lock (_gate) _cache.Remove(id); }
+    private IDisposable BeginWrite(string id)
+    {
+        var detached = !_ownership.IsBound(id);
+        var owner = _ownership.Write(id);
+        if (detached) Invalidate(id);
+        return owner;
+    }
     private readonly object _gate = new();
     private readonly Dictionary<string, List<ChatMessage>> _cache = new();
     private readonly ILogger<FileAgentSessionStore> _logger;
@@ -24,6 +34,7 @@ public sealed class FileAgentSessionStore : IAgentSessionStore, ITranscriptRewri
     public FileAgentSessionStore(SwarmCodeDataPaths paths, ILogger<FileAgentSessionStore>? logger = null)
     {
         _directory = paths.TranscriptsDirectory;
+        _ownership = new(paths);
         _logger = logger ?? NullLogger<FileAgentSessionStore>.Instance;
         Directory.CreateDirectory(_directory);
     }
@@ -39,6 +50,7 @@ public sealed class FileAgentSessionStore : IAgentSessionStore, ITranscriptRewri
     public Task AppendRangeAsync(string conversationId, IReadOnlyList<ChatMessage> messages, CancellationToken ct = default)
     {
         if (messages.Count == 0) return Task.CompletedTask;
+        using var owner = BeginWrite(conversationId);
         lock (_gate)
         {
             var list = Load(conversationId);
@@ -58,6 +70,7 @@ public sealed class FileAgentSessionStore : IAgentSessionStore, ITranscriptRewri
 
     public Task ClearAsync(string conversationId)
     {
+        using var owner = _ownership.Write(conversationId, cleanup: true);
         lock (_gate)
         {
             _cache.Remove(conversationId);
@@ -75,6 +88,7 @@ public sealed class FileAgentSessionStore : IAgentSessionStore, ITranscriptRewri
     public Task<bool> ReplaceLastAssistantTextAsync(string conversationId, string matchText, string replacementText, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(matchText)) return Task.FromResult(false);
+        using var owner = BeginWrite(conversationId);
         var needle = matchText.Trim();
         lock (_gate)
         {

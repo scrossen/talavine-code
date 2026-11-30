@@ -20,6 +20,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// </summary>
 public partial class OllamaLlmProvider
 {
+    internal const string VerifiedLocalClient = "SwarmCore.VerifiedLocalInference";
     private OllamaNativeToolUseProvider? _toolUseProvider;
 
     // Whether each node's runtime serves an over-window request whole (it
@@ -54,31 +55,39 @@ public partial class OllamaLlmProvider
         if (physicalBudget?.Exhausted == true)
             throw new InvalidOperationException("Physical inference request limit exhausted; no tool turn retry was submitted.");
         var node = SelectToolUseNode();
-        if (turn.Privacy == LlmPrivacyClass.LocalOnly)
+        async Task VerifyDestinationAsync()
         {
-            await EnsureLocalOnlyToolUseAsync(node, turn.Model, ct).ConfigureAwait(false);
-        }
-
-        if (turn.ExpectedArtifactDigest is { } expectedDigest)
-        {
-            var installed = await GetInstalledArtifactDigestAsync(node, turn.Model, ct, forceRefresh: true)
-                .ConfigureAwait(false);
-            if (!installed.Success
-                || !string.Equals(
-                    EmbeddingModelIdentity.NormalizeDigest(expectedDigest),
-                    EmbeddingModelIdentity.NormalizeDigest(installed.Digest),
-                    StringComparison.Ordinal))
+            if (turn.RequiredEndpoint is { } endpoint && new Uri(node.Endpoint.TrimEnd('/')) != new Uri(endpoint.TrimEnd('/')))
+                throw new InvalidOperationException("The local inference endpoint changed. Refresh the task's available models.");
+            if (turn.Privacy == LlmPrivacyClass.LocalOnly)
             {
-                throw new InvalidOperationException(
-                    $"Ollama text artifact mismatch for '{turn.Model}': expected {expectedDigest}, observed {installed.Digest ?? "missing"}. Inference was blocked.");
+                await EnsureLocalOnlyToolUseAsync(node, turn.Model, ct, turn.RequiredEndpoint is not null).ConfigureAwait(false);
+            }
+
+            if (turn.ExpectedArtifactDigest is { } expectedDigest)
+            {
+                var installed = await GetInstalledArtifactDigestAsync(node, turn.Model, ct, forceRefresh: true, verifiedLocal: turn.RequiredEndpoint is not null)
+                    .ConfigureAwait(false);
+                if (!installed.Success
+                    || !string.Equals(
+                        EmbeddingModelIdentity.NormalizeDigest(expectedDigest),
+                        EmbeddingModelIdentity.NormalizeDigest(installed.Digest),
+                        StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Ollama text artifact mismatch for '{turn.Model}': expected {expectedDigest}, observed {installed.Digest ?? "missing"}. Inference was blocked.");
+                }
             }
         }
-
         var contextWindowResized = false;
         while (true)
         {
+            // A resized runner can load a different artifact. Recheck before each physical request.
+            using var artifact = await AdmitArtifactAsync(node, turn.Model, ct).ConfigureAwait(false);
+            await VerifyDestinationAsync().ConfigureAwait(false);
             var (chat, payload) = BuildNativeToolChat(turn);
-            var client = _httpClientFactory.CreateClient();
+            var client = turn.RequiredEndpoint is not null || turn.InertText || artifact?.RequiredDigest is not null
+                ? _httpClientFactory.CreateClient(VerifiedLocalClient) : _httpClientFactory.CreateClient();
             // The caller's token (the engine's turn deadline) is the only
             // deadline: loading a cold model and evaluating a long tool turn
             // routinely outlast any fixed HTTP timeout.
@@ -96,6 +105,7 @@ public partial class OllamaLlmProvider
                     .ConfigureAwait(false);
                 if (response.IsSuccessStatusCode)
                 {
+                    artifact?.Attach(response);
                     var accepted = new OllamaNativeToolChat(client, response);
                     client = null;
                     response = null;
@@ -103,6 +113,7 @@ public partial class OllamaLlmProvider
                 }
 
                 var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (turn.InertText) throw new HttpRequestException($"Text request failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
                 if (physicalBudget?.Exhausted == true)
                     throw new HttpRequestException(BuildApiError(response.StatusCode, content), null, response.StatusCode);
                 var overflow = await ResolveContextOverflowAsync(
@@ -282,7 +293,7 @@ public partial class OllamaLlmProvider
     /// executes there. Both are proved before any prompt-bearing request, and a
     /// proof the daemon does not answer blocks the turn.
     /// </summary>
-    private async Task EnsureLocalOnlyToolUseAsync(OllamaNodeState node, string model, CancellationToken ct)
+    private async Task EnsureLocalOnlyToolUseAsync(OllamaNodeState node, string model, CancellationToken ct, bool requireArtifact = false)
     {
         var endpoint = new LlmProviderSettings
         {
@@ -296,7 +307,7 @@ public partial class OllamaLlmProvider
                 $"Route {ProviderName}/{model} cannot satisfy LocalOnly privacy at this tool-use endpoint.");
         }
 
-        if (await GetLocalOnlyRejectionAsync(node, model, ct).ConfigureAwait(false) is { } rejection)
+        if (await GetLocalOnlyRejectionAsync(node, model, ct, requireArtifact).ConfigureAwait(false) is { } rejection)
         {
             throw new InvalidOperationException(rejection);
         }
@@ -347,7 +358,8 @@ internal sealed record OllamaNativeToolChatRequest(
     LlmPrivacyClass Privacy,
     string? ExpectedArtifactDigest,
     string SizingText,
-    int ImageCount);
+    int ImageCount,
+    string? RequiredEndpoint = null, bool InertText = false);
 
 /// <summary>
 /// A tool turn the runtime accepted: the response with its headers read and

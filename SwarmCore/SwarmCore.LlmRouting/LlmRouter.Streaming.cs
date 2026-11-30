@@ -14,6 +14,7 @@ public partial class LlmRouter
 
     public async Task<LlmRouterResponse> GenerateStreamingWithMetadataAsync(string functionType, string prompt, Func<string, Task> onChunk, LlmRouterOptions? options = null)
     {
+        HoldUnverifiedInferenceTransport(options);
         await using var physicalInvocation = new PhysicalInvocation();
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
@@ -243,6 +244,9 @@ public partial class LlmRouter
                         options,
                         streamQualityIssue).ConfigureAwait(false);
                 }
+
+                if (streamQualityIssue == ModelRefusalReason)
+                    throw new ModelResponseFailureException();
 
                 return new LlmRouterResponse
                 {

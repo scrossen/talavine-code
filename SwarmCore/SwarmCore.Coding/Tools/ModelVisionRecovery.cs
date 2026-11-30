@@ -18,6 +18,8 @@ public sealed class ModelVisionRecovery(IServiceProvider services)
     public const string ToolId = "models.repair_vision";
     public async Task<VisionRepairResult> RepairAsync(string providerName, string model, string profile, CancellationToken ct)
     {
+        using var budgetFence = SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Current is { } account
+            ? await account.Store.OpenUnmeteredAsync(account.TaskId, ct).ConfigureAwait(false) : null;
         var provider = services.GetRequiredService<ILlmProviderRegistry>().GetProvider(providerName)
             ?? throw new InvalidOperationException("Choose a registered provider.");
         var evidence = await LlmModelCapabilityEvidenceResolver.ResolveAsync(provider, model, ct)

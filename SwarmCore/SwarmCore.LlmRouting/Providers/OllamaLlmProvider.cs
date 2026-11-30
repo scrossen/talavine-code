@@ -8,6 +8,8 @@ using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Abstractions.Serialization;
 using SwarmCore.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
+using SwarmCore.LlmRouting.Services;
+using SwarmCore.LlmRouting.LocalRuntime;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -18,7 +20,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// Supports chat completions, vision, tool use, and embeddings via Ollama's native API.
 /// Does not require an API key - just needs Ollama running locally.
 /// </summary>
-public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmProviderRuntimeReadiness, ILlmProviderExecutionContract, IToolUseProviderSource
+public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider, IOllamaModelWarmup, ILlmProviderRuntimeReadiness, ILlmProviderExecutionContract, IToolUseProviderSource
 {
     private readonly OllamaExecutionContract _executionContract = new();
     private readonly ILogger<OllamaLlmProvider> _logger;
@@ -90,18 +92,22 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
     public bool SupportsEmbeddings => true;
     public string? DefaultEmbeddingModel => EmbeddingModelDefaults.Model;
 
+    private readonly IOllamaArtifactAdmission? _artifactAdmission;
+
     public OllamaLlmProvider(
         ILogger<OllamaLlmProvider> logger,
         IHttpClientFactory httpClientFactory,
         IOptions<OllamaProviderOptions> options,
         ILocalLlmRuntimeManager? localRuntimeManager = null,
-        ILlmRouteContextWindowObservations? contextWindows = null)
+        ILlmRouteContextWindowObservations? contextWindows = null,
+        IOllamaArtifactAdmission? artifactAdmission = null)
     {
         _logger = logger;
         _httpClientFactory = httpClientFactory;
         _options = options.Value;
         _localRuntimeManager = localRuntimeManager;
         _contextWindows = contextWindows;
+        _artifactAdmission = artifactAdmission;
         _nodes = BuildNodeStates(_options);
 
         // Provider construction is a routine startup diagnostic. Information-level
@@ -145,17 +151,27 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
     public async Task<List<string>> GetAvailableModelsAsync(CancellationToken ct)
         => await TryGetAvailableModelsAsync(ct).ConfigureAwait(false) ?? new List<string>();
 
+    public async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
+    {
+        var (models, source, reason) = await ReadModelListAsync(cancellationToken).ConfigureAwait(false);
+        return new(models ?? [], source) { UnavailableReason = reason };
+    }
+
     /// <summary>
     /// Lists the models installed across all nodes. Returns null when no node
     /// answered and no earlier listing is cached, so callers can tell an
     /// unreachable runtime apart from a running one that lacks a model.
     /// </summary>
     private async Task<List<string>?> TryGetAvailableModelsAsync(CancellationToken ct)
+        => (await ReadModelListAsync(ct).ConfigureAwait(false)).Models;
+
+    private async Task<(List<string>? Models, string Source, string? UnavailableReason)> ReadModelListAsync(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         // Return cached models if still valid
         if (_cachedModels != null && DateTime.UtcNow - _lastModelCheck < _modelCacheDuration)
         {
-            return _cachedModels;
+            return (_cachedModels, "Cached Ollama catalog", null);
         }
 
         try
@@ -169,6 +185,7 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                     node,
                     TimeSpan.FromSeconds(5),
                     ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (!success)
                 {
                     node.MarkFailure(error ?? "model list probe failed");
@@ -184,6 +201,7 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                 }
 
                 await RefreshVisionCapabilitiesAsync(node, models, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
             }
 
             if (merged.Count == 0)
@@ -191,20 +209,20 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                 if (_cachedModels != null)
                 {
                     _logger.LogWarning("Failed to refresh Ollama model list from all nodes; keeping cached list of {Count} model(s)", _cachedModels.Count);
-                    return _cachedModels;
+                    return (_cachedModels, "Cached Ollama catalog", "No models were found during refresh. Showing the previous list.");
                 }
 
                 if (!anyNodeAnswered)
                 {
                     _logger.LogDebug("No configured Ollama node answered the model list probe");
-                    return null;
+                    return (null, "Ollama catalog", "Ollama catalog unavailable. No configured server returned a model list.");
                 }
 
                 // An empty local-model list is the normal state on a fresh install where
                 // the user chose cloud AI (or has not installed Ollama yet). Keep this as
                 // a diagnostic instead of surfacing a warning in the user activity feed.
                 _logger.LogDebug("No Ollama models detected across all configured nodes");
-                return new List<string>();
+                return ([], "Ollama server catalog", null);
             }
 
             _cachedModels = merged.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
@@ -224,12 +242,12 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                 _detectedDefaultModel ?? "none detected",
                 _detectedEmbeddingModel ?? "none detected");
 
-            return _cachedModels;
+            return (_cachedModels, "Ollama server catalog", null);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _logger.LogError(ex, "Error getting Ollama models");
-            return _cachedModels;
+            return (_cachedModels, _cachedModels is null ? "Ollama catalog" : "Cached Ollama catalog", "Ollama catalog refresh failed.");
         }
     }
 
@@ -329,7 +347,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                     stopwatch.Restart();
                 }
 
-                using var client = CreateHttpClient();
+                using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
+                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
 
                 var request = new OllamaChatRequest
                 {
@@ -456,8 +475,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                     }
 
                     // Success — stream the body, tracking activity per chunk
-                    var (streamedContent, streamedThinking, finalChunk) =
-                        await ReadStreamingResponseAsync(response, node, requestCancellation).ConfigureAwait(false);
+                    var (streamedContent, streamedThinking, finalChunk, structuredValueCompleted) =
+                        await ReadStreamingResponseAsync(response, node, requestCancellation, request.Format == "json").ConfigureAwait(false);
                     var promptEval = finalChunk?.PromptEvalCount;
                     var eval = finalChunk?.EvalCount;
                     if (string.IsNullOrWhiteSpace(streamedContent) && physicalBudget?.Exhausted == true)
@@ -523,7 +542,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                         WasSuccessful = true,
                         ReasoningContent = streamedThinking,
                         HiddenReasoningSuppressionRequested = request.Think == false,
-                        Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized)
+                        Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized,
+                            structuredValueCompleted: structuredValueCompleted)
                     };
                 }
                 else
@@ -846,7 +866,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                 // Vision generation gets the full generation timeout — the 30s-capped
                 // embedding timeout starved big local vision models (first-load + prompt
                 // eval on a 27B model easily exceeds 30s).
-                using var client = CreateHttpClient();
+                using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
+                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
 
                 var request = new OllamaChatRequest
                 {
@@ -974,8 +995,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                         return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
                     }
 
-                    var (streamedContent, streamedThinking, visionFinalChunk) =
-                        await ReadStreamingResponseAsync(response, node, requestCancellation).ConfigureAwait(false);
+                    var (streamedContent, streamedThinking, visionFinalChunk, structuredValueCompleted) =
+                        await ReadStreamingResponseAsync(response, node, requestCancellation, request.Format == "json").ConfigureAwait(false);
                     var promptEval = visionFinalChunk?.PromptEvalCount;
                     var eval = visionFinalChunk?.EvalCount;
                     if (string.IsNullOrWhiteSpace(streamedContent) && physicalBudget?.Exhausted == true)
@@ -1016,7 +1037,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                         WasSuccessful = true,
                         ReasoningContent = streamedThinking,
                         HiddenReasoningSuppressionRequested = request.Think == false,
-                        Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized)
+                        Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized,
+                            structuredValueCompleted: structuredValueCompleted)
                     };
                 }
                 else
@@ -1362,7 +1384,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                     }
                 }
 
-                using var client = CreateHttpClient(ResolveEmbeddingTimeout(executionSettings));
+                using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
+                using var client = CreateHttpClient(ResolveEmbeddingTimeout(executionSettings), verifiedLocal: artifact?.RequiredDigest is not null);
 
                 // Ollama 0.4+ exposes the supported embeddings API at
                 // /api/embed with an `input` field and an `embeddings` array.
@@ -1405,6 +1428,7 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                             NumContext = EmbeddingModelDefaults.OllamaContextWindowTokens,
                         },
                     });
+                    await VerifyAdmittedArtifactAsync(artifact, node, effectiveModel, requestCancellation).ConfigureAwait(false);
                     using var legacyResponse = await client.PostAsync(
                         $"{node.Endpoint}/api/embeddings",
                         new StringContent(legacyJson, Encoding.UTF8, "application/json"),
@@ -1570,7 +1594,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
         OllamaNodeState node,
         string model,
         CancellationToken ct,
-        bool forceRefresh = false)
+        bool forceRefresh = false,
+        bool verifiedLocal = false)
     {
         var normalizedModel = NormalizeOllamaModelName(model);
         var key = $"{node.Endpoint}|{normalizedModel}";
@@ -1583,7 +1608,7 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
 
         try
         {
-            using var client = CreateHttpClient();
+            using var client = CreateHttpClient(verifiedLocal: verifiedLocal);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
             using var response = await client.GetAsync(
@@ -1594,11 +1619,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
 
             var content = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
             var tags = JsonSerializer.Deserialize<OllamaTagsResponse>(content, SwarmJsonOptions.ExternalApi);
-            var installed = tags?.Models?.FirstOrDefault(candidate =>
-                string.Equals(
-                    NormalizeOllamaModelName(candidate.Name),
-                    normalizedModel,
-                    StringComparison.OrdinalIgnoreCase));
+            var installed = tags?.Models?.SingleOrDefault(candidate =>
+                ManagedOllamaArtifact.ModelKey(candidate.Name) == ManagedOllamaArtifact.ModelKey(model));
             var digest = EmbeddingModelIdentity.NormalizeDigest(installed?.Digest);
             if (digest is null)
                 return (false, null, installed is null ? "model is absent from /api/tags" : "model digest is absent from /api/tags");
@@ -1753,7 +1775,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
         try
         {
             using var lease = await AcquireNodeLeaseAsync(executionSettings: null, ct).ConfigureAwait(false);
-            using var client = CreateHttpClient();
+            using var artifact = await AdmitArtifactAsync(lease.Node, model, ct).ConfigureAwait(false);
+            using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
 
             // Sending an empty generate request loads the model into VRAM
             // without producing output. keep_alive keeps it resident.
@@ -1989,11 +2012,31 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
     /// </summary>
     private const int DefaultHeadersTimeoutSeconds = 30;
 
-    private HttpClient CreateHttpClient(TimeSpan? timeout = null)
+    private HttpClient CreateHttpClient(TimeSpan? timeout = null, bool verifiedLocal = false)
     {
-        var client = _httpClientFactory.CreateClient();
+        var client = verifiedLocal ? _httpClientFactory.CreateClient(VerifiedLocalClient) : _httpClientFactory.CreateClient();
         client.Timeout = timeout ?? TimeSpan.FromSeconds(_options.TimeoutSeconds);
         return client;
+    }
+
+    private async Task<OllamaArtifactDispatchLease?> AdmitArtifactAsync(OllamaNodeState node, string model, CancellationToken ct)
+    {
+        if (_artifactAdmission is null) return null;
+        var lease = await _artifactAdmission.AdmitNativeAsync(node.Endpoint, model, OllamaArtifactSnapshot.ForModel(model), ct).ConfigureAwait(false);
+        try
+        {
+            await VerifyAdmittedArtifactAsync(lease, node, model, ct).ConfigureAwait(false);
+            return lease;
+        }
+        catch { lease.Dispose(); throw; }
+    }
+
+    private async Task VerifyAdmittedArtifactAsync(OllamaArtifactDispatchLease? lease, OllamaNodeState node, string model, CancellationToken ct)
+    {
+        if (lease?.RequiredDigest is not { } digest) return;
+        var installed = await GetInstalledArtifactDigestAsync(node, model, ct, forceRefresh: true, verifiedLocal: true).ConfigureAwait(false);
+        if (!installed.Success || !ManagedOllamaArtifact.SameDigest(digest, installed.Digest))
+            throw new InvalidOperationException("The installed Ollama artifact no longer matches this run. Refresh and activate the exact version before inference.");
     }
 
     private bool UseStreaming => _options.StreamInactivityTimeoutSeconds > 0;
@@ -2004,10 +2047,11 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
     /// Throws <see cref="TimeoutException"/> if no data arrives within the
     /// configured inactivity window — the model is treated as hung.
     /// </summary>
-    private async Task<(string Content, string? Thinking, OllamaChatResponse? FinalChunk)> ReadStreamingResponseAsync(
+    private async Task<(string Content, string? Thinking, OllamaChatResponse? FinalChunk, bool StructuredValueCompleted)> ReadStreamingResponseAsync(
         HttpResponseMessage response,
         OllamaNodeState node,
-        CancellationToken requestCancellation = default)
+        CancellationToken requestCancellation = default,
+        bool completeStructuredValue = false)
     {
         var inactivityTimeout = TimeSpan.FromSeconds(
             Math.Clamp(_options.StreamInactivityTimeoutSeconds, 5, 3600));
@@ -2019,7 +2063,10 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
 
         var content = new StringBuilder();
         var thinking = new StringBuilder();
+        var jsonCompletion = completeStructuredValue ? new StructuredJsonCompletion() : null;
+        var jsonValueComplete = false;
         OllamaChatResponse? finalChunk = null;
+        var structuredValueCompleted = false;
 
         while (true)
         {
@@ -2059,10 +2106,26 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                 finalChunk = chunk;
                 break;
             }
+            // JSON grammar can keep emitting whitespace after its single root
+            // value. A validated closing boundary completes that contract; no
+            // source, finding, response-length or elapsed-time quota is needed.
+            // Disposing the response closes this request, not the shared daemon.
+            if (chunk?.Message?.Content is { } fragment && jsonCompletion is not null)
+            {
+                // Give a normal terminal chunk precedence, retaining its exact
+                // usage. Continued whitespace after a completed value adds no
+                // information and does not require another generation pass.
+                if (jsonValueComplete && fragment.Length > 0 && string.IsNullOrWhiteSpace(fragment))
+                {
+                    structuredValueCompleted = true;
+                    break;
+                }
+                jsonValueComplete = jsonCompletion.Append(fragment, content);
+            }
         }
 
         var thinkingText = thinking.Length == 0 ? null : thinking.ToString();
-        return (content.ToString(), thinkingText, finalChunk);
+        return (content.ToString(), thinkingText, finalChunk, structuredValueCompleted);
     }
 
     /// <summary>Convert an Ollama nanosecond duration to whole milliseconds, or null when absent.</summary>
@@ -2183,8 +2246,8 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
 
             var content = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             var tagsResponse = JsonSerializer.Deserialize<OllamaTagsResponse>(content, SwarmJsonOptions.ExternalApi);
-            var models = tagsResponse?.Models?.Select(m => m.Name).Where(m => !string.IsNullOrWhiteSpace(m)).ToList()
-                ?? new List<string>();
+            if (tagsResponse?.Models is null) return (false, [], "Missing model list");
+            var models = tagsResponse.Models.Select(m => m.Name).Where(m => !string.IsNullOrWhiteSpace(m)).ToList();
 
             return (true, models, null);
         }
@@ -2247,13 +2310,13 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
                     }
                 }).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             _logger.LogDebug(
                 "Ollama capability refresh was bounded or cancelled on {Node}; family fallback remains available",
                 node.Name);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _logger.LogDebug(
                 ex,
@@ -2266,11 +2329,12 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
         OllamaNodeState node,
         string model,
         CancellationToken ct,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        bool verifiedLocal = false)
     {
         try
         {
-            using var client = CreateHttpClient(timeout ?? TimeSpan.FromSeconds(2));
+            using var client = CreateHttpClient(timeout ?? TimeSpan.FromSeconds(2), verifiedLocal);
             var requestJson = JsonSerializer.Serialize(new OllamaShowRequest { Model = model });
             using var response = await client.PostAsync(
                     $"{node.Endpoint}/api/show",
@@ -2302,26 +2366,27 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
     private async Task<string?> GetLocalOnlyRejectionAsync(
         OllamaNodeState node,
         string model,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool requireArtifact = false)
     {
         if (OllamaModelLocalityPolicy.IsCloudBacked(model))
         {
             return $"Ollama cloud-backed model '{model}' cannot satisfy LocalOnly privacy.";
         }
 
-        var metadata = await TryGetModelMetadataAsync(node, model, ct, RequestMetadataTimeout)
+        var metadata = await TryGetModelMetadataAsync(node, model, ct, RequestMetadataTimeout, verifiedLocal: requireArtifact)
             .ConfigureAwait(false);
         if (metadata is null)
         {
             return $"Ollama could not prove that model '{model}' executes on this device; LocalOnly inference was blocked.";
         }
 
-        if (OllamaModelLocalityPolicy.IsCloudBacked(model, metadata.RemoteHost))
+        if (!string.IsNullOrWhiteSpace(metadata.RemoteModel) || OllamaModelLocalityPolicy.IsCloudBacked(model, metadata.RemoteHost))
         {
             return $"Ollama model '{model}' is cloud-backed and cannot satisfy LocalOnly privacy.";
         }
 
-        if (!metadata.HasRecognizedMetadata)
+        if (!metadata.HasRecognizedMetadata || requireArtifact && !OllamaModelLocalityPolicy.HasInstalledWeights(metadata.ModelInfo))
         {
             return $"Ollama returned incomplete locality metadata for model '{model}'; LocalOnly inference was blocked.";
         }
@@ -2478,9 +2543,11 @@ public partial class OllamaLlmProvider : ILlmProvider, IOllamaModelWarmup, ILlmP
 
     private static List<string> BuildResponseDiagnostics(
         string? content, string? reasoningContent, int? outputTokens, bool cpuGrammarRecovery = false,
-        bool contextWindowResized = false)
+        bool contextWindowResized = false, bool structuredValueCompleted = false)
     {
         var diagnostics = new List<string>();
+        if (structuredValueCompleted)
+            diagnostics.Add("structured_json_value_completed_before_provider_end");
         if (cpuGrammarRecovery)
             diagnostics.Add("ollama_cpu_grammar_recovery");
         if (contextWindowResized)

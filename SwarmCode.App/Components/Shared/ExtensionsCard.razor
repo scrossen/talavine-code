@@ -10,7 +10,8 @@
     <h2 class="sc-card__title">Extensions</h2>
     <p class="sc-card__copy">
         Custom commands, skills and hooks from <span class="sc-mono">.swarmcode/</span> (and <span class="sc-mono">.claude/</span>) in the open repository
-        and from <span class="sc-mono">commands/</span> and <span class="sc-mono">skills/</span> in the data folder. User hooks are set in
+        and from <span class="sc-mono">commands/</span> and <span class="sc-mono">skills/</span> in the data folder.
+        Skills also load from <span class="sc-mono">.agents/skills/</span> in the open repository. User hooks are set in
         <span class="sc-mono">settings.json</span> under <span class="sc-mono">Coding:Hooks</span>.
     </p>
     @if (_error is not null) { <div class="sc-notice sc-notice--error" role="alert">@_error</div> }

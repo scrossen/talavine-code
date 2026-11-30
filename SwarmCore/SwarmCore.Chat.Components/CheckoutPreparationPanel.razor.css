@@ -1,0 +1,26 @@
+.checkout-preparation {
+    display: grid;
+    gap: .4rem;
+    margin-block-start: .6rem;
+    padding-block-start: .6rem;
+    border-block-start: 1px solid var(--sc-border, var(--chat-border, currentColor));
+}
+
+.checkout-preparation p { margin: 0; }
+.checkout-preparation summary { cursor: pointer; }
+.checkout-preparation progress { inline-size: min(100%, 12rem); }
+
+.checkout-preparation__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .4rem;
+}
+
+.checkout-preparation__actions label {
+    display: grid;
+    min-inline-size: 0;
+    gap: .2rem;
+}
+
+.checkout-preparation__actions select { max-inline-size: 100%; }

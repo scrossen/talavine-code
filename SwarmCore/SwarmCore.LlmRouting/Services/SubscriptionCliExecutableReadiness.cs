@@ -21,7 +21,7 @@ public sealed record SubscriptionCliExecutableReadinessResult(
 /// </summary>
 public static class SubscriptionCliExecutableReadiness
 {
-    public static async Task<SubscriptionCliExecutableReadinessResult> ProbeAsync(
+    public static Task<SubscriptionCliExecutableReadinessResult> ProbeAsync(
         ISubscriptionCliProcessRunner runner,
         string providerName,
         IReadOnlyList<string> candidates,
@@ -29,6 +29,17 @@ public static class SubscriptionCliExecutableReadiness
         TimeSpan timeout,
         SubscriptionCliProcessPriority priority,
         CancellationToken cancellationToken = default)
+        => ProbeAsync(runner, providerName, candidates, workingDirectory, timeout, priority, cancellationToken, awaitCleanup: false);
+
+    internal static async Task<SubscriptionCliExecutableReadinessResult> ProbeAsync(
+        ISubscriptionCliProcessRunner runner,
+        string providerName,
+        IReadOnlyList<string> candidates,
+        string workingDirectory,
+        TimeSpan timeout,
+        SubscriptionCliProcessPriority priority,
+        CancellationToken cancellationToken,
+        bool awaitCleanup)
     {
         try
         {
@@ -76,7 +87,7 @@ public static class SubscriptionCliExecutableReadiness
                 return new SubscriptionCliExecutableReadinessResult(infrastructureBlocked
                     ? SubscriptionCliExecutableReadinessStatus.InfrastructureBlocked
                     : SubscriptionCliExecutableReadinessStatus.ExecutionFailed);
-            }, timeout, cancellationToken).ConfigureAwait(false);
+            }, timeout, cancellationToken, awaitCleanup).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -89,7 +100,8 @@ public static class SubscriptionCliExecutableReadiness
     internal static async Task<T> RunBoundedAsync<T>(
         Func<CancellationToken, Task<T>> evaluate,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool awaitCleanup = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
@@ -106,7 +118,9 @@ public static class SubscriptionCliExecutableReadiness
         }, CancellationToken.None);
         try
         {
-            var result = await evaluation.WaitAsync(deadline.Token).ConfigureAwait(false);
+            // A short-lived catalog scope owns the runner and any credential lookup.
+            // Cancellation must finish their cleanup before the caller can dispose that scope.
+            var result = await (awaitCleanup ? evaluation : evaluation.WaitAsync(deadline.Token)).ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
             return result;
         }

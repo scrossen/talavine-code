@@ -128,7 +128,8 @@ public sealed class PlanHostingTests : TempDirTest
         Assert.False(implement.PlanMode);
         Assert.Equal(CodingPlanMode.ApprovalMessage, implement.UserMessage);
 
-        // A reopened runner shows the saved list (plan mode itself is per runner and starts off).
+        // Release the execution owner before reopening the saved task and approved plan mode.
+        await runner.DisposeAsync();
         await using var reopened = new ConversationRunner(provider, "conv");
         await reopened.LoadHistoryAsync();
         Assert.Equal(2, reopened.Plan.Total);

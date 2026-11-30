@@ -12,19 +12,21 @@ public sealed class TurnAssistanceTests
     private static readonly CodingLane Worker = new("worker", "ProviderA", "model-a");
     private static readonly CodingLane Reviewer = new("reviewer", "ProviderB", "model-b");
     private static AssistanceModelChoice Pick(CodingLane lane) => new(lane.Name, lane.Provider, lane.Model, lane.Name);
-    private sealed class Completion(List<string> trace, bool fail = false) : IModelPanelCompletion
+    private sealed class Completion(List<string> trace, bool fail = false, Action? observeBudget = null) : IModelPanelCompletion
     {
         public Task<string> CompleteAsync(CodingLane lane, string prompt, int maxTokens, CancellationToken ct)
         {
+            observeBudget?.Invoke();
             trace.Add("opinion:" + lane.Name);
             if (fail) throw new InvalidOperationException("offline");
             return Task.FromResult("Consider an incremental implementation and focused tests.");
         }
     }
-    private sealed class Runner(List<AgentTurnRequest> requests, List<string> trace, bool failReview) : IAgentTurnRunner
+    private sealed class Runner(List<AgentTurnRequest> requests, List<string> trace, bool failReview, Action? observeBudget = null) : IAgentTurnRunner
     {
         public async IAsyncEnumerable<TurnEvent> RunAsync(AgentTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
         {
+            observeBudget?.Invoke();
             requests.Add(request);
             var review = request.ConversationId.Contains("-review-");
             trace.Add(review ? "review" : request.IsContinuation ? "final" : "work");
@@ -49,6 +51,33 @@ public sealed class TurnAssistanceTests
     };
     private static async Task<List<TurnEvent>> Drain(IAsyncEnumerable<TurnEvent> stream)
     { var list = new List<TurnEvent>(); await foreach (var e in stream) list.Add(e); return list; }
+
+    public class BudgetStoreProxy : System.Reflection.DispatchProxy
+    {
+        protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+            => throw new InvalidOperationException("The fixture's model and tool transports are deterministic.");
+    }
+
+    [Fact]
+    public async Task Opinion_work_independent_reviewer_and_final_worker_keep_original_task_budget()
+    {
+        var trace = new List<string>();
+        var chargedTaskIds = new List<string?>();
+        var requests = new List<AgentTurnRequest>();
+        var request = Request();
+        void Capture() => chargedTaskIds.Add(SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Current?.TaskId);
+        var services = new ServiceCollection();
+        services.AddSingleton(System.Reflection.DispatchProxy.Create<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore, BudgetStoreProxy>());
+        services.AddSingleton<IAgentTurnRunner>(new Runner(requests, trace, false, Capture));
+        services.AddSingleton<IModelPanelCompletion>(new Completion(trace, false, Capture));
+        var orchestrator = TestOrchestrator.Create(services, new CodingLaneOptions { Lanes = [Worker, Reviewer], HandOffOnRefusal = false }, new CodingOptions());
+        await Drain(orchestrator.RunAsync(request));
+        Assert.Contains("opinion:reviewer", trace);
+        Assert.Contains("review", trace);
+        Assert.Contains("final", trace);
+        Assert.Contains(requests, r => r.ConversationId != request.ConversationId);
+        Assert.All(chargedTaskIds, id => Assert.Equal(request.ConversationId, id));
+    }
 
     public class SelectionProxy : System.Reflection.DispatchProxy
     {

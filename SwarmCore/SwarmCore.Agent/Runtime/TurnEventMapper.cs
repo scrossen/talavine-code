@@ -12,9 +12,18 @@ public sealed class TurnEventMapper : ITurnEventMapper
     {
         switch (engineEvent)
         {
+            case RouteContinuationHeldEvent held:
+                yield return new TurnErrored(context.TurnId, held.Reason) { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                break;
+            case RouteSwitchBoundaryEvent change:
+                yield return new TurnRouteSwitchChanged(context.TurnId, change.Receipt);
+                if (change.Receipt.Status == RouteSwitchStatus.Held)
+                    yield return new TurnErrored(context.TurnId, change.Receipt.Reason ?? "The route switch needs attention.")
+                        { ErrorKind = TurnErrorKind.RecoveryUnavailable };
+                break;
             case UsageReportedEvent usage:
                 yield return new TurnUsageReported(context.TurnId, usage.Provider, usage.Model, usage.InputTokens,
-                    usage.OutputTokens, usage.CachedInputTokens);
+                    usage.OutputTokens, usage.CachedInputTokens) { Estimated = usage.Estimated };
                 break;
             case UserMessageAppendedEvent:
                 // The UI already knows what the user typed; no event.
@@ -59,6 +68,7 @@ public sealed class TurnEventMapper : ITurnEventMapper
                     // producers that have not populated it yet.
                     Elapsed: completed.Elapsed ?? DateTime.UtcNow - context.TurnStartUtc)
                 { WasDispatched = completed.WasDispatched, LocalProcessCompleted = completed.LocalProcessCompleted,
+                    WorkspaceChangeObserved = completed.WorkspaceChangeObserved, PermissionDeniedByUser = completed.PermissionDeniedByUser,
                     SideEffect = completed.DispatchPlan?.SideEffect };
                 break;
 

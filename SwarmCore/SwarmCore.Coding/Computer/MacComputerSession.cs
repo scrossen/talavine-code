@@ -8,7 +8,15 @@ public sealed record MacDesktopWindow(string Id, string Title, uint ProcessId, l
     double X, double Y, int Width, int Height);
 
 /// <summary>The host owns Apple APIs and permissions. Input implementations recheck identity/focus/geometry
-/// before each event, including hit ownership for pointer input, and always release admitted held input.</summary>
+/// before each event, including hit ownership for pointer input, and always release admitted held input.
+/// <c>ExecuteAsync</c> may throw <see cref="ComputerInputRefusedException"/> only while no event has been posted
+/// for the current action, and <see cref="ComputerInputInterruptedException"/> only after some event of it was posted
+/// and while none is being posted, carrying the exact <see cref="MacInputProgress"/> snapshot; every event must go
+/// through the implementation's single post path that records the post once it returned. A failure out of a post
+/// itself (a release posted in a <c>finally</c> included, which then replaces the guard's exception) leaves the plain
+/// <see cref="ComputerOperationException"/> or another exception type, which the session reports as an uncertain
+/// outcome; cancellation, the session's deadline included, propagates as <see cref="OperationCanceledException"/> and
+/// yields no envelope.</summary>
 public interface IMacDesktopDriver
 {
     Task<IReadOnlyList<MacDesktopWindow>> ListAsync(CancellationToken ct);
@@ -58,8 +66,15 @@ public sealed class MacComputerSession(IOptions<CodingComputerOptions> options, 
     {
         ct.ThrowIfCancellationRequested();
         var completed = 0;
-        var dispatched = false;
+        // inFlight: an input-sending action's ExecuteAsync has been entered and has not returned; it is the only
+        // source of OutcomeUncertain. inputSent: an input-sending action in this batch ran past the driver's refusal
+        // point (returned, or threw anything but ComputerInputRefusedException). driverEntered: the driver was
+        // entered for any action, which GuardFailure conservatively treats as possible dispatch. partial: the exact
+        // progress the driver asserted for the action it was interrupted in.
+        var inFlight = false;
+        var inputSent = false;
         var driverEntered = false;
+        ComputerActionProgress? partial = null;
         IMacDesktopDriver native;
         try { native = RequireDriver(); }
         catch (ComputerOperationException ex) { return GuardFailure(ex.Message); }
@@ -80,15 +95,37 @@ public sealed class MacComputerSession(IOptions<CodingComputerOptions> options, 
                 ct.ThrowIfCancellationRequested();
                 if (!await native.IsCurrentAsync(selected, true, ct).ConfigureAwait(false))
                     return GuardFailure("window-focus-or-bounds-changed; observe again");
-                // Driver may throw after input; conservatively mark that attempt uncertain.
-                dispatched |= action.Type is not ("wait" or "screenshot");
+                // The driver may post events and then throw, so the attempt is uncertain exactly while its call is in
+                // flight. The flag clears when the call returns, when the driver asserts through
+                // ComputerInputRefusedException that a guard refused this action before any of its events was posted,
+                // and when it asserts through ComputerInputInterruptedException exactly how much of the action's input
+                // it had posted with no post in flight (input was sent, so the batch had a physical effect).
                 driverEntered = true;
-                await native.ExecuteAsync(selected, action, ct).ConfigureAwait(false);
+                inFlight = action.Type is not ("wait" or "screenshot");
+                try { await native.ExecuteAsync(selected, action, ct).ConfigureAwait(false); }
+                catch (ComputerInputRefusedException) { inFlight = false; throw; }
+                catch (ComputerInputInterruptedException ex) { inFlight = false; inputSent = true; partial = ex.Progress; throw; }
+                finally { inputSent |= inFlight; }
+                inFlight = false;
                 completed++;
             }
             await Task.Delay(100, ct).ConfigureAwait(false);
             return new(true, completed, await CaptureAsync(native, ct).ConfigureAwait(false))
                 { Mode = "desktop", BeforeObservationId = batch.ObservationId };
+        }
+        catch (ComputerInputRefusedException ex)
+        {
+            // The driver asserted it posted nothing for the refused action, so nothing is in flight; the batch had no
+            // physical effect only when no earlier action in it sent input.
+            current = null;
+            return Failure(ex.Message) with { NoPhysicalAction = !inputSent };
+        }
+        catch (ComputerInputInterruptedException ex)
+        {
+            // The driver asserted exactly how much of the interrupted action's input it posted and that no post was in
+            // flight, so the outcome is certain: the completed actions plus that partial input, and nothing further.
+            current = null;
+            return Failure(ex.Message) with { PartialAction = partial };
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -102,7 +139,7 @@ public sealed class MacComputerSession(IOptions<CodingComputerOptions> options, 
             return Failure(error) with { NoPhysicalAction = !driverEntered };
         }
         ComputerActionResult Failure(string error) => new(false, completed, null, error)
-            { Mode = "desktop", BeforeObservationId = batch.ObservationId, OutcomeUncertain = dispatched };
+            { Mode = "desktop", BeforeObservationId = batch.ObservationId, OutcomeUncertain = inFlight };
     }
 
     private async Task<ComputerObservation> CaptureAsync(IMacDesktopDriver native, CancellationToken ct)

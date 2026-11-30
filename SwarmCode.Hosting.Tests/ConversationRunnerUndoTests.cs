@@ -55,6 +55,7 @@ public sealed class ConversationRunnerUndoTests : TempDirTest
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddSingleton<RuntimeWorkAdmission>();
         services.AddSingleton(new FileTranscriptJournal(Paths));
         services.AddSingleton<IConversationStore>(new FileConversationStore(Paths));
         services.AddSingleton(new FileConversationJobStore(Paths));
@@ -66,13 +67,71 @@ public sealed class ConversationRunnerUndoTests : TempDirTest
         return (provider, new ConversationRunner(provider, "conv"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Closed_runner_rejects_undo_before_accessing_a_disposed_provider(bool waitForRuntimeCommit)
+    {
+        var repo = NewRepo();
+        var (provider, runner) = Build(repo, () => File.WriteAllText(Path.Combine(repo, "a.txt"), "edited\n"));
+        try
+        {
+            await RunTurnAsync(runner, "edit");
+            var entry = Assert.IsType<TurnChangesEntry>(runner.LastUndoableTurn());
+            var before = runner.Entries.ToArray();
+            var work = provider.GetRequiredService<RuntimeWorkAdmission>();
+            RuntimeWorkAdmission.ChangeLease? change = null;
+            Task<TurnUndoResult>? undo = null;
+            try
+            {
+                if (waitForRuntimeCommit)
+                {
+                    change = work.TryBeginChange(work.Revision);
+                    Assert.NotNull(change);
+                    Assert.True(change.TryCommit());
+                    undo = runner.UndoAsync(entry.Id, TurnUndoConflictMode.Force);
+                    Assert.False(undo.IsCompleted);
+                }
+                await runner.DisposeAsync();
+                await provider.DisposeAsync();
+            }
+            finally { change?.Dispose(); }
+            var result = await (undo ?? runner.UndoAsync(entry.Id, TurnUndoConflictMode.Force)).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Contains("closed", result.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal("edited\n", File.ReadAllText(Path.Combine(repo, "a.txt")));
+            Assert.Equal(before, runner.Entries);
+            var preview = await runner.PreviewUndoAsync(entry.Id);
+            Assert.Contains("closed", preview.Summary, StringComparison.OrdinalIgnoreCase);
+        }
+        finally { await runner.DisposeAsync(); await provider.DisposeAsync(); }
+    }
+
+    [Fact]
+    public async Task Closed_runner_clear_preserves_entries_and_never_resolves_disposed_services()
+    {
+        var repo = NewRepo();
+        var (provider, runner) = Build(repo, () => File.WriteAllText(Path.Combine(repo, "a.txt"), "edited\n"));
+        try
+        {
+            await RunTurnAsync(runner, "edit");
+            var before = runner.Entries.ToArray();
+            Assert.NotEmpty(before);
+            await runner.DisposeAsync();
+            await provider.DisposeAsync();
+            runner.ClearTranscript();
+            Assert.Equal(before, runner.Entries);
+            Assert.Equal("edited\n", File.ReadAllText(Path.Combine(repo, "a.txt")));
+        }
+        finally { await runner.DisposeAsync(); await provider.DisposeAsync(); }
+    }
+
     private static async Task RunTurnAsync(ConversationRunner runner, string text)
     {
         var finished = new TaskCompletionSource<TurnResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         runner.TurnFinished += r => finished.TrySetResult(r);
         Assert.True(runner.TrySend(text, "claude"));
         var result = await finished.Task.WaitAsync(TimeSpan.FromSeconds(60));
-        Assert.True(result.Completed);
+        Assert.True(result.Completed, result.Error ?? string.Join("\n", runner.Entries.OfType<NoticeEntry>().Select(e => e.Text)));
         Assert.True(result.WorkspaceChanged);
     }
 

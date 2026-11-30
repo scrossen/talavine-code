@@ -70,6 +70,11 @@ public partial class LlmRouter
         _toolUseProver = prover;
     }
 
+    private static Task NotifyToolExecutionStartingAsync(LlmRouterOptions options, IToolUseProvider transport,
+        ChatToolUseRequest request, bool stream)
+        => NotifyProviderExecutionStartingAsync(options, preparePayload: quote =>
+            (transport as OpenAIStyleToolUseProvider)?.PrepareBoundedPayload(quote, request, stream));
+
     public async Task<ChatToolUseResponse> ChatWithToolsAsync(
         string functionType,
         ChatToolUseRequest request,
@@ -86,16 +91,23 @@ public partial class LlmRouter
         request = request with { Options = routingOptions };
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
-        var promptSummary = BuildToolUsePromptSummary(request);
+        if (request.RequireInertTextTransport && (request.Options?.DisableFallback != true || string.IsNullOrWhiteSpace(request.Options.OverrideModel)
+            || string.IsNullOrWhiteSpace(request.Options.OverrideProvider) || request.Tools.Count != 0 || !request.DisableToolCalls || request.RequireToolCall
+            || request.Computer is not null || request.SteeringSession is not null || request.PreviousResponseId is not null || request.IsContextCompaction
+            || request.ContextBinding is not null || request.ToolExecutionProtocol != ToolExecutionProtocol.Conventional
+            || request.Messages.Any(m => m.Role != ChatRole.User || m.Parts.Any(p => p is not TextPart))))
+            throw new NotSupportedException("Inert text requires an exact route and fresh text-only input.");
+        var promptSummary = request.RequireInertTextTransport ? "Editor selection proposal" : BuildToolUsePromptSummary(request);
         ct.ThrowIfCancellationRequested();
         var selectedModel = await ResolveModelSelectionAsync(functionType, request, promptSummary)
             .WaitAsync(ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
-        selectedModel = await EnsureToolUseSelectionOrFallbackAsync(functionType, selectedModel, request.Options)
+        if (!request.RequireInertTextTransport) selectedModel = await EnsureToolUseSelectionOrFallbackAsync(functionType, selectedModel, request.Options)
             .WaitAsync(ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         ValidateNativeToolRoute(request, selectedModel.Provider, selectedModel.Model);
         var translator = ResolveTranslator(selectedModel.Provider);
+        ValidateLocalInferenceTransport(request, selectedModel, translator);
 
         // Inject the resolved provider/model into options so translators
         // don't have to re-resolve.
@@ -109,6 +121,16 @@ public partial class LlmRouter
             request.Options?.ExecutionSettings,
             ct);
 
+        if (request.RequireInertTextTransport)
+        {
+            if (translator is not IInertTextTransport inert || !inert.SupportsInertText(selectedModel.Model)
+                || !selectedModel.Provider.Equals(request.Options!.OverrideProvider, StringComparison.OrdinalIgnoreCase)
+                || selectedModel.Model != request.Options.OverrideModel)
+                throw new NotSupportedException("This route has no verified tool-free text transport.");
+            // Only host-reserved authority and deadlines cross this boundary. Route extensions may enable server tools.
+            mutatedOptions.ExecutionSettings = mutatedOptions.ExecutionSettings.Where(pair => pair.Key.StartsWith("__swarmcore_", StringComparison.Ordinal))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        }
         var effective = request with { Options = mutatedOptions };
         var stopwatch = Stopwatch.StartNew();
         var requestId = Guid.NewGuid().ToString("N")[..8];
@@ -127,14 +149,22 @@ public partial class LlmRouter
                 functionType,
                 selectedModel,
                 mutatedOptions,
-                fallbackUsed: false, physicalSettings: mutatedOptions.ExecutionSettings).ConfigureAwait(false);
-            await NotifyProviderExecutionStartingAsync(mutatedOptions).ConfigureAwait(false);
+                fallbackUsed: false, physicalSettings: mutatedOptions.ExecutionSettings, toolTransport: translator).ConfigureAwait(false);
+            await NotifyToolExecutionStartingAsync(mutatedOptions, translator, effective, stream: false).ConfigureAwait(false);
             stopwatch.Restart();
             primaryExecutionStarted = true;
-            response = await translator.ChatAsync(effective, ct);
+            response = await translator.ChatAsync(effective, ct).ConfigureAwait(false);
+            if (!request.RequireInertTextTransport) response = NormalizeModelRefusal(response, request.Options);
             if (GetToolUseReplyIssue(request, response) is { } replyIssue)
             {
                 throw new MalformedToolUseReplyException(replyIssue);
+            }
+            if (!request.RequireInertTextTransport && IsRecoverableModelResponse(response, request))
+            {
+                stopwatch.Stop();
+                await TrackToolUseUsageAsync(functionType, selectedModel, response,
+                    stopwatch.ElapsedMilliseconds, mutatedOptions, promptSummary);
+                throw await RecordModelResponseFailureAsync(selectedModel, response);
             }
         }
         catch (LocalLlmRuntimeBusyException) { throw; }
@@ -164,25 +194,26 @@ public partial class LlmRouter
             stopwatch.Stop();
             localSlot?.Dispose();
             localSlot = null;
-            if (primaryExecutionStarted)
+            if (primaryExecutionStarted && ex is not ModelResponseFailureException)
             {
                 await TrackToolUseErrorAsync(
                     functionType,
                     selectedModel,
                     stopwatch.ElapsedMilliseconds,
                     mutatedOptions,
-                    ex.Message);
+                    request.RequireInertTextTransport ? "Text request failed." : ex.Message);
             }
+            if (request.RequireInertTextTransport) throw;
             // If the provider just said "you're rate-limited / usage cap
             // hit," record a cooldown before rethrowing so the agent's next
             // turn (or the route advisor's next selection pass) skips this
             // provider until the cooldown clears. Subscription CLIs like
             // Claude Code surface "usage limit" here; cloud APIs surface 429.
-            if (IsRateLimitError(ex))
+            if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
             {
                 await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
             }
-            else if (IsTimeoutOrTransientError(ex))
+            else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
             {
                 await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
             }
@@ -206,9 +237,9 @@ public partial class LlmRouter
         }
         stopwatch.Stop();
 
-        RecordObservedToolUseCapability(selectedModel, response);
-        await TrackToolUseUsageAsync(functionType, selectedModel, response, stopwatch.ElapsedMilliseconds, mutatedOptions, promptSummary);
-        if (IsSuccessfulToolUseCompletion(response))
+        if (!request.RequireInertTextTransport) RecordObservedToolUseCapability(selectedModel, response);
+        await TrackToolUseUsageAsync(functionType, selectedModel, response, stopwatch.ElapsedMilliseconds, mutatedOptions, promptSummary, omitContent: request.RequireInertTextTransport);
+        if (!request.RequireInertTextTransport && IsSuccessfulToolUseCompletion(response))
         {
             await MaterializeFunctionPreferenceIfMissingAsync(
                     functionType,
@@ -225,8 +256,30 @@ public partial class LlmRouter
         ChatToolUseRequest request,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
-        await using var physicalInvocation = new PhysicalInvocation();
+        // The consumer's execution context is restored at every yield. Bind the same physical
+        // attempt before advancing the transport, including its final usage and early disposal.
+        await using var invocation = new PhysicalInvocation();
+        var stream = StreamToolTransportAsync(functionType, request, ct).GetAsyncEnumerator(ct);
+        try
+        {
+            while (true)
+            {
+                bool moved;
+                using (invocation.Bind()) moved = await stream.MoveNextAsync().ConfigureAwait(false);
+                if (!moved) break;
+                yield return stream.Current;
+            }
+        }
+        finally
+        {
+            using (invocation.Bind()) await stream.DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
+    private async IAsyncEnumerable<ToolUseStreamEvent> StreamToolTransportAsync(
+        string functionType, ChatToolUseRequest request,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
         var suppliedCancellation = request.Options?.RequestCancellationToken ?? CancellationToken.None;
         using var routingCancellation = ct.CanBeCanceled && suppliedCancellation.CanBeCanceled && ct != suppliedCancellation
             ? CancellationTokenSource.CreateLinkedTokenSource(ct, suppliedCancellation) : null;
@@ -236,6 +289,7 @@ public partial class LlmRouter
         request = request with { Options = routingOptions };
         functionType = CanonicalizeRoutingFunctionType(functionType);
 
+        if (request.RequireInertTextTransport) throw new NotSupportedException("Inert text uses a single buffered response.");
         var promptSummary = BuildToolUsePromptSummary(request);
         ct.ThrowIfCancellationRequested();
         var selectedModel = await ResolveModelSelectionAsync(functionType, request, promptSummary)
@@ -246,6 +300,7 @@ public partial class LlmRouter
         ct.ThrowIfCancellationRequested();
         ValidateNativeToolRoute(request, selectedModel.Provider, selectedModel.Model);
         var translator = ResolveTranslator(selectedModel.Provider);
+        ValidateLocalInferenceTransport(request, selectedModel, translator);
 
         var mutatedOptions = CloneOrCreate(request.Options);
         mutatedOptions.OverrideProvider = selectedModel.Provider;
@@ -289,8 +344,8 @@ public partial class LlmRouter
                 functionType,
                 selectedModel,
                 mutatedOptions,
-                fallbackUsed: false, physicalSettings: mutatedOptions.ExecutionSettings).ConfigureAwait(false);
-            await NotifyProviderExecutionStartingAsync(mutatedOptions).ConfigureAwait(false);
+                fallbackUsed: false, physicalSettings: mutatedOptions.ExecutionSettings, toolTransport: translator).ConfigureAwait(false);
+            await NotifyToolExecutionStartingAsync(mutatedOptions, translator, effective, stream: true).ConfigureAwait(false);
             stopwatch.Restart();
             primaryExecutionStarted = true;
 
@@ -366,6 +421,8 @@ public partial class LlmRouter
                 // it for usage tracking before committing buffered events.
                 if (ev is MessageStoppedEvent stopped)
                 {
+                    stopped = stopped with { Response = NormalizeModelRefusal(stopped.Response, request.Options) };
+                    ev = stopped;
                     stopwatch.Stop();
                     if (GetToolUseReplyIssue(request, stopped.Response) is { } replyIssue)
                     {
@@ -382,6 +439,11 @@ public partial class LlmRouter
 
                     await TrackToolUseUsageAsync(functionType, selectedModel, stopped.Response, stopwatch.ElapsedMilliseconds, mutatedOptions, promptSummary);
                     primaryTerminalReceiptWritten = true;
+                    if (IsRecoverableModelResponse(stopped.Response, request))
+                    {
+                        primaryException = await RecordModelResponseFailureAsync(selectedModel, stopped.Response);
+                        break;
+                    }
                     if (IsSuccessfulToolUseCompletion(stopped.Response))
                     {
                         await MaterializeFunctionPreferenceIfMissingAsync(
@@ -449,16 +511,19 @@ public partial class LlmRouter
         if (primaryException is not null)
         {
             ct.ThrowIfCancellationRequested();
-            if (primaryStreamCommitted || request.Options?.DisableFallback == true
+            if ((primaryStreamCommitted && primaryException is not ModelResponseFailureException)
+                || request.Options?.DisableFallback == true
                 || IsContextOverflowFailure(primaryException))
             {
                 throw primaryException;
             }
 
-            // The primary never committed. Drop its buffered reasoning/protocol
-            // before starting another route so neither the consumer nor this
-            // iterator retains failed-route content alongside fallback output.
+            // Drop failed-route buffers. A typed terminal failure can also replace
+            // provisional text; tell the consumer to discard that text while
+            // preserving tool receipts from earlier completed requests.
             bufferedPrimaryEvents.Clear();
+            if (primaryException is ModelResponseFailureException responseFailure)
+                yield return new ModelRecoveryStartedEvent(ModelRecoveryMessage(responseFailure.Category));
 
             // The streaming fallback owns a fresh local-runtime admission. Release
             // the primary lease before entering it or a local -> local fallback
@@ -508,11 +573,11 @@ public partial class LlmRouter
         Exception ex)
     {
         await TrackToolUseErrorAsync(functionType, selectedModel, elapsedMs, options, ex.Message).ConfigureAwait(false);
-        if (IsRateLimitError(ex))
+        if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
         {
             await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
         }
-        else if (IsTimeoutOrTransientError(ex))
+        else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
         {
             await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
         }
@@ -600,6 +665,7 @@ public partial class LlmRouter
             ct.ThrowIfCancellationRequested();
             EnsureToolUseSelectionSupported(fallbackSelection);
             fallbackTranslator = ResolveTranslator(fallbackSelection.Provider);
+            ValidateLocalInferenceTransport(fallbackRequest, fallbackSelection, fallbackTranslator);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -652,11 +718,12 @@ public partial class LlmRouter
                 functionType,
                 fallbackSelection,
                 fallbackOptions,
-                fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings).ConfigureAwait(false);
-            await NotifyProviderExecutionStartingAsync(fallbackOptions).ConfigureAwait(false);
+                fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings, toolTransport: fallbackTranslator).ConfigureAwait(false);
+            await NotifyToolExecutionStartingAsync(fallbackOptions, fallbackTranslator, fallbackRequest, stream: false).ConfigureAwait(false);
             fallbackStopwatch.Restart();
             fallbackExecutionStarted = true;
-            var response = await fallbackTranslator.ChatAsync(fallbackRequest, ct).ConfigureAwait(false);
+            var response = NormalizeModelRefusal(
+                await fallbackTranslator.ChatAsync(fallbackRequest, ct).ConfigureAwait(false), request.Options);
             fallbackStopwatch.Stop();
             if (GetToolUseReplyIssue(request, response) is { } replyIssue)
             {
@@ -671,6 +738,8 @@ public partial class LlmRouter
                 fallbackOptions,
                 promptSummary,
                 fallbackUsed: true);
+            if (IsRecoverableModelResponse(response, request))
+                throw await RecordModelResponseFailureAsync(fallbackSelection, response);
             if (IsSuccessfulToolUseCompletion(response))
             {
                 await MaterializeFunctionPreferenceIfMissingAsync(
@@ -705,7 +774,7 @@ public partial class LlmRouter
         catch (Exception fallbackException) when (fallbackException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             fallbackStopwatch.Stop();
-            if (fallbackExecutionStarted)
+            if (fallbackExecutionStarted && fallbackException is not ModelResponseFailureException)
             {
                 await TrackToolUseErrorAsync(
                     functionType,
@@ -814,6 +883,7 @@ public partial class LlmRouter
             ct.ThrowIfCancellationRequested();
             EnsureToolUseSelectionSupported(fallbackSelection);
             fallbackTranslator = ResolveTranslator(fallbackSelection.Provider);
+            ValidateLocalInferenceTransport(fallbackRequest, fallbackSelection, fallbackTranslator);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -896,8 +966,8 @@ public partial class LlmRouter
                 functionType,
                 fallbackSelection,
                 fallbackOptions,
-                fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings).ConfigureAwait(false);
-            await NotifyProviderExecutionStartingAsync(fallbackOptions).ConfigureAwait(false);
+                fallbackUsed: true, physicalSettings: fallbackOptions.ExecutionSettings, toolTransport: fallbackTranslator).ConfigureAwait(false);
+            await NotifyToolExecutionStartingAsync(fallbackOptions, fallbackTranslator, fallbackRequest, stream: true).ConfigureAwait(false);
             fallbackStopwatch.Restart();
             fallbackExecutionStarted = true;
             enumerator = fallbackTranslator.StreamAsync(fallbackRequest, ct).GetAsyncEnumerator(ct);
@@ -987,11 +1057,11 @@ public partial class LlmRouter
                         ex.Message,
                         fallbackUsed: true);
                     fallbackTerminalReceiptWritten = true;
-                    if (IsRateLimitError(ex))
+                    if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
                     {
                         await RecordCooldownIfRateLimitAsync(fallbackSelection.Provider, ex).ConfigureAwait(false);
                     }
-                    else if (IsTimeoutOrTransientError(ex))
+                    else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
                     {
                         await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, ex).ConfigureAwait(false);
                     }
@@ -1000,6 +1070,8 @@ public partial class LlmRouter
 
                 if (ev is MessageStoppedEvent stopped)
                 {
+                    stopped = stopped with { Response = NormalizeModelRefusal(stopped.Response, request.Options) };
+                    ev = stopped;
                     fallbackStopwatch.Stop();
                     if (GetToolUseReplyIssue(request, stopped.Response) is { } replyIssue)
                     {
@@ -1025,6 +1097,11 @@ public partial class LlmRouter
                         promptSummary,
                         fallbackUsed: true);
                     fallbackTerminalReceiptWritten = true;
+                    if (IsRecoverableModelResponse(stopped.Response, request))
+                    {
+                        fallbackException = await RecordModelResponseFailureAsync(fallbackSelection, stopped.Response);
+                        break;
+                    }
                     if (IsSuccessfulToolUseCompletion(stopped.Response))
                     {
                         await MaterializeFunctionPreferenceIfMissingAsync(
@@ -1212,7 +1289,7 @@ public partial class LlmRouter
         long responseTimeMs,
         LlmRouterOptions options,
         string promptSummary,
-        bool fallbackUsed = false)
+        bool fallbackUsed = false, bool omitContent = false)
     {
         try
         {
@@ -1236,7 +1313,7 @@ public partial class LlmRouter
             // response still flows back to the caller (the agent engine owns
             // retry policy); only the quality bookkeeping changes.
             var isDeadAirCompletion = !IsSuccessfulToolUseCompletion(response);
-            var qualityError = response.ErrorMessage ?? (isDeadAirCompletion
+            var qualityError = (omitContent && response.ErrorMessage is not null ? "Text request failed." : response.ErrorMessage) ?? (isDeadAirCompletion
                 ? response.StopReason == ChatStopReason.MaxTokens
                     ? "output_token_limit: provider reached its output limit before completing the reply"
                     : "empty_response: completion had no text and no tool calls"
@@ -1262,10 +1339,11 @@ public partial class LlmRouter
                 ErrorMessage = qualityError,
                 FallbackUsed = fallbackUsed,
                 InteractivityContext = model.Context?.InteractivityKey,
-                PromptText = promptSummary,
-                ResponseText = response.Text
+                PromptText = omitContent ? null : promptSummary,
+                ResponseText = omitContent ? null : response.Text
             };
 
+            ApplyPaidWireUsage(record);
             await AppendExecutionAuditAsync(
                 functionType,
                 model,
@@ -1273,15 +1351,15 @@ public partial class LlmRouter
                 fallbackUsed,
                 succeeded: !isDeadAirCompletion,
                 responseTimeMs,
-                totalTokens,
-                estimatedCost,
+                record.TotalTokens,
+                record.EstimatedCost,
                 error: qualityError).ConfigureAwait(false);
             if (isDeadAirCompletion)
             {
                 _logger.LogWarning(
                     "Tool-use completion from {Provider}/{Model} for {FunctionType} was incomplete ({Reason}); recorded as a quality failure.",
                     response.Provider, response.Model, functionType, qualityError);
-                if (_knownGoodTracker is not null)
+                if (_knownGoodTracker is not null && response.FailureCategory != LlmFailureCategory.ContentPolicy)
                 {
                     await _knownGoodTracker
                         .RecordFailureAndCheckRevertAsync(functionType, response.Provider, response.Model)
@@ -1292,10 +1370,10 @@ public partial class LlmRouter
             {
                 _knownGoodTracker?.RecordSuccess(functionType, response.Provider, response.Model);
             }
-            if (options.UsageCompletionObserver is not null || HasMissionPhysicalBudget)
+            if (options.UsageCompletionObserver is not null || HasMissionPhysicalBudget || HasBoundedPhysicalTransport)
             {
                 var durable = await PersistUsageForCompletionObserverAsync(record, functionType, record.Provider, record.Model).ConfigureAwait(false);
-                await NotifyUsageCompletionObserverAsync(options, record, durable, response.Usage is { InputTokens: > 0, OutputTokens: > 0 }).ConfigureAwait(false);
+                await NotifyUsageCompletionObserverAsync(options, record, durable, response.Usage is { Estimated: false, InputTokens: >= 0, OutputTokens: >= 0 }).ConfigureAwait(false);
             }
             else
             {
@@ -1360,6 +1438,7 @@ public partial class LlmRouter
                 FallbackUsed = fallbackUsed,
                 InteractivityContext = model.Context?.InteractivityKey
             };
+            ApplyPaidWireUsage(record);
             await AppendExecutionAuditAsync(
                 functionType,
                 model,
@@ -1367,10 +1446,10 @@ public partial class LlmRouter
                 fallbackUsed,
                 succeeded: false,
                 responseTimeMs,
-                totalTokens: 0,
-                estimatedCost: 0m,
+                totalTokens: record.TotalTokens,
+                estimatedCost: record.EstimatedCost,
                 errorMessage).ConfigureAwait(false);
-            if (options.UsageCompletionObserver is not null || HasMissionPhysicalBudget)
+            if (options.UsageCompletionObserver is not null || HasMissionPhysicalBudget || HasBoundedPhysicalTransport)
             {
                 var durable = await PersistUsageForCompletionObserverAsync(record, functionType, record.Provider, record.Model).ConfigureAwait(false);
                 await NotifyUsageCompletionObserverAsync(options, record, durable, false).ConfigureAwait(false);
@@ -1400,7 +1479,8 @@ public partial class LlmRouter
         // overrides, LocalOnly, urgency, advisor recommendations, and fallback
         // metadata behave consistently across the router surface.
         var toolOptions = CloneOrCreate(request.Options);
-        toolOptions.RequiresToolUse = true;
+        toolOptions.RequiresToolUse = !request.RequireInertTextTransport;
+        if (request.RequireInertTextTransport) toolOptions.RoutingUserText = "";
         var userTexts = request.Messages
             .LastOrDefault(message => message.Role == ChatRole.User)
             ?.Parts
@@ -1734,6 +1814,13 @@ public partial class LlmRouter
 
     private static LlmRouterOptions CloneOrCreate(LlmRouterOptions? source)
         => CloneRouterOptions(source);
+
+    private static void ValidateLocalInferenceTransport(ChatToolUseRequest request, LlmModelSelection selected, IToolUseProvider transport)
+    {
+        if (request.Options?.LocalInferenceRoute is { } local
+            && (transport is not ILocalInferenceToolUseProvider || !local.Matches(selected.Provider, selected.Model)))
+            throw new InvalidOperationException(LocalInferenceTaskScope.HoldReason);
+    }
 
     private static Dictionary<string, object> MergeToolUseExecutionSettings(
         LlmModelSelection selection,

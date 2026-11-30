@@ -3,12 +3,13 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading.Channels;
+using System.Collections.Concurrent;
 
 namespace SwarmCore.Coding.Computer;
 
 /// <summary>Adapts one selected target to Playwright without auto-attaching every tab in personal Chrome.
 /// The existing Playwright surface continues to own observation freshness, input and uncertainty.</summary>
-internal sealed class ChromeTabConnection : IDisposable
+internal sealed class ChromeTabConnection : IDisposable, IAsyncDisposable
 {
     private readonly ChromeDevToolsConnection browser;
     private readonly string targetId;
@@ -20,6 +21,10 @@ internal sealed class ChromeTabConnection : IDisposable
     private string? rootSession;
     private WebSocket? socket;
     private int disposed;
+    private readonly Task serve;
+    private Task? write, detach;
+    private readonly ConcurrentDictionary<long, Task> forwarding = new();
+    private long nextForward;
     public string Endpoint { get; }
 
     public ChromeTabConnection(ChromeDevToolsConnection browser, string targetId)
@@ -35,7 +40,7 @@ internal sealed class ChromeTabConnection : IDisposable
         listener.Start();
         Endpoint = $"ws://127.0.0.1:{port}/{path}/";
         browser.Notification += OnNotification;
-        _ = ServeAsync();
+        serve = ServeAsync();
     }
 
     private void Queue(object message)
@@ -72,7 +77,9 @@ internal sealed class ChromeTabConnection : IDisposable
     {
         try
         {
-            var request = await listener.GetContextAsync().WaitAsync(lifetime.Token).ConfigureAwait(false);
+            // Dispose closes the listener, completing this accept. Await it directly so cancellation
+            // cannot abandon the operation and leave its eventual disposal exception unobserved.
+            var request = await listener.GetContextAsync().ConfigureAwait(false);
             if (!request.Request.IsWebSocketRequest || !IPAddress.IsLoopback(request.Request.RemoteEndPoint.Address))
             {
                 request.Response.StatusCode = 403;
@@ -82,7 +89,7 @@ internal sealed class ChromeTabConnection : IDisposable
             socket = (await request.AcceptWebSocketAsync(null).ConfigureAwait(false)).WebSocket;
             // Keep the listener alive: Stop also tears down upgraded WebSockets on macOS.
             // Only this one nonce-bearing loopback request is accepted by the adapter.
-            _ = WriteAsync(socket);
+            write = WriteAsync(socket);
             var buffer = new byte[64 * 1024];
             while (!lifetime.IsCancellationRequested)
             {
@@ -96,7 +103,14 @@ internal sealed class ChromeTabConnection : IDisposable
                     payload.Write(buffer, 0, part.Count);
                 } while (!part.EndOfMessage);
                 using var json = JsonDocument.Parse(payload.ToArray());
-                _ = ForwardAsync(json.RootElement.Clone());
+                var id = Interlocked.Increment(ref nextForward);
+                var task = ForwardAsync(json.RootElement.Clone());
+                forwarding[id] = task;
+                _ = task.ContinueWith(done =>
+                {
+                    _ = done.Exception;
+                    forwarding.TryRemove(id, out _);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
         catch (Exception) when (lifetime.IsCancellationRequested) { }
@@ -120,10 +134,11 @@ internal sealed class ChromeTabConnection : IDisposable
     private async Task ForwardAsync(JsonElement message)
     {
         var id = message.GetProperty("id").GetInt64();
+        var session = message.TryGetProperty("sessionId", out var sid) ? sid.GetString() : null;
+        var replied = 0;
         try
         {
             var method = message.GetProperty("method").GetString()!;
-            var session = message.TryGetProperty("sessionId", out var sid) ? sid.GetString() : null;
             var parameters = message.TryGetProperty("params", out var p) ? p : JsonSerializer.SerializeToElement(new { });
             if (session is not null)
                 lock (sync) { if (!sessions.Contains(session)) throw new IOException("Unknown selected-tab session."); }
@@ -145,16 +160,31 @@ internal sealed class ChromeTabConnection : IDisposable
             }
             else if (session is null && method == "Target.getTargets")
             {
-                var targets = await browser.SendAsync(method, parameters, null, lifetime.Token).ConfigureAwait(false);
-                result = JsonSerializer.SerializeToElement(new { targetInfos = targets.GetProperty("targetInfos").EnumerateArray()
-                    .Where(t => t.GetProperty("targetId").GetString() == targetId).ToArray() });
+                await browser.SendAsync(method, parameters, null, lifetime.Token, (targets, error) =>
+                {
+                    var filtered = error is null ? JsonSerializer.SerializeToElement(new { targetInfos = targets.GetProperty("targetInfos").EnumerateArray()
+                        .Where(t => t.GetProperty("targetId").GetString() == targetId).ToArray() }) : default;
+                    Reply(filtered, error);
+                }).ConfigureAwait(false);
+                return;
             }
-            else result = await browser.SendAsync(method, parameters, session, lifetime.Token).ConfigureAwait(false);
+            else
+            {
+                await browser.SendAsync(method, parameters, session, lifetime.Token, Reply).ConfigureAwait(false);
+                return;
+            }
             Queue(new { id, result, sessionId = session });
+
+            void Reply(JsonElement value, IOException? error)
+            {
+                if (Interlocked.Exchange(ref replied, 1) != 0) return;
+                if (error is null) Queue(new { id, result = value, sessionId = session });
+                else Queue(new { id, error = new { code = -32000, message = error.Message }, sessionId = session });
+            }
         }
         catch (Exception ex)
         {
-            Queue(new { id, error = new { code = -32000, message = ex is IOException ? ex.Message : "Selected tab connection failed." } });
+            if (Interlocked.Exchange(ref replied, 1) == 0) Queue(new { id, error = new { code = -32000, message = ex is IOException ? ex.Message : "Selected tab connection failed." }, sessionId = session });
         }
     }
 
@@ -167,7 +197,16 @@ internal sealed class ChromeTabConnection : IDisposable
         socket?.Abort();
         socket?.Dispose();
         listener.Close();
-        if (rootSession is { } session) _ = DetachAsync(session);
+        if (rootSession is { } session) detach = DetachAsync(session);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        await serve.ConfigureAwait(false);
+        if (write is not null) await write.ConfigureAwait(false);
+        await Task.WhenAll(forwarding.Values).ConfigureAwait(false);
+        if (detach is not null) await detach.ConfigureAwait(false);
     }
 
     private async Task DetachAsync(string session)

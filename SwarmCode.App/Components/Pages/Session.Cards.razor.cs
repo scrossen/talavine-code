@@ -213,6 +213,7 @@ public partial class Session
             actions.Add(new ChatNoticeAction("Continue interrupted work", EventCallback.Factory.Create(this, ContinueInterruptedWork))
             {
                 Title = "Inspect saved results, then continue the remaining work",
+                Disabled = DestinationDeliveryBlocked,
                 Style = ChatNoticeActionStyle.Primary,
             });
         }
@@ -221,6 +222,7 @@ public partial class Session
             actions.Add(new ChatNoticeAction("Retry", EventCallback.Factory.Create(this, () => RetryRequestAsync(request)))
             {
                 Title = "Send the same request again",
+                Disabled = DestinationDeliveryBlocked,
                 Style = actions.Count > 0 ? ChatNoticeActionStyle.Ghost : ChatNoticeActionStyle.Primary,
             });
             actions.Add(new ChatNoticeAction("Edit", EventCallback.Factory.Create(this, () => EditRequest(request)))
@@ -233,6 +235,7 @@ public partial class Session
         {
             actions.Add(new ChatNoticeAction("Run queued follow-ups", EventCallback.Factory.Create(this, ResumeQueueAsync))
             {
+                Disabled = DestinationDeliveryBlocked,
                 Style = ChatNoticeActionStyle.Ghost,
             });
         }
@@ -250,7 +253,7 @@ public partial class Session
     private Task RetryRequestAsync(UserEntry request)
         => StartTurnAsync(request.Text, string.IsNullOrEmpty(_lane) ? null : _lane, request.Attachments);
 
-    private void EditRequest(UserEntry request) => _draft = request.Text;
+    private void EditRequest(UserEntry request) => SetComposerText(request.Text);
 
     private static string RecoveryTitle(NoticeEntry notice)
         => notice.Kind == NoticeKind.LanesExhausted ? "No lane could finish this" : "Let’s get this moving again";

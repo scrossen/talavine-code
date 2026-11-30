@@ -15,7 +15,7 @@ namespace SwarmCore.RemoteControl.Agent;
 /// <see cref="OutcomeUncertain"/> is true when input was sent but its effect was not confirmed
 /// (the session said "issued, not verified", or a failure happened after dispatch).
 /// </summary>
-public sealed record DesktopToolResult(bool Ok, string Text) : IAgentProcedureEffectEvidence, IToolResultImages
+public sealed record DesktopToolResult(bool Ok, string Text) : IAgentProcedureEffectEvidence, IToolResultImages, SwarmCore.Abstractions.Tools.IToolReadEvidence
 {
     /// <summary>The downscaled screenshot for the model, only when the session's scaler produced one (never the full capture).</summary>
     [JsonIgnore] public ImagePart? Image { get; init; }
@@ -34,6 +34,7 @@ public sealed record DesktopToolResult(bool Ok, string Text) : IAgentProcedureEf
 
     [JsonIgnore] public bool Succeeded => Ok;
     [JsonIgnore] public bool NoPhysicalAction => !Dispatched;
+    [JsonIgnore] public bool ReadCompleted { get; init; }
     [JsonIgnore] public bool LocalProcessCompleted => false;
     public bool OutcomeUncertain => Dispatched && (!Ok || Outcome == "issued, not verified");
 }
@@ -44,7 +45,7 @@ public sealed record DesktopToolResult(bool Ok, string Text) : IAgentProcedureEf
 /// act, input and command can change the desktop and are <see cref="ToolSideEffect.ExternalSend"/> (a desktop action
 /// can submit a form or a purchase on a site). A step may name a private secret slot instead of a value.
 /// </summary>
-public sealed class DesktopControlTools
+public sealed partial class DesktopControlTools
 {
     public const string OwnerId = "desktop";
     public const string ListWindowsTool = "desktop.list_windows";
@@ -125,8 +126,10 @@ public sealed class DesktopControlTools
                 dataAccess: ToolDataAccessClass.UnclassifiedExternal),
             ToolDescriptor.Create<ActInput, DesktopToolResult>(ActTool, OwnerId,
                 "Act on a control: click, double-click, right-click, invoke, toggle, check, uncheck, select, expand, collapse, set (needs value or secret) or focus (a window). "
+                + "For rich web editors, set may update the accessibility value without updating application state. Prefer clicking the empty editor then desktop.input type with the full intended text; inspect the final text and enabled submit control before submitting. Never append a dummy character to activate a form. "
                 + "secret names a private host slot typed without the value ever appearing in arguments: password, or otp:email for a one-time sign-in code the host reads from its mailbox. Never put a password or code in value. "
-                + "When a site offers where to send a sign-in code, choose email. The result reports the verified state afterwards, so do not take a screenshot to check it." + Repeatable,
+                + "Available host slots: " + string.Join(", ", _secrets.SlotNames) + ". Destination-bound slots require an explicit window and native password field; raw typing is refused. "
+                + "When a site offers where to send a sign-in code, choose email. Password input is issued, not verified: inspect the resulting authorization state before continuing; never assume authentication succeeded." + Repeatable,
                 ToolCostClass.External, ToolSideEffect.ExternalSend, (i, ct) => ActAsync(i, ct),
                 dataAccess: ToolDataAccessClass.UnclassifiedExternal),
             ToolDescriptor.Create<InputInput, DesktopToolResult>(InputTool, OwnerId,
@@ -140,7 +143,7 @@ public sealed class DesktopControlTools
                 dataAccess: ToolDataAccessClass.UnclassifiedExternal),
             ToolDescriptor.Create<CommandInput, DesktopToolResult>(CommandTool, OwnerId,
                 "Run any command from the remote-control text grammar (text: help lists it). Prefer the structured tools for repeatable tasks.",
-                ToolCostClass.External, ToolSideEffect.ExternalSend, (i, _) => Task.FromResult(Command(i)),
+                ToolCostClass.External, ToolSideEffect.ExternalSend, (i, ct) => Task.FromResult(Command(i, ct)),
                 dataAccess: ToolDataAccessClass.UnclassifiedExternal),
         ];
     }
@@ -187,7 +190,8 @@ public sealed class DesktopControlTools
             Error = Str(reply, "error"), FailureCategory = category, Data = data,
             Files = reply["files"] is JsonArray files ? files.Select(f => f?.ToString() ?? "").ToArray() : [],
             Outcome = acts && data is JsonObject d ? Str(d, "outcome") : null,
-            Dispatched = acts && (ok || !IsPreDispatchFailure(category)),
+            Dispatched = acts && (data is JsonObject evidence && evidence["dispatched"] is JsonValue dispatchValue
+                && dispatchValue.TryGetValue<bool>(out var dispatched) ? dispatched : ok || !IsPreDispatchFailure(category)),
         };
     }
 
@@ -294,6 +298,7 @@ public sealed class DesktopControlTools
 
     public async Task<DesktopToolResult> ActAsync(ActInput input, CancellationToken ct = default)
     {
+        using var nativeReads = Session.BeginNativeReadScope(Timeout.InfiniteTimeSpan, ct);
         var a = (input.Action ?? "").Trim().ToLowerInvariant();
         var win = Window(input.Window);
         if (a == "focus")
@@ -309,6 +314,8 @@ public sealed class DesktopControlTools
                 if (input.Secret is not null)
                 {
                     if (input.Value is not null) return Refused("Give either value or secret, not both.");
+                    if (_secrets.GetRequirement(input.Secret) is { } requirement)
+                        return await SetBoundSecretAsync(input.Secret, requirement, win, sel, ct).ConfigureAwait(false);
                     var secret = await _secrets.ResolveAsync(input.Secret, ct).ConfigureAwait(false);
                     if (secret is null) return Unresolved(input.Secret);
                     return Acted(Session.Execute(new RemoteCommand(CommandKind.SetValue) { Window = win, Control = sel, Value = secret }), input.Secret, secret);
@@ -331,6 +338,7 @@ public sealed class DesktopControlTools
 
     public async Task<DesktopToolResult> InputAsync(InputInput input, CancellationToken ct = default)
     {
+        using var nativeReads = Session.BeginNativeReadScope(Timeout.InfiniteTimeSpan, ct);
         var k = (input.Kind ?? "").Trim().ToLowerInvariant();
         switch (k)
         {
@@ -338,6 +346,8 @@ public sealed class DesktopControlTools
                 if (input.Secret is not null)
                 {
                     if (input.Text is not null) return Refused("Give either text or secret, not both.");
+                    if (_secrets.GetRequirement(input.Secret) is not null)
+                        return Refused("This secret requires desktop.act set with an explicit window and password control. Raw typing is not allowed.");
                     var secret = await _secrets.ResolveAsync(input.Secret, ct).ConfigureAwait(false);
                     if (secret is null) return Unresolved(input.Secret);
                     return Acted(Session.Execute(new RemoteCommand(CommandKind.TypeText) { Value = secret }), input.Secret, secret);
@@ -370,8 +380,9 @@ public sealed class DesktopControlTools
 
     public DesktopToolResult WaitFor(WaitForInput input) => Read(Session.Execute(WaitText(input.Text)));
 
-    public DesktopToolResult Command(CommandInput input)
+    public DesktopToolResult Command(CommandInput input, CancellationToken ct = default)
     {
+        using var nativeReads = Session.BeginNativeReadScope(Timeout.InfiniteTimeSpan, ct);
         var parsed = RemoteCommandParser.Parse(input.Text ?? "");
         return IsReadKind(parsed.Kind) ? Read(Session.Execute(parsed)) : Acted(Session.Execute(parsed));
     }
@@ -399,10 +410,11 @@ public sealed class DesktopControlTools
     private static DesktopToolResult Refused(string error, string category = FailureCategories.NotUnderstood) =>
         new(false, error) { Error = error, FailureCategory = category, Dispatched = false };
 
-    private static DesktopToolResult Read(CommandResult r) => Convert(r, dispatched: false, null, null);
+    private static DesktopToolResult Read(CommandResult r) => Convert(r, dispatched: false, null, null) with { ReadCompleted = r.Succeeded };
 
     private static DesktopToolResult Acted(CommandResult r, string? slot = null, string? secret = null) =>
-        Convert(r, dispatched: r.Succeeded || !IsPreDispatchFailure(r.FailureCategory), slot, secret);
+        Convert(r, dispatched: r.Data is CommandFailure { Dispatched: { } actual } ? actual
+            : r.Succeeded || !IsPreDispatchFailure(r.FailureCategory), slot, secret);
 
     private static DesktopToolResult Convert(CommandResult r, bool dispatched, string? slot, string? secret)
     {

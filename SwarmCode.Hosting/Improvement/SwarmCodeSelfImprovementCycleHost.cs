@@ -35,13 +35,31 @@ public sealed class SwarmCodeSelfImprovementCycleHost(
     public string? ResolveRepositoryRoot() => SwarmCodeSourceRepository.Resolve(options().RepositoryRoot, baseDirectory);
 
     public async Task<bool> CanRunAsync(SelfImprovementItem item, CancellationToken ct = default)
-        => item.GoalRepair is not { } link || await new Goals.FileCodingGoalStore(paths).GetAsync(link.GoalId, ct).ConfigureAwait(false) is { } goal
-            && link.CanResume(goal, DateTimeOffset.UtcNow);
+    {
+        if (await RequiresLocalInferenceAsync(item, ct).ConfigureAwait(false)) return false;
+        if (item.GoalRepair is not { } link) return true;
+        if (!await new Supervision.SupervisionStore(paths).AllowsRepairAsync(link.GoalId, ct).ConfigureAwait(false)) return false;
+        var store = new Goals.FileCodingGoalStore(paths);
+        var goal = await store.GetAsync(link.GoalId, ct).ConfigureAwait(false);
+        return goal is not null && !SwarmCore.Coding.Goals.CodingGoalPayload.Read(goal).LocalInferenceOnly
+            && link.CanResume(goal, DateTimeOffset.UtcNow)
+            && (await store.GetLatestForConversationAsync(goal.PartitionKey, goal.ConversationId, ct).ConfigureAwait(false))?.Id == goal.Id;
+    }
+
+    private async Task<bool> RequiresLocalInferenceAsync(SelfImprovementItem item, CancellationToken ct)
+    {
+        if (!item.DetailsSourceRecorded && !item.HasUnambiguousLegacySource) return true;
+        var id = item.DetailsSourceRecorded ? item.DetailsConversationId : item.ConversationId;
+        return id is not null && (await ((SwarmCore.Abstractions.LlmRouting.ITaskInferenceDestinationPolicy)sessions)
+            .RequiresLocalInferenceAsync(id, ct).ConfigureAwait(false) || (await sessions.ReadBudgetAsync(id, ct).ConfigureAwait(false)).LimitUsd.HasValue);
+    }
 
     public async Task<SelfImprovementCycleResult> RunAsync(SelfImprovementItem item, SelfImprovementCycleContext context, CancellationToken ct)
     {
         if (!await CanRunAsync(item, ct).ConfigureAwait(false))
-            return SelfImprovementCycleResult.Cancelled("The original goal changed or is paused; no repair was started.");
+            return SelfImprovementCycleResult.Cancelled("The source task or goal no longer allows automatic repair.");
+        var sourceTask = item.DetailsSourceRecorded ? item.DetailsConversationId : item.ConversationId;
+        using var sourceBudgetLease = sourceTask is null ? null : await sessions.OpenUnmeteredAsync(sourceTask, ct).ConfigureAwait(false);
         var settings = context.Options;
         var checks = settings.Checks.Count > 0 ? settings.Checks : SelfImprovementChecks.Discover(context.RepositoryRoot);
         if (checks.Count == 0)
@@ -79,6 +97,8 @@ public sealed class SwarmCodeSelfImprovementCycleHost(
                 try
                 {
                     using var stop = ct.Register(runner.Cancel);
+                    if (!await CanRunAsync(item, ct).ConfigureAwait(false))
+                        return SelfImprovementCycleResult.Cancelled("The source task or goal no longer allows automatic repair.");
                     if (!runner.TrySend(SelfImprovementPrompts.Cycle(item, checks), lane, prefs.Mode, prefs.HandOffOnRefusal, model,
                             origin: TurnOrigin.SelfImprovement(item.Id, settings.AllowNativeLanes)))
                         throw new InvalidOperationException("The cycle's session could not start its turn.");

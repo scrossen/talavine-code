@@ -41,7 +41,8 @@ public sealed class StarInvitationTests : TempDirTest
         string? checkpointRoot = null, bool registerJobStore = true)
     {
         var catalog = new WorkspaceSessionCatalog(Paths);
-        var session = await catalog.CreateAsync(Tmp, parentSessionId: child ? "parent-session" : null).WaitAsync(Limit);
+        var parent = child ? await catalog.CreateAsync(Tmp).WaitAsync(Limit) : null;
+        var session = await catalog.CreateAsync(checkpointRoot ?? Tmp, parentSessionId: parent?.Id).WaitAsync(Limit);
         // Independently exercise child identity and temporary state instead of relying on the child default.
         await catalog.SetTemporaryAsync(session.Id, temporary).WaitAsync(Limit);
         var preferences = new AppPreferencesStore(Paths);

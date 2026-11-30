@@ -62,7 +62,7 @@ internal sealed class MissionCriterionVerifier(ILlmRouter router, IContinualAcce
                         MaxTokens = 2000, Temperature = 0, Interactivity = LlmInteractivity.Background,
                         OverrideProvider = request.RequireExactRoute ? request.Provider : null,
                         OverrideModel = request.RequireExactRoute ? request.Model : null,
-                        OverrideProvenance = request.RequireExactRoute ? LlmOverrideProvenance.Policy : LlmOverrideProvenance.Unspecified,
+                        OverrideProvenance = request.RequireExactRoute ? request.ExactRouteProvenance : LlmOverrideProvenance.Unspecified,
                         DisableFallback = request.RequireExactRoute,
                     };
                     var function = routeAuthority?.IndependentAuditFunctionType ?? FunctionTypes.AgentChat;

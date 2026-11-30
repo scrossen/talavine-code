@@ -16,6 +16,9 @@ public sealed record CodingWorkspace
     /// <summary>Absolute repository directory. Must exist when a turn starts.</summary>
     public required string RepositoryRoot { get; init; }
 
+    /// <summary>The recorded identity of an explicitly selected task worktree, when this host supports it.</summary>
+    public Agents.TaskWorktreeBinding? TaskWorktree { get; init; }
+
     /// <summary>Lane this workspace prefers when a request names none. Null uses the lane source's default.</summary>
     public string? LaneName { get; init; }
 

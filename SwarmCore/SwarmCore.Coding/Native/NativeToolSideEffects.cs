@@ -59,9 +59,13 @@ internal static class NativeToolSideEffects
 
     public static ToolSideEffect? Gemini(string name) => name switch
     {
-        "write_file" or "replace" => ToolSideEffect.WritesLocal,
-        "read_file" or "read_many_files" or "list_directory" or "glob" or "search_file_content" => ToolSideEffect.ReadOnly,
-        "run_shell_command" => ToolSideEffect.Exec,
+        "write_file" or "replace"
+            or "write_to_file" or "replace_file_content" or "multi_replace_file_content" or "sed_file" or "notebook_edit"
+            => ToolSideEffect.WritesLocal,
+        "read_file" or "read_many_files" or "list_directory" or "glob" or "search_file_content"
+            or "view_file" or "list_dir" or "find_by_name" or "grep_search" or "search_web" or "read_url_content"
+            => ToolSideEffect.ReadOnly,
+        "run_shell_command" or "run_command" => ToolSideEffect.Exec,
         _ => null,
     };
 }

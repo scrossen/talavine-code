@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Coding.SelfImprovement;
 using SwarmCore.Coding.Tools;
+using SwarmCore.Coding.Agents;
 
 namespace SwarmCode.Hosting.Improvement;
 
@@ -31,6 +32,7 @@ public static class SwarmCodeSelfImprovement
             provider.GetService<ILogger<GoalSelfImprovementCoordinator>>(),
             () => provider.GetRequiredService<AppPreferencesStore>().Current.SelfImprovementPaused,
             provider.GetRequiredService<GoalRepairActivationFeedback>()));
+        services.TryAddSingleton<SwarmCore.Coding.Goals.ICodingGoalBlockerObserver>(provider => provider.GetRequiredService<GoalSelfImprovementCoordinator>());
         return services;
     }
 
@@ -91,6 +93,19 @@ public sealed record TurnDiagnostic(TurnDiagnosticKind Kind, string Message, str
 /// </summary>
 public static class SelfImprovementCapture
 {
+    public static async Task HandoffBlockedAsync(IServiceProvider services, AgentRecord record)
+    {
+        if (record.Handoff is not { State: AgentHandoffState.NeedsAttention, Attempts: > 0 } receipt
+            || record.Independent || services.GetService<SelfImprovementReporter>() is not { } reporter) return;
+        var blocker = new CodingBlocker(CodingBlockerKind.HandoffExhausted, "agent.report-delivery", receipt.Id,
+            DateTimeOffset.UtcNow, []);
+        var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            "handoff-blocker\n" + record.ParentId + "\n" + receipt.Id))).ToLowerInvariant();
+        await reporter.ReportAsync(new(SelfImprovementKind.Defect, "Agent report delivery exhausted its retries",
+            "Inspect and reproduce the generic report-delivery contract with synthetic agents. The report remains saved in the originating conversation. "
+            + "Do not resend it, reset its receipt, or start a new goal. Unconfirmed outcomes remain held for inspection.",
+            fingerprint, "agent-handoff-blocker", record.ParentId, Blocker: blocker)).ConfigureAwait(false);
+    }
     public const string TurnErrorSource = "turn-error";
     public const string ToolErrorSource = "tool-error";
     public const string DeclineSource = "decline";
@@ -98,36 +113,40 @@ public static class SelfImprovementCapture
     public const string UnhandledExceptionSource = "unhandled-exception";
 
     /// <summary>Record a recovery defect while the turn is still running; no commands, outputs or credentials are copied.</summary>
-    public static async Task ToolRecoveryAsync(IServiceProvider services, string conversationId, string toolName, TurnOrigin? origin)
+    public static async Task ToolRecoveryAsync(IServiceProvider services, string conversationId, string toolName, TurnOrigin? origin, CodingBlocker? blocker = null)
     {
-        if (origin?.IsSelfImprovement == true || services.GetService<SelfImprovementReporter>() is not { } reporter) return;
+        if (SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required) return;
+        if (blocker?.Repairable != true || origin?.IsSelfImprovement == true || services.GetService<SelfImprovementReporter>() is not { } reporter) return;
         await reporter.ReportAsync(new SelfImprovementReport(SelfImprovementKind.Defect,
             $"Tool recovery exhausted: {toolName}",
             $"The coding harness observed repeated failures from {toolName} and blocked further retries. " +
             "Inspect the tool schema, validation feedback and recovery/handoff contract. Reproduce with synthetic inputs before changing code. " +
             "This reports a failure to recover, not proof that the requested external operation is defective. The originating conversation retains the tool receipts.",
             SelfImprovementFingerprint.Compute(SelfImprovementKind.Defect, "tool-recovery", toolName),
-            ToolErrorSource, conversationId)).ConfigureAwait(false);
+            ToolErrorSource, conversationId, Blocker: blocker)).ConfigureAwait(false);
     }
 
-    public static void AfterTurn(IServiceProvider services, string conversationId, IReadOnlyList<TurnDiagnostic> diagnostics, TurnOrigin? origin, string? userMessage)
+    public static void AfterTurn(IServiceProvider services, string conversationId, IReadOnlyList<TurnDiagnostic> diagnostics, TurnOrigin? origin, string? userMessage,
+        Guid? exactGoalId = null)
     {
-        if (origin?.IsSelfImprovement == true) return;
+        if (SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required || origin?.IsSelfImprovement == true) return;
         if (services.GetService<SelfImprovementReporter>() is not { } reporter) return;
         var logger = services.GetService<ILoggerFactory>()?.CreateLogger("SwarmCode.SelfImprovement");
         _ = Task.Run(async () =>
         {
             try
             {
-                if (services.GetService<GoalSelfImprovementCoordinator>() is { } goals
+                if (exactGoalId is { } originatingGoal && services.GetService<GoalSelfImprovementCoordinator>() is { } goals
                     && services.GetService<SwarmCore.Coding.Goals.ICodingGoalStore>() is { } store
-                    && await store.GetLatestForConversationAsync(SwarmCore.Coding.Goals.CodingGoalOrchestrator.Partition,
-                        conversationId).ConfigureAwait(false) is { } goal)
+                    && await store.GetAsync(originatingGoal).ConfigureAwait(false) is { } goal && goal.ConversationId == conversationId)
                     await goals.ObserveAsync(goal).ConfigureAwait(false);
             }
             catch (Exception ex) { logger?.LogDebug(ex, "Could not link goal recovery for {Conversation}.", conversationId); }
+            // Explicit goals use canonical receipts and the exact goal observer; never file a second generic repair.
+            if (exactGoalId is not null) return;
             foreach (var diagnostic in diagnostics)
             {
+                if (CodingBlockerPolicy.Hold(diagnostic.Message) is not null) continue;
                 try
                 {
                     switch (diagnostic.Kind)

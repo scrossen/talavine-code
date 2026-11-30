@@ -422,6 +422,8 @@ public class SelfImprovementHostingTests : TempDirTest
         {
             yield return new CodingLaneSelected("t", Lane, 1);
             for (var i = 0; i < 2; i++)
+                yield return new ToolCallCompleted("t", "failure" + i, "shell.exec", "invalid contract", true, TimeSpan.Zero);
+            for (var i = 0; i < 2; i++)
                 yield return new ToolCallCompleted("t", "r" + i, "shell.exec",
                     SwarmCore.Coding.Routing.RepeatedToolCallGuard.RecoveryMarker + ": repeated failure", true, TimeSpan.Zero);
             reached.TrySetResult();

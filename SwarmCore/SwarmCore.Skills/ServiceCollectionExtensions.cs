@@ -200,7 +200,7 @@ public static class ServiceCollectionExtensions
 /// <summary>
 /// Hosted service that discovers and registers skills on startup.
 /// </summary>
-internal class SkillDiscoveryHostedService : IHostedService
+internal class SkillDiscoveryHostedService : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     private readonly ISkillRegistry _registry;
     private readonly IEnumerable<ISkill> _skills;
@@ -274,7 +274,7 @@ internal class SkillDiscoveryHostedService : IHostedService
 /// <summary>
 /// Hosted service that discovers and registers file-based skills from SKILL.md files on startup.
 /// </summary>
-internal class FileBasedSkillDiscoveryService : IHostedService
+internal class FileBasedSkillDiscoveryService : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     private readonly ISkillLoader _loader;
     private readonly ISkillRegistry _registry;

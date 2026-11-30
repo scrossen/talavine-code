@@ -43,8 +43,11 @@ public sealed class ContextInjectorRegistry : IContextInjectorRegistry
             try
             {
                 var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                List<ContextSourceView>? staged = request.ObserveSource is null ? null : [];
+                var contribution = staged is null ? request : request with
+                { ObserveSource = source => { if (staged.Count < 128) staged.Add(source); } };
                 var buildTask = Task.Run(
-                    () => injector.BuildAsync(request, timeoutCts.Token),
+                    () => injector.BuildAsync(contribution, timeoutCts.Token),
                     timeoutCts.Token);
 
                 string? block;
@@ -73,6 +76,11 @@ public sealed class ContextInjectorRegistry : IContextInjectorRegistry
                 {
                     if (sb.Length > 0) sb.Append("\n\n");
                     sb.Append(block);
+                    if (request.ObserveSource is { } observe)
+                    {
+                        observe(new("Injector", null, ContextAttemptObservation.SafeIdentifier(name), "Included", block.Length));
+                        foreach (var row in staged!) observe(row);
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

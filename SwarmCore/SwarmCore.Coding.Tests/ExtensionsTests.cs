@@ -6,6 +6,8 @@ using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Agent.ToolUseEngine;
 using SwarmCore.Coding.Extensions;
+using SwarmCore.Testing;
+using Talavine.TestSupport;
 
 namespace SwarmCore.Coding.Tests;
 
@@ -86,15 +88,15 @@ public sealed class CustomCommandTests : IDisposable
 
 public sealed class CodingSkillTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "swarmcore-skills-" + Guid.NewGuid().ToString("N"));
-    private string Repo => Path.Combine(_root, "repo");
-    private string User => Path.Combine(_root, "user");
+    private readonly TestTempDirectory _root = TestTempDirectory.Create("coding-skills");
+    private string Repo => _root.Combine("repo");
+    private string User => _root.Combine("user");
 
-    public void Dispose() { try { Directory.Delete(_root, true); } catch { } }
+    public void Dispose() => _root.Dispose();
 
     private void Skill(string folder, string name, string description, string body = "Do the thing.")
     {
-        var dir = Path.Combine(_root, folder);
+        var dir = _root.Combine(folder);
         Directory.CreateDirectory(dir);
         File.WriteAllText(Path.Combine(dir, "SKILL.md"), $"---\nname: {name}\ndescription: {description}\n---\n{body}");
     }
@@ -105,16 +107,30 @@ public sealed class CodingSkillTests : IDisposable
         Skill("user/skills/release", "release", "Cut a release (mine)");
         Skill("repo/.swarmcode/skills/release", "release", "Cut a release (repo)");
         Skill("repo/.swarmcode/skills/db", "db-migrate", "Write a migration");
+        Skill("repo/.claude/skills/db", "db-migrate", "Claude database migration");
         Skill("repo/.claude/skills/pdf", "pdf", "Fill PDF forms");
+        Skill("repo/.agents/skills/release", "RELEASE", "Standard release");
+        Skill("repo/.agents/skills/db", "DB-MIGRATE", "Standard database migration");
+        Skill("repo/.agents/skills/pdf", "PDF", "Standard PDF forms");
+        Skill("repo/.agents/skills/review", "review", "Review a change");
+        Skill("repo/.agents/skills/duplicate", "review", "Review a change first");
+        Skill("repo/.agents/skills/group/deep", "deep", "Too deeply nested");
+        Skill("repo/nested/.agents/skills/private", "private", "Nested workspace skill");
+        Skill("repo/.agents/skills/nodesc", "nodesc", "");
         Directory.CreateDirectory(Path.Combine(Repo, ".claude", "skills", "nofile"));
         Skill("repo/.claude/skills/nodesc", "nodesc", "");
 
         var skills = CodingSkillCatalog.Discover(Repo, User);
 
-        Assert.Equal(["release", "db-migrate", "pdf"], skills.Select(s => s.Name));
+        Assert.Equal(["release", "db-migrate", "pdf", "review"], skills.Select(s => s.Name));
         Assert.Equal("Cut a release (mine)", skills[0].Description);
         Assert.Equal(ExtensionSource.User, skills[0].Source);
+        Assert.Equal(ExtensionSource.Repository, skills[1].Source);
         Assert.Equal(ExtensionSource.RepositoryClaude, skills[2].Source);
+        Assert.Equal(ExtensionSource.RepositoryAgents, skills[3].Source);
+        Assert.True(skills[3].Source.IsRepository());
+        Assert.Equal("Review a change first", skills[3].Description);
+        Assert.Equal("private", Assert.Single(CodingSkillCatalog.Discover(Path.Combine(Repo, "nested"), null)).Name);
     }
 
     [Fact]
@@ -174,6 +190,63 @@ public sealed class CodingSkillTests : IDisposable
         Skill("repo/.claude/skills/pdf", "pdf", "Fill PDF forms");
         var text = await injector.BuildAsync(new ContextInjectionRequest("c", "hi", Guid.Empty) { WorkspaceRoot = Repo });
         Assert.Contains("- pdf (repository (.claude)): Fill PDF forms", text);
+    }
+
+    [Fact]
+    public async Task StandardSkill_IsIndexedAndReadAgainAfterEditAndDeletion()
+    {
+        const string folder = "repo/.agents/skills/review";
+        var injector = new CodingSkillsInjector(Options.Create(new CodingOptions()));
+        var request = new ContextInjectionRequest("c", "review a change", Guid.Empty) { WorkspaceRoot = Repo };
+        var tool = CodingSkillTools.CreateRead(() => Repo, () => null);
+        var input = new SkillsReadInput { Name = "review" };
+        Assert.Null(await injector.BuildAsync(request));
+
+        Skill(folder, "review", "Review a change", "Read checklist.md.");
+        File.WriteAllText(_root.Combine(folder, "checklist.md"), "Review the diff.");
+        Assert.Contains("- review (repository (.agents)): Review a change", await injector.BuildAsync(request));
+        var original = Assert.IsType<SkillsReadOutput>(await tool.Invoke(input, default));
+        Assert.True(original.Found);
+        Assert.Equal("repository (.agents)", original.Source);
+        Assert.Equal(".agents/skills/review", original.Path);
+        Assert.Equal(["checklist.md"], original.Files);
+        Assert.Contains("Read checklist.md.", original.Content);
+
+        Skill(folder, "review", "Review an edited change", "Inspect the tests.");
+        Assert.Contains("Review an edited change", await injector.BuildAsync(request));
+        var edited = Assert.IsType<SkillsReadOutput>(await tool.Invoke(input, default));
+        Assert.Contains("Inspect the tests.", edited.Content);
+
+        var previousCatalog = CodingSkillCatalog.Discover(Repo, null);
+        File.Delete(_root.Combine(folder, "SKILL.md"));
+        Assert.Null(CodingSkillCatalog.Read(previousCatalog, "review"));
+        Assert.Null(await injector.BuildAsync(request));
+        Assert.False(Assert.IsType<SkillsReadOutput>(await tool.Invoke(input, default)).Found);
+    }
+
+    [SymbolicLinkFact]
+    public void StandardSkills_SkipLinkedRootsManifestsAndSupportingPaths()
+    {
+        Skill("outside/skills/external", "external", "Outside the workspace");
+        Directory.CreateDirectory(Repo);
+        var agents = Path.Combine(Repo, ".agents");
+        Directory.CreateSymbolicLink(agents, _root.Combine("outside"));
+        Assert.Empty(CodingSkillCatalog.Discover(Repo, null));
+        Directory.Delete(agents);
+
+        Skill("repo/.agents/skills/local", "local", "Inside the workspace");
+        var skillsRoot = Path.Combine(agents, "skills");
+        var local = Path.Combine(skillsRoot, "local");
+        var external = _root.Combine("outside", "skills", "external");
+        Directory.CreateSymbolicLink(Path.Combine(skillsRoot, "linked-folder"), external);
+        Directory.CreateDirectory(Path.Combine(skillsRoot, "linked-manifest"));
+        File.CreateSymbolicLink(Path.Combine(skillsRoot, "linked-manifest", "SKILL.md"), Path.Combine(external, "SKILL.md"));
+        Directory.CreateSymbolicLink(Path.Combine(local, "linked-files"), external);
+        File.CreateSymbolicLink(Path.Combine(local, "linked.md"), Path.Combine(external, "SKILL.md"));
+
+        var discovered = CodingSkillCatalog.Discover(Repo, null);
+        Assert.Equal("local", Assert.Single(discovered).Name);
+        Assert.Empty(CodingSkillCatalog.Read(discovered, "local")!.Files);
     }
 }
 

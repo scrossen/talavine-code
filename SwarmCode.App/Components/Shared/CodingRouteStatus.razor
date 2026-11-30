@@ -1,0 +1,297 @@
+@using System.Globalization
+@using SwarmCore.Agent.Runtime
+@implements IDisposable
+
+@{
+    var currentSwitch = RouteSwitches.LastOrDefault(receipt => receipt.TurnId == LatestRouteSwitchTurnId);
+    var switchHistory = RouteSwitches.Where(receipt => receipt != currentSwitch).ToArray();
+    var fallbackRoute = Status.Fallback.Lane;
+    var earlierRoute = Status.Fallback.EarlierRoute;
+    var technicalRoutes = new (string Label, string? Lane, string? Provider, string? Model)[]
+    {
+        ("Starting model", Status.StartingLane?.Name, Status.StartingLane?.Provider, Status.StartingModel),
+        ("Selected route", Status.SelectedRoute?.Lane, Status.SelectedRoute?.Provider, Status.SelectedRoute?.Model),
+        ("Fallback", fallbackRoute?.Name, fallbackRoute?.Provider, fallbackRoute?.Model),
+        ("First fallback candidate", earlierRoute?.Name, earlierRoute?.Provider, earlierRoute?.Model),
+        ("Switch target", currentSwitch?.LaneName, currentSwitch?.Provider, currentSwitch?.Model),
+        ("Provider-reported route", Status.ReportedRoute?.Lane, Status.ReportedRoute?.Provider, Status.ReportedRoute?.Model),
+    }.Where(route => route.Model is not null && DisplayProvider(route.Lane, route.Provider) != route.Provider).ToArray();
+}
+<details class="sess-route-status">
+    <summary>
+        <span>Abliterated fallback · <strong>@FallbackLabel</strong></span>
+        @if (Status.SelectedRoute is { } route)
+        {
+            <span class="sess-route-status__selected">@(Status.IsRunning ? "Selected route" : route.Provider is null ? "Saved route" : "Last selected route") · @DisplayRoute(route.Lane, route.Provider, route.Model)</span>
+        }
+        @if (LocalInferenceOnly)
+        {
+            <span class="sess-route-status__selected">Local inference only · On</span>
+        }
+        @if (SubmittingRouteSwitch)
+        {
+            <span class="sess-route-status__selected" role="status">Requesting switch…</span>
+        }
+        else if (currentSwitch is not null)
+        {
+            <span class="sess-route-status__selected" role="status">@SwitchLabel(currentSwitch.Status)</span>
+        }
+    </summary>
+    <div class="sess-route-status__body">
+        @if (Status.StartingModel is { Length: > 0 } model)
+        {
+            <p><strong>@(ManualStart ? "Starts with your choice" : "Starting model")</strong> · @DisplayRoute(Status.StartingLane?.Name, Status.StartingLane?.Provider, model)</p>
+        }
+        @if (Status.IsRunning && Status.SelectedRoute is null)
+        {
+            <p>Route selection pending.</p>
+        }
+        <p>@Status.Fallback.Explanation</p>
+        @if (Status.Fallback is { Lane: { } fallbackLane } fallback)
+        {
+            @if (fallback.EarlierRoute is { } earlier)
+            {
+                <p><strong>Configured order starts with</strong> · @DisplayRoute(earlier.Name, earlier.Provider, earlier.Model)</p>
+                <p>Earlier attempts may use up the lane limit.</p>
+            }
+            <p><strong>Fallback inference</strong> · @RouteLocation(fallbackLane.ModelLocation)</p>
+            @if (LocalInferenceOnly && !HasLocalProof(fallbackLane))
+            {
+                <p>The fallback is held without verified local inference.</p>
+            }
+            <p><strong>Classification</strong> · @fallback.ClassificationEvidence</p>
+            @if (!string.IsNullOrWhiteSpace(fallback.ArtifactDigest))
+            {
+                <p><strong>Artifact</strong> · <code>@fallback.ArtifactDigest</code></p>
+            }
+            @if (fallback.InventoryCheckedAt is { } checkedAt)
+            {
+                <p><strong>Inventory checked</strong> · <time datetime="@checkedAt.ToString("O")">@checkedAt.LocalDateTime.ToString("g")</time></p>
+            }
+        }
+        @if (Status.SelectedRoute is { } selected)
+        {
+            <p><strong>Selected route inference</strong> · @RouteLocation(selected.Location)</p>
+        }
+        @if (currentSwitch is not null)
+        {
+            <p><strong>@SwitchLabel(currentSwitch.Status)</strong> · @DisplayRoute(currentSwitch.LaneName, currentSwitch.Provider, currentSwitch.Model)</p>
+            @if (!string.IsNullOrWhiteSpace(currentSwitch.Reason))
+            {
+                <p>@currentSwitch.Reason</p>
+            }
+        }
+        @if (switchHistory.Length > 0)
+        {
+            <details>
+                <summary>Switch history</summary>
+                <ol aria-label="Switch history">
+                    @foreach (var receipt in switchHistory)
+                    {
+                        <li>@SwitchLabel(receipt.Status) · @RouteName(receipt.Provider, receipt.Model) @receipt.Reason</li>
+                    }
+                </ol>
+            </details>
+        }
+        @if (Status.ReportedRoute is { } reported)
+        {
+            <p><strong>Last provider-reported model</strong> · @DisplayRoute(reported.Lane, reported.Provider, reported.Model)</p>
+            <p><strong>Reported route inference</strong> · @RouteLocation(reported.Location)</p>
+        }
+        @if (Status.HasRun)
+        {
+            <p><strong>Reported cost</strong> · @(Status.ReportedCostUsd is { } cost ? cost.ToString("0.############################", CultureInfo.InvariantCulture) + " USD" : "Unknown")</p>
+        }
+        @if (Status.RouteHistory.Count > 1)
+        {
+            <details>
+                <summary>Recent route selections</summary>
+                <ol aria-label="Recent route selections">
+                    @foreach (var previous in Status.RouteHistory)
+                    {
+                        <li>@RouteName(previous.Provider, previous.Model) · @RouteLocation(previous.Location)</li>
+                    }
+                </ol>
+            </details>
+        }
+        @if (technicalRoutes.Length > 0)
+        {
+            <details>
+                <summary>Route identifiers</summary>
+                @foreach (var technicalRoute in technicalRoutes)
+                {
+                    <p><strong>@technicalRoute.Label</strong> · <code>@RouteName(technicalRoute.Provider, technicalRoute.Model!)</code></p>
+                }
+            </details>
+        }
+        @if (_destination is { } destination && SessionCatalog is not null)
+        {
+            <label class="sc-toggle">
+                <input type="checkbox" aria-describedby="local-inference-hint" disabled="@DestinationDisabled"
+                       @bind:get="destination.LocalInferenceOnly" @bind:set="SaveLocalInferenceOnlyAsync" />
+                <span class="sc-toggle__track" aria-hidden="true"></span><span>Local inference only</span>
+            </label>
+            <p id="local-inference-hint" class="sc-muted">
+                @(destination.LocalInferenceOnly
+                    ? "New deliveries need a verified model on this device or a private-network inference server. Cloud, CLI, and unknown routes are held."
+                    : "Turn on to require a verified local model for this task and its delegated tasks.")
+                A local CLI can still use a cloud model.
+            </p>
+            @if (destination.InheritedLocalInferenceOnly)
+            {
+                <p>Inherited from the parent task.</p>
+            }
+            @if (ComparisonInProgress)
+            {
+                <p>Change this setting after the model comparison finishes.</p>
+            }
+            @if (_savingDestination && BeginDestinationSave is null)
+            {
+                <p role="status">Saving inference setting…</p>
+            }
+            @if (_destinationError is { } error)
+            {
+                <p role="alert">@error</p>
+            }
+        }
+        <div class="sess-route-status__actions">
+            @if (OnChooseModel.HasDelegate)
+            {
+                <button type="button" class="sc-btn sc-btn--sm" @onclick="OnChooseModel">Model choices</button>
+            }
+            <a href="/settings?open=local-models">Local model settings</a>
+            <a href="/settings?open=fallback">Handoff settings</a>
+        </div>
+    </div>
+</details>
+
+@code {
+    [Parameter, EditorRequired] public CodingRouteStatusSnapshot Status { get; set; } = null!;
+    [Parameter] public bool ManualStart { get; set; }
+    [Parameter] public EventCallback OnChooseModel { get; set; }
+    [Parameter] public WorkspaceSessionInfo? TaskSession { get; set; }
+    [Parameter] public WorkspaceSessionCatalog? SessionCatalog { get; set; }
+    [Parameter] public Func<string, Action<bool>?>? BeginDestinationSave { get; set; }
+    [Parameter] public bool ComparisonInProgress { get; set; }
+    [Parameter] public IReadOnlyList<RouteSwitchReceipt> RouteSwitches { get; set; } = [];
+    [Parameter] public string? LatestRouteSwitchTurnId { get; set; }
+    [Parameter] public bool SubmittingRouteSwitch { get; set; }
+
+    private WorkspaceSessionInfo? _destination;
+    private bool _savingDestination;
+    private bool _destinationUnavailable;
+    private string? _destinationError;
+    private int _destinationGeneration;
+    private bool LocalInferenceOnly => _destination is { LocalInferenceOnly: true } && !_destinationUnavailable;
+
+    private bool DestinationDisabled => Status.IsRunning || ComparisonInProgress || _savingDestination || _destinationUnavailable
+        || _destination is { InheritedLocalInferenceOnly: true };
+
+    protected override void OnParametersSet()
+    {
+        if (TaskSession?.Id != _destination?.Id)
+        {
+            _destinationGeneration++;
+            _destination = TaskSession;
+            _savingDestination = false;
+            _destinationUnavailable = false;
+            _destinationError = null;
+        }
+        else if (TaskSession is { } latest && _destination is { } current && latest.DestinationRevision > current.DestinationRevision)
+        {
+            _destination = latest;
+            _destinationUnavailable = false;
+        }
+    }
+
+    private async Task SaveLocalInferenceOnlyAsync(bool required)
+    {
+        if (DestinationDisabled || _destination is not { } current || SessionCatalog is not { } catalog
+            || current.LocalInferenceOnly == required) return;
+
+        var finishSave = BeginDestinationSave?.Invoke(current.Id);
+        if (BeginDestinationSave is not null && finishSave is null) return;
+
+        _savingDestination = true;
+        _destinationError = null;
+        var generation = _destinationGeneration;
+        var confirmed = false;
+        try
+        {
+            var (latest, error) = await Task.Run(async () =>
+            {
+                string? saveError = null;
+                try { await catalog.SetLocalInferenceOnlyAsync(current.Id, required, current.DestinationRevision); }
+                catch (InvalidOperationException ex) { saveError = ex.Message; }
+                catch (Exception) { saveError = "The inference setting could not be saved. Try again."; }
+
+                try { return (await catalog.GetAsync(current.Id), saveError); }
+                catch (Exception)
+                {
+                    return (null, (saveError is null ? "" : saveError + " ") +
+                        "The saved inference setting could not be confirmed. Reopen this task to check it.");
+                }
+            });
+            confirmed = latest is not null;
+            if (generation != _destinationGeneration || _destination is not { } displayed || displayed.Id != current.Id) return;
+
+            _savingDestination = false;
+            _destinationUnavailable = latest is null;
+            _destinationError = error ?? (latest is null ? "This task's inference setting is unavailable." : null);
+            if (latest is not null && latest.DestinationRevision >= displayed.DestinationRevision)
+                _destination = latest;
+        }
+        finally { finishSave?.Invoke(confirmed); }
+    }
+
+    public void Dispose() => _destinationGeneration++;
+
+    private static bool HasLocalProof(CodingLane lane)
+        => !lane.IsNative && lane.LocalInferenceRoute?.Matches(lane.Provider, lane.Model) == true;
+
+    private static string SwitchLabel(RouteSwitchStatus status) => status switch
+    {
+        RouteSwitchStatus.Queued => "Switch queued",
+        RouteSwitchStatus.Applying => "Switching",
+        RouteSwitchStatus.Applied => "Switch confirmed",
+        RouteSwitchStatus.Held => "Switch held",
+        RouteSwitchStatus.Superseded => "Switch superseded",
+        RouteSwitchStatus.Cancelled => "Switch cancelled",
+        RouteSwitchStatus.Interrupted => "Switch interrupted",
+        _ => "Switch status unknown",
+    };
+
+    private string FallbackLabel => Status.Fallback.State switch
+    {
+        CodingRefusalFallbackState.Configured when Status.Fallback.Lane is { } lane => DisplayRoute(lane.Name, lane.Provider, lane.Model),
+        CodingRefusalFallbackState.Off => "Off",
+        CodingRefusalFallbackState.NotPreferred => "Preference off",
+        CodingRefusalFallbackState.NotConfigured => "Not configured",
+        CodingRefusalFallbackState.Unavailable => "Unavailable",
+        _ => "Not checked",
+    };
+
+    private static string RouteName(string? provider, string model) => provider is null ? model : $"{provider} / {model}";
+
+    private string DisplayRoute(string? lane, string? provider, string model) => RouteName(DisplayProvider(lane, provider), model);
+
+    private string? DisplayProvider(string? lane, string? provider)
+    {
+        if (provider is null) return null;
+        var matches = Status.DisplayNames.Where(name => string.Equals(name.ProviderId, provider, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(name.Label));
+        var exactLabels = matches.Where(name => string.Equals(name.LaneName, lane, StringComparison.OrdinalIgnoreCase))
+            .Select(name => name.Label).Distinct(StringComparer.Ordinal).Take(2).ToArray();
+        if (exactLabels.Length > 0) return exactLabels.Length == 1 ? exactLabels[0] : provider;
+        var labels = matches.Select(name => name.Label).Distinct(StringComparer.Ordinal).Take(2).ToArray();
+        return labels.Length == 1 ? labels[0] : provider;
+    }
+
+    private static string RouteLocation(CodingModelLocation location) => location switch
+    {
+        CodingModelLocation.ThisDevice => "This device",
+        CodingModelLocation.RemoteServer => "Remote server",
+        CodingModelLocation.Cloud => "Cloud",
+        _ => "Unknown",
+    };
+}

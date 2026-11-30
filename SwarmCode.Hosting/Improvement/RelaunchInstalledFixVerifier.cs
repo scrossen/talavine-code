@@ -111,7 +111,8 @@ public sealed class RelaunchInstalledFixVerifier(SwarmCodeDataPaths paths) : ISe
             if (!await MatchesFileAsync(process, root, hashes, ct).ConfigureAwait(false)) return false;
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies().Where(a => !a.IsDynamic
                 && (a.GetName().Name?.StartsWith("SwarmCode", StringComparison.Ordinal) == true
-                    || a.GetName().Name?.StartsWith("SwarmCore", StringComparison.Ordinal) == true)))
+                    || a.GetName().Name?.StartsWith("SwarmCore", StringComparison.Ordinal) == true
+                    || a.GetName().Name?.StartsWith("Talavine.Goals", StringComparison.Ordinal) == true)))
                 if (!await MatchesLoadedAsync(assembly, root, hashes, ct).ConfigureAwait(false)) return false;
             var actual = InstalledArtifactSnapshot.Capture(root);
             return actual.Count == hashes.Count && actual.All(pair => hashes.TryGetValue(pair.Key, out var expected)

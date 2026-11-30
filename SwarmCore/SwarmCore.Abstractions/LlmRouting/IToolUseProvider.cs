@@ -1,5 +1,12 @@
 namespace SwarmCore.Abstractions.LlmRouting;
 
+/// <summary>Adapter can send a single inert text request for this operational model without enabling server tools.</summary>
+public interface IInertTextTransport
+{
+    bool SupportsInertText(string model);
+}
+
+
 /// <summary>
 /// Provider-specific translator that speaks native tool-use (Anthropic tool_use,
 /// OpenAI tool_calls, Ollama native chat) against a single underlying API.

@@ -18,7 +18,10 @@ public enum SubscriptionCliProcessOperation
     Inference,
     LoginStatus,
     ModelDiscovery,
-    ExecutableReadiness
+    ExecutableReadiness,
+    AccountMetadata,
+    ImageJob,
+    AccountEnrollment
 }
 
 public enum SubscriptionCliProcessPriority
@@ -87,6 +90,9 @@ public sealed record SubscriptionCliProcessRequest(
     /// <summary>Runtime-only final physical launch validation; never a model argument or persisted credential.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Action<ProcessStartInfo>? ValidateFinalLaunch { get; init; }
+    /// <summary>Closed host protocol, never an argument supplied by a model or deserialized request.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal SubscriptionCliImageHostProtocol? ImageHostProtocol { get; init; }
 }
 
 public sealed record SubscriptionCliProcessResult(
@@ -294,6 +300,8 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        SubscriptionCliImageHostProtocol.RequireRequest(request);
+        request.ImageHostProtocol?.ClaimProcessLaunch();
         var serialized = _requiresSerialization();
         ChildProcessExecutionLease? executionLease = null;
         if (serialized)
@@ -366,6 +374,7 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
         }
         finally
         {
+            if (request.ImageHostProtocol is { JoinAccepted: false } incomplete) incomplete.Invalidate();
             executionLease?.Dispose();
             if (serialized)
             {
@@ -442,7 +451,8 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
             throw new SubscriptionCliSafeStopException();
         }
 
-        var redirectStandardInput = request.StandardInput is not null || request.CatalogProtocol is not null;
+        SubscriptionCliImageHostProtocol.RequireRequest(request);
+        var redirectStandardInput = request.StandardInput is not null || request.CatalogProtocol is not null || request.ImageHostProtocol is not null;
         if (request.CatalogProtocol is not null && request.Operation != SubscriptionCliProcessOperation.ModelDiscovery)
             throw new InvalidOperationException("A catalog exchange requires a model-discovery operation.");
         var startInfo = SubscriptionCliProcessStartInfo.Create(
@@ -505,7 +515,9 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
         // stdout/stderr to fill its pipes while it is still consuming a large
         // prompt; starting these reads after stdin would create a classic pipe
         // deadlock. The same linked token governs every blocking I/O operation.
-        var stdoutTask = request.CatalogProtocol is { } protocol
+        var stdoutTask = request.ImageHostProtocol is { } imageProtocol
+            ? imageProtocol.RunAsync(process.StandardOutput, process.StandardInput, ioToken)
+            : request.CatalogProtocol is { } protocol
             ? SubscriptionCliModelDiscovery.ExchangeAsync(process.StandardOutput, process.StandardInput, protocol, StandardOutputCaptureLimitChars, ioToken)
             : ReadBoundedToEndAsync(
             process.StandardOutput,
@@ -520,7 +532,7 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
 
         try
         {
-            if (request.StandardInput is not null && request.CatalogProtocol is null)
+            if (request.StandardInput is not null && request.CatalogProtocol is null && request.ImageHostProtocol is null)
             {
                 await WriteStandardInputUntilChildClosesAsync(
                         process,
@@ -530,7 +542,7 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
             }
 
             var exitTask = process.WaitForExitAsync(ioToken);
-            if (request.CatalogProtocol is not null)
+            if (request.CatalogProtocol is not null || request.ImageHostProtocol is not null)
             {
                 await Task.WhenAny(stdoutTask, exitTask).ConfigureAwait(false);
                 if (stdoutTask.IsFaulted) await stdoutTask.ConfigureAwait(false);
@@ -538,6 +550,9 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
             await exitTask.ConfigureAwait(false);
             var standardOutput = await stdoutTask.ConfigureAwait(false);
             var standardError = await stderrTask.ConfigureAwait(false);
+            if (request.ImageHostProtocol is { } joinedProtocol)
+                await joinedProtocol.AcceptJoinedProcessAsync(process.ExitCode,
+                    standardOutput.WasTruncated || standardError.WasTruncated, ioToken).ConfigureAwait(false);
 
             if (standardOutput.WasTruncated || standardError.WasTruncated)
             {
@@ -557,7 +572,7 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
             return new SubscriptionCliProcessResult(
                 process.ExitCode,
                 standardOutput.Text,
-                standardError.Text)
+                SubscriptionCliImageHostProtocol.SafeStandardError(request, standardError.Text))
             {
                 StandardOutputTruncated = standardOutput.WasTruncated,
                 StandardErrorTruncated = standardError.WasTruncated
@@ -913,6 +928,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     protected virtual string CommandName => ProviderName;
     protected virtual string DefaultPathEnvironmentVariable => string.Empty;
     protected virtual IReadOnlyList<string> BuiltInModels => [];
+    protected string? LastAuthenticatedExecutablePath => Volatile.Read(ref _preferredExecutablePath);
 
     public bool SupportsModel(string model)
     {
@@ -949,6 +965,8 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             .ConfigureAwait(false);
         if (!readiness.IsHealthy)
         {
+            if (IsInLaunchDeclineBackoff())
+                throw new LlmRouteTemporarilyUnavailableException(LaunchDeclinedMessage);
             Logger.LogDebug(
                 "{Provider} subscription models are not advertised: {Reason}",
                 ProviderName,
@@ -959,16 +977,18 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         return GetAllKnownModels().Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    public async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
+    public virtual async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
     {
         if (!ExecutableOptions.Enabled) throw new InvalidOperationException("This CLI route is disabled.");
         var exchange = CatalogExchange
             ?? throw new InvalidOperationException("This CLI does not expose a machine-readable model catalog. Use its default or enter a custom model ID.");
-        var readiness = await ResolveAuthenticatedExecutableAsync(true, SubscriptionCliProcessPriority.Foreground, cancellationToken).ConfigureAwait(false);
+        var readiness = await ResolveAuthenticatedExecutableAsync(true, SubscriptionCliProcessPriority.Foreground, cancellationToken, awaitCleanup: true).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (readiness.Executable is null) throw new InvalidOperationException(readiness.Message);
         var request = new SubscriptionCliProcessRequest(readiness.Executable, exchange.Arguments, null, Path.GetTempPath(), TimeSpan.FromSeconds(12),
             ProviderName: ProviderName, Operation: SubscriptionCliProcessOperation.ModelDiscovery, Priority: SubscriptionCliProcessPriority.Foreground, CatalogProtocol: exchange.Protocol);
         var result = await _runner.RunAsync(request, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         if (result.OutputWasTruncated) throw new InvalidDataException("The CLI model catalog was incomplete.");
         var catalog = SubscriptionCliModelDiscovery.ParseCatalog(result.StandardOutput, exchange.Protocol, exchange.ModelPrefix);
         if (catalog.Models.Count == 0) throw new InvalidOperationException("The installed CLI did not return a model catalog. Update it or enter a custom model ID.");
@@ -999,10 +1019,13 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         return (readiness.Executable is not null, readiness.Message);
     }
 
-    private async Task<(string? Executable, string Message)> ResolveAuthenticatedExecutableAsync(
+    protected ISubscriptionCliProcessRunner ProcessRunner => _runner;
+
+    protected async Task<(string? Executable, string Message)> ResolveAuthenticatedExecutableAsync(
         bool allowRecent,
         SubscriptionCliProcessPriority priority,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool awaitCleanup = false)
     {
         ct.ThrowIfCancellationRequested();
         if (priority == SubscriptionCliProcessPriority.Background
@@ -1039,7 +1062,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             var localProbe = await Task.Run(ProbeSubscriptionSessionWithoutCli, ct).ConfigureAwait(false);
             if (localProbe.IsAuthenticated)
             {
-                return await ResolveLocallyAuthenticatedExecutableAsync(candidates, priority, ct)
+                return await ResolveLocallyAuthenticatedExecutableAsync(candidates, priority, ct, awaitCleanup)
                     .ConfigureAwait(false);
             }
 
@@ -1054,15 +1077,16 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             }
         }
 
-        var loginStatusArguments = SubscriptionCliLoginProbe.GetLoginStatusArguments(ProviderName);
-        if (loginStatusArguments is null || loginStatusArguments.Count == 0)
+        var hasAnyStatusCommand = candidates.Any(candidate =>
+            SubscriptionCliLoginProbe.GetLoginStatusArguments(ProviderName, candidate) is { Count: > 0 });
+        if (!hasAnyStatusCommand)
         {
-            // Some CLIs (Gemini) have no non-interactive status command; a
+            // Some CLIs (standalone Gemini) have no non-interactive status command; a
             // provider can still prove a session from on-disk auth state.
             var probe = await Task.Run(ProbeSubscriptionSessionWithoutCli, ct).ConfigureAwait(false);
             if (probe.IsAuthenticated)
             {
-                return await ResolveLocallyAuthenticatedExecutableAsync(candidates, priority, ct)
+                return await ResolveLocallyAuthenticatedExecutableAsync(candidates, priority, ct, awaitCleanup)
                     .ConfigureAwait(false);
             }
 
@@ -1074,11 +1098,18 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         var anyProbeCompleted = false;
         var anyLaunchInfrastructureBlocked = false;
         var anyLocallyAuthenticatedExecutableFailed = false;
+        var localOnlyCandidates = new List<string>();
         Stopwatch? compatibilitySweep = null;
         var readinessTimeout = TimeSpan.FromSeconds(Math.Clamp(_options.Value.TimeoutSeconds, 1, 30));
         foreach (var executable in candidates)
         {
             ct.ThrowIfCancellationRequested();
+            var loginStatusArguments = SubscriptionCliLoginProbe.GetLoginStatusArguments(ProviderName, executable);
+            if (loginStatusArguments is null || loginStatusArguments.Count == 0)
+            {
+                localOnlyCandidates.Add(executable);
+                continue;
+            }
             var remaining = readinessTimeout - (compatibilitySweep?.Elapsed ?? TimeSpan.Zero);
             if (remaining <= TimeSpan.Zero)
             {
@@ -1093,8 +1124,9 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                         loginStatusArguments,
                         priority,
                         compatibilitySweep is null ? null : remaining,
-                        ct)
+                        ct, awaitCleanup)
                     .ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
@@ -1138,7 +1170,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                                 ? await Task.Run(ProbeSubscriptionSessionWithoutCli, ct).ConfigureAwait(false)
                                 : await SubscriptionCliExecutableReadiness.RunBoundedAsync(
                                     _ => Task.FromResult(ProbeSubscriptionSessionWithoutCli()),
-                                    remaining, ct).ConfigureAwait(false);
+                                    remaining, ct, awaitCleanup).ConfigureAwait(false);
                         }
                         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                         {
@@ -1157,7 +1189,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                             var executableReadiness = await SubscriptionCliExecutableReadiness.ProbeAsync(
                                 _runner, ProviderName, [executable], GetWorkingDirectory(),
                                 remaining,
-                                priority, ct).ConfigureAwait(false);
+                                priority, ct, awaitCleanup).ConfigureAwait(false);
                             ct.ThrowIfCancellationRequested();
                             if (executableReadiness.Status == SubscriptionCliExecutableReadinessStatus.Ready)
                             {
@@ -1201,6 +1233,16 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                         "{Provider} subscription login-status candidate failed to launch",
                         ProviderName);
                     break;
+            }
+        }
+
+        if (localOnlyCandidates.Count > 0)
+        {
+            var localProbe = await Task.Run(ProbeSubscriptionSessionWithoutCli, ct).ConfigureAwait(false);
+            if (localProbe.IsAuthenticated)
+            {
+                return await ResolveLocallyAuthenticatedExecutableAsync(localOnlyCandidates, priority, ct, awaitCleanup)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -1580,7 +1622,8 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         IReadOnlyList<string> arguments,
         SubscriptionCliProcessPriority priority,
         TimeSpan? remaining,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool awaitCleanup)
     {
         Task<SubscriptionCliLoginProbeResult> Probe(CancellationToken token) =>
             SubscriptionCliLoginProbe.ProbeAsync(_runner, ProviderName, executable,
@@ -1591,18 +1634,19 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         // Preserve owning-deadline cancellation for the compatibility loop;
         // generic infrastructure failure is not equivalent to an expired slice.
         return await SubscriptionCliExecutableReadiness.RunBoundedAsync(
-            Probe, remaining.Value, ct).ConfigureAwait(false);
+            Probe, remaining.Value, ct, awaitCleanup).ConfigureAwait(false);
     }
 
     private async Task<(string? Executable, string Message)> ResolveLocallyAuthenticatedExecutableAsync(
         IReadOnlyList<string> candidates,
         SubscriptionCliProcessPriority priority,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool awaitCleanup)
     {
         var readiness = await SubscriptionCliExecutableReadiness.ProbeAsync(
             _runner, ProviderName, candidates, GetWorkingDirectory(),
             TimeSpan.FromSeconds(Math.Clamp(_options.Value.TimeoutSeconds, 1, 30)),
-            priority, ct).ConfigureAwait(false);
+            priority, ct, awaitCleanup).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         if (readiness.Status == SubscriptionCliExecutableReadinessStatus.Ready)
         {
@@ -1842,6 +1886,8 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         return candidates;
     }
 
+    protected virtual IEnumerable<string> AdditionalKnownModels => [];
+
     private List<string> GetAllKnownModels()
     {
         var models = new List<string>();
@@ -1851,6 +1897,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         }
 
         models.AddRange(BuiltInModels);
+        models.AddRange(AdditionalKnownModels.Where(m => !string.IsNullOrWhiteSpace(m)));
         models.AddRange(ExecutableOptions.AdditionalModels.Where(m => !string.IsNullOrWhiteSpace(m)));
         return models;
     }
@@ -1868,6 +1915,8 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     private string BuildNonZeroExitErrorMessage(SubscriptionCliProcessResult result)
     {
         var output = string.Join('\n', result.StandardError, result.StandardOutput);
+        if (Regex.IsMatch(output, "\"input_error_code\"\\s*:\\s*\"input_too_large\"", RegexOptions.CultureInvariant))
+            return $"{ProviderName} input character limit exceeded. The complete request must be made smaller without discarding required evidence.";
         if (string.IsNullOrWhiteSpace(output) || !RateLimitOutputRegex.IsMatch(output))
         {
             var invocationError = !string.IsNullOrWhiteSpace(output)
@@ -2057,7 +2106,7 @@ public sealed class ClaudeCodeLlmProvider : SubscriptionCliLlmProviderBase
 
 }
 
-public sealed class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegacyReasoningSettings
+public sealed partial class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegacyReasoningSettings, ILlmVisionModelPreparer
 {
     private static readonly ProviderPackDocument Pack =
         ProviderPackCatalog.GetRequired(SubscriptionCliProviders.CodexCli);
@@ -2083,12 +2132,13 @@ public sealed class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegac
     public override bool SupportsVision(string model)
     {
         var normalized = NormalizeCliModel(model);
-        if (normalized is null) return false; // A moving/default alias is not model capability proof.
+        if (normalized is null) return HasPreparedNativeVision(model);
         var (exact, _) = SplitModelAndEffort(normalized);
         // Image input is a reviewed fact of the exact foundation model, read
         // from its provider pack, not a list of names compiled into the CLI.
         return CliPack.FoundationProviders.Any(provider =>
-            ProviderPackCatalog.TryGetModelFacts(provider, exact, out var facts) && facts?.SupportsVision == true);
+            ProviderPackCatalog.TryGetModelFacts(provider, exact, out var facts) && facts?.SupportsVision == true)
+            || HasPreparedNativeVision(model);
     }
 
     protected override ChatUsage? ReadReportedUsage(SubscriptionCliProcessResult result)
@@ -2110,6 +2160,9 @@ public sealed class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegac
         Dictionary<string, object>? executionSettings)
     {
         var workDir = GetWorkingDirectory();
+        var nativeVision = executionSettings?.ContainsKey(CliImageAttachmentLease.PathsSetting) == true
+            ? GetPreparedNativeVision(routerModel, executable) : null;
+        if (nativeVision is not null) normalizedCliModel = nativeVision.NativeModel;
         var outputPath = Path.Combine(workDir, $"codex-last-message-{Guid.NewGuid():N}.txt");
         // The reviewed provider pack owns the volatile Codex syntax. Its
         // loader rejects templates that omit the required tool-disable,
@@ -2157,13 +2210,17 @@ public sealed class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegac
             foreach (var imagePath in imagePaths) { args.Add("--image"); args.Add(imagePath); }
         args.Add("-");
 
+        // Keep final-launch evidence separate from the transport's argument
+        // collection so a later adapter cannot change both actual and expected.
+        var expectedVisionArguments = nativeVision is null ? null : args.ToArray();
         return new SubscriptionCliProcessRequest(
             executable,
             args,
             prompt,
             workDir,
             GetTimeout(executionSettings),
-            outputPath);
+            outputPath)
+        { ValidateFinalLaunch = nativeVision is null ? null : info => ValidatePreparedNativeVision(nativeVision, info, executable, expectedVisionArguments!) };
     }
 
     void ILegacyReasoningSettings.ApplyReasoning(Dictionary<string, object> settings, string model, LlmReasoningMode reasoning)
@@ -2258,10 +2315,12 @@ public sealed class CodexCliLlmProvider : SubscriptionCliLlmProviderBase, ILegac
 
 public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
 {
-    private static readonly SubscriptionCliProviderPack CliPack =
-        ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GeminiCli).SubscriptionCli!;
+    private static readonly ProviderPackDocument Pack =
+        ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GeminiCli);
+    private static readonly SubscriptionCliProviderPack CliPack = Pack.SubscriptionCli!;
     private readonly IOptions<SubscriptionCliProviderOptions> _options;
     private readonly Func<(bool IsAuthenticated, string? Detail)> _subscriptionSessionProbe;
+    private IReadOnlyList<string> _discoveredAgyModelSlugs = [];
 
     public GeminiCliLlmProvider(
         IOptions<SubscriptionCliProviderOptions> options,
@@ -2279,11 +2338,55 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
     protected override string CommandName => CliPack.Command;
     protected override SubscriptionCliExecutableOptions ExecutableOptions => _options.Value.GeminiCli;
 
-    // Gemini CLI has no `auth status`-style command; prove the session from
-    // its on-disk auth state (settings.json + cached OAuth credentials).
+    // Standalone Gemini CLI has no `auth status`-style command; prove the session from
+    // its on-disk auth state (settings.json + cached OAuth credentials). Antigravity CLI
+    // (`agy`) proves its session via `agy models` in SubscriptionCliLoginProbe.
     protected override (bool IsAuthenticated, string? Detail) ProbeSubscriptionSessionWithoutCli()
         => _subscriptionSessionProbe();
     protected override IReadOnlyList<string> BuiltInModels => CliPack.BuiltInModels;
+    protected override IEnumerable<string> AdditionalKnownModels =>
+        Volatile.Read(ref _discoveredAgyModelSlugs).Select(slug => $"{Pack.ModelPrefix}:{slug}");
+
+    public override async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ExecutableOptions.Enabled) throw new InvalidOperationException("This CLI route is disabled.");
+        var readiness = await ResolveAuthenticatedExecutableAsync(true, SubscriptionCliProcessPriority.Foreground, cancellationToken, awaitCleanup: true).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (readiness.Executable is null) throw new InvalidOperationException(readiness.Message);
+
+        if (!AntigravityCliProtocol.IsAntigravityExecutable(readiness.Executable))
+        {
+            return await base.GetModelCatalogAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var request = new SubscriptionCliProcessRequest(
+            readiness.Executable,
+            ["models"],
+            StandardInput: null,
+            WorkingDirectory: Path.GetTempPath(),
+            Timeout: TimeSpan.FromSeconds(15),
+            ProviderName: ProviderName,
+            Operation: SubscriptionCliProcessOperation.ModelDiscovery,
+            Priority: SubscriptionCliProcessPriority.Foreground);
+        var result = await ProcessRunner.RunAsync(request, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.OutputWasTruncated) throw new InvalidDataException("The Antigravity CLI model catalog was incomplete.");
+        if (result.ExitCode != 0) throw new InvalidOperationException("Antigravity CLI (`agy`) did not return a model catalog. Run `agy` in a terminal to sign in.");
+
+        var slugs = AntigravityCliProtocol.ParseModelSlugs(result.StandardOutput);
+        if (slugs.Count > 0)
+        {
+            Volatile.Write(ref _discoveredAgyModelSlugs, slugs);
+        }
+
+        var catalog = AntigravityCliProtocol.ParseModelCatalog(result.StandardOutput, Pack.ModelPrefix);
+        if (catalog.Models.Count == 0)
+        {
+            throw new InvalidOperationException("The installed Antigravity CLI did not return any models. Run `agy` to verify sign-in.");
+        }
+
+        return catalog;
+    }
 
     protected override SubscriptionCliProcessRequest BuildRequest(
         string executable,
@@ -2292,6 +2395,20 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
         string? normalizedCliModel,
         Dictionary<string, object>? executionSettings)
     {
+        if (AntigravityCliProtocol.IsAntigravityExecutable(executable))
+        {
+            var resolvedModel = AntigravityCliProtocol.ResolveModelArgument(
+                normalizedCliModel,
+                Volatile.Read(ref _discoveredAgyModelSlugs));
+            var agyArgs = AntigravityCliProtocol.BuildPrintArguments(resolvedModel);
+            return new SubscriptionCliProcessRequest(
+                executable,
+                agyArgs,
+                StandardInput: AntigravityCliProtocol.BuildUserInputEnvelope(prompt),
+                WorkingDirectory: GetWorkingDirectory(executionSettings),
+                Timeout: GetTimeout(executionSettings));
+        }
+
         var args = CliPack.InferenceArguments
             .Select(argument => argument == "{prompt}" ? prompt : argument)
             .ToList();
@@ -2313,6 +2430,28 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
             StandardInput: null,
             WorkingDirectory: GetWorkingDirectory(),
             Timeout: GetTimeout(executionSettings));
+    }
+
+    protected override Task<string> ExtractContentAsync(
+        SubscriptionCliProcessRequest request,
+        SubscriptionCliProcessResult result)
+    {
+        if (AntigravityCliProtocol.IsAntigravityExecutable(request.FileName))
+        {
+            var outcome = AntigravityCliProtocol.ParseStreamJsonOutput(result.StandardOutput);
+            return Task.FromResult(outcome.Text);
+        }
+
+        return base.ExtractContentAsync(request, result);
+    }
+
+    protected override ChatUsage? ReadReportedUsage(SubscriptionCliProcessResult result)
+    {
+        var output = result.StandardOutput;
+        if (string.IsNullOrWhiteSpace(output)) return null;
+        var trimmed = output.AsSpan().TrimStart();
+        if (!trimmed.StartsWith("{".AsSpan(), StringComparison.Ordinal)) return null;
+        return AntigravityCliProtocol.ParseStreamJsonOutput(output).Usage;
     }
 
 }

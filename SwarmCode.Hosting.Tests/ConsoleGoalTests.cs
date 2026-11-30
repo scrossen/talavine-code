@@ -45,13 +45,13 @@ public sealed class ConsoleGoalTests : TempDirTest
     }
 
     private sealed record Harness(ServiceProvider Services, ScriptedOrchestrator Inner,
-        CodingGoalOrchestrator Goals, Acceptance Acceptance) : IAsyncDisposable
+        CodingGoalOrchestrator Goals, Acceptance Acceptance, string RepositoryRoot) : IAsyncDisposable
     {
         public (TurnRunner Runner, ConsoleRenderer Renderer, StringWriter Output) NewRunner()
         {
             var output = new StringWriter();
             var renderer = new ConsoleRenderer(new() { Quiet = true }, output, new StringWriter());
-            return (new TurnRunner(Inner, renderer, allowHandOff: true) { Services = Services }, renderer, output);
+            return (new TurnRunner(Inner, renderer, allowHandOff: true) { Services = Services, RepositoryRoot = RepositoryRoot }, renderer, output);
         }
 
         public ValueTask DisposeAsync() => Services.DisposeAsync();
@@ -74,7 +74,7 @@ public sealed class ConsoleGoalTests : TempDirTest
         services.AddSingleton<ICodingTurnOrchestrator>(inner);
         services.AddSingleton<ICodingGoalStore>(store);
         services.AddSingleton(goals);
-        return new(services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), inner, goals, acceptance);
+        return new(services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true, ValidateOnBuild = true }), inner, goals, acceptance, Paths.RootDirectory);
     }
 
     [Fact]

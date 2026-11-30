@@ -7,12 +7,13 @@
 
     <RepositoryPicker />
 
+    <button type="button" class="sc-btn sc-btn--block sc-sidebar__new" @onclick="NewSessionAsync" title="New chat">
+        New chat <span class="sc-kbd">@SwarmCode.App.Services.PlatformText.NewChatShortcut</span>
+    </button>
+
     <a class="sc-sidebar__item @(_activePath.Length == 0 || _activePath.StartsWith("apps", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/apps">My Apps and Projects</a>
     <a class="sc-sidebar__item @(_activePath.StartsWith("goals", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/goals">Agent inbox</a>
 
-    <button type="button" class="sc-btn sc-btn--primary sc-btn--block" @onclick="NewSessionAsync" title="Ctrl/Cmd+N">
-        New chat
-    </button>
 
     <div class="sc-sidebar__section sc-sidebar__section--grow">
         <div class="sc-sidebar__label">Sessions</div>
@@ -89,7 +90,10 @@
         <details class="sc-sidebar__more" open="@MoreIsActive">
         <summary class="sc-sidebar__item">More @if (_runningAgents > 0) { <span class="sc-chip">@_runningAgents agents working</span> }</summary>
         <a class="sc-sidebar__item" href="/history">Search chat history</a>
+        <a class="sc-sidebar__item @(_activePath == "repository/search" ? "sc-sidebar__item--active" : "")"
+           href="@(_activePath == "repository/search" ? Nav.Uri : AppNavigation.RepositorySearchUrl(_activeId))">Search repository files</a>
         <a class="sc-sidebar__item" href="/peers">Peers</a>
+        <a class="sc-sidebar__item" href="/supervisor">Supervisor</a>
         <a class="sc-sidebar__item @(_activePath == "overview" ? "sc-sidebar__item--active" : "")" href="/overview">AI overview</a>
         <a class="sc-sidebar__item @(_activePath == "agents" ? "sc-sidebar__item--active" : "") @(_runningAgents > 0 ? "sc-sidebar__item--running" : "")" href="/agents">
             Agents @if (_runningAgents > 0) { <span class="sc-chip sc-chip--accent">@_runningAgents working</span> }
@@ -102,10 +106,10 @@
             </a>
         }
         </details>
-        <a class="sc-sidebar__item @(_activePath == "settings" ? "sc-sidebar__item--active" : "")" href="/settings">Settings <span class="sc-kbd">@SwarmCode.App.Services.PlatformText.SettingsShortcut</span></a>
-        <button type="button" class="sc-sidebar__item" @onclick="CycleTheme" title="Cycle theme: system, light, dark">
-            <span>@ThemeGlyph</span> <span>Theme: @Theme</span>
-        </button>
+        <div class="sc-sidebar__footer-row">
+            <a class="sc-sidebar__item sc-grow @(_activePath == "settings" ? "sc-sidebar__item--active" : "")" href="/settings">Settings <span class="sc-kbd">@SwarmCode.App.Services.PlatformText.SettingsShortcut</span></a>
+            <button type="button" class="sc-sidebar__icon" @onclick="CycleTheme" title="Theme: @Theme (click to change)" aria-label="Theme: @Theme. Change theme">@ThemeGlyph</button>
+        </div>
     </div>
 </aside>
 
@@ -120,7 +124,7 @@
     private string _activePath = "";
     private string? _confirmDeleteId;
     private int _refreshState; // 0 idle, 1 running, 2 running + rerun requested
-    private bool MoreIsActive => _activePath is "history" or "peers" or "overview" or "agents" or "schedules" or "self-improvement";
+    private bool MoreIsActive => _activePath is "history" or "repository/search" or "peers" or "overview" or "agents" or "supervisor" or "schedules" or "self-improvement";
 
     private string Theme => State.Preferences.Current.Theme is "light" or "dark" ? State.Preferences.Current.Theme : "system";
     private string ThemeGlyph => Theme switch { "light" => "☀", "dark" => "☾", _ => "◐" };
@@ -166,7 +170,7 @@
             {
                 Interlocked.Exchange(ref _refreshState, 1);
                 var root = State.SessionListRoot;
-                var sessions = await Task.Run(() => State.Sessions.ListAsync(root));
+                var sessions = await Task.Run(() => State.Sessions.ObserveListAsync(root));
                 _rows = _tree.Rows(sessions, _activeId);
                 _working.Clear(); _waiting.Clear(); _attention.Clear();
                 foreach (var session in sessions)
@@ -175,11 +179,11 @@
                     var state = SessionActivityView.Create(runner?.IsRunning == true, runner?.JobState ?? "Idle", runner?.Goal, [],
                         useGoalState: runner?.IsGoalJob == true || runner?.HasUnfinishedGoal == true);
                     var agent = State.Agents.Get(session.Id);
-                    if (state.State == "Needs attention") _attention.Add(session.Id);
-                    else if (state.State is "Waiting to retry" or "Paused" or "Needs your input" || agent?.State == SwarmCore.Coding.Agents.AgentState.Queued) _waiting.Add(session.Id);
-                    else if (state.Busy || agent?.State == SwarmCore.Coding.Agents.AgentState.Running) _working.Add(session.Id);
+                    if (state.State == "Needs attention" || agent?.Handoff?.State is SwarmCore.Coding.Agents.AgentHandoffState.Uncertain or SwarmCore.Coding.Agents.AgentHandoffState.NeedsAttention) _attention.Add(session.Id);
+                    else if (state.State is "Waiting to retry" or "Paused" or "Needs your input" || agent?.State == SwarmCore.Coding.Agents.AgentState.Queued || agent?.RuntimeStatus?.NeedsInputCount > 0) _waiting.Add(session.Id);
+                    else if (agent is null ? state.Busy : agent.RuntimeStatus?.Activity == SwarmCore.Coding.Agents.AgentActivity.Working) _working.Add(session.Id);
                 }
-                _runningAgents = State.Agents.RunningCount;
+                _runningAgents = State.Agents.Snapshot().Count(a => a.State == SwarmCore.Coding.Agents.AgentState.Running && a.RuntimeStatus is { Activity: SwarmCore.Coding.Agents.AgentActivity.Working, NeedsInputCount: 0 });
                 StateHasChanged();
                 if (State.AnyTurnRunning) await Task.Delay(300);
             }
@@ -200,6 +204,11 @@
 
     private async Task NewSessionAsync()
     {
+        if (State.HasProject)
+        {
+            Nav.NavigateTo("/new-task");
+            return;
+        }
         var session = await State.NewSessionAsync();
         Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
     }

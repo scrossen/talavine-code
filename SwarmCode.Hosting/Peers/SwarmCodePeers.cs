@@ -46,7 +46,7 @@ public static class SwarmCodePeers
 }
 
 internal sealed class PeerFilesRegistration(ICapabilityCatalog catalog, IPeerFileBridge bridge, ISandboxPathResolver paths,
-    PeerToolScope scope, ICurrentTurnContextAccessor turns) : IHostedService
+    PeerToolScope scope, ICurrentTurnContextAccessor turns) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -57,7 +57,7 @@ internal sealed class PeerFilesRegistration(ICapabilityCatalog catalog, IPeerFil
 }
 
 internal sealed class PeerCollaborationRegistration(ICapabilityCatalog catalog, PeerCollaboration collaboration, PeerToolScope scope,
-    ICurrentTurnContextAccessor turns) : IHostedService
+    ICurrentTurnContextAccessor turns) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

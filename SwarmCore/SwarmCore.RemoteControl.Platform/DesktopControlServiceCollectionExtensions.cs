@@ -5,9 +5,12 @@ using SwarmCore.RemoteControl.Agent;
 namespace SwarmCore.RemoteControl.Platform;
 
 /// <summary>
-/// Registers desktop control for a host: <see cref="IDesktopAutomation"/> (the platform adapter, created on first use
-/// and disposed with the container), one <see cref="RemoteControlSession"/>, <see cref="DesktopControlTools"/> and
+/// Registers desktop control for a host: <see cref="IDesktopAutomation"/> (a lazy, non-owning native adapter lease,
+/// closed with the container), one <see cref="RemoteControlSession"/>, <see cref="DesktopControlTools"/> and
 /// <see cref="DesktopProcedureRunner"/>. Every registration is TryAdd, so a host or test can supply its own adapter.
+/// Native work belongs to an externally owned <see cref="NativeDesktopReadOwner"/> across provider reloads.
+/// Register that same owner instance before this method for an explicit outer-host lifetime; otherwise the
+/// unkeyed process owner is used. Custom adapters registered directly own their own safety/lifetime contract.
 /// The host keeps the gates (packaging policy, user setting) and the procedure store (its existing
 /// <c>IAgentProcedureStore</c>, passed to the runner per call).
 /// </summary>
@@ -38,8 +41,11 @@ public static class DesktopControlServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(captureDirectory);
+        // An instance registration is externally owned: provider reloads must not dispose the process lifetime.
+        services.TryAddSingleton(DesktopAutomationFactory.ProcessReadOwner);
         services.TryAddSingleton<IDesktopAutomation>(sp =>
-            DesktopAutomationFactory.CreateLazy(unavailableReason is null ? null : () => unavailableReason(sp)));
+            DesktopAutomationFactory.CreateLazy(unavailableReason is null ? null : () => unavailableReason(sp),
+                readOwner: sp.GetRequiredService<NativeDesktopReadOwner>()));
         services.TryAddSingleton(sp => AgentSessionOptions(captureDirectory(sp)));
         services.TryAddSingleton(sp => new RemoteControlSession(sp.GetRequiredService<IDesktopAutomation>(),
             sp.GetRequiredService<RemoteControlSessionOptions>()));

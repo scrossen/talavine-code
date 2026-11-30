@@ -42,6 +42,6 @@ public partial class Session
         if (_runner.IsRunning || _session is null || SessionId != _assistanceEditSession) throw new InvalidOperationException("Wait for the current request to finish before changing these options.");
         var id = SessionId;
         await (App.Sessions ?? throw new InvalidOperationException("No conversation is selected.")).SetAssistanceAsync(id, options, _assistanceEditRevision);
-        if (SessionId == id) _session = await App.Sessions.GetAsync(id) ?? _session;
+        await RefreshSessionRecordAsync(id);
     }
 }

@@ -47,22 +47,28 @@ public sealed partial class MacDesktopAutomation : IDesktopAutomation, IDisposab
     private bool _disposed;
 
     /// <summary>A +1 AX element this object owns, with the role it had when observed.</summary>
-    private sealed class RetainedElement(nint element, string? role, string? fingerprint)
+    private sealed class RetainedElement(nint element, string? role, string? fingerprint, string? instanceId = null)
     {
         public nint Element { get; set; } = element;
         public string? Role { get; set; } = role;
         /// <summary>Identity recorded when the key was issued (<see cref="AxFingerprint"/>).</summary>
         public string? Fingerprint { get; } = fingerprint;
+        public string InstanceId { get; } = instanceId ?? Guid.NewGuid().ToString("N");
     }
 
     private readonly record struct AxWindowEntry(int Pid, nint Element);
 
     /// <summary>Creates the adapter. Does not prompt for any permission.</summary>
     /// <exception cref="PlatformNotSupportedException">Not running on macOS or Mac Catalyst.</exception>
-    public MacDesktopAutomation()
+    private readonly IDesktopUiDispatcher? _uiDispatcher;
+
+    public MacDesktopAutomation() : this(null) { }
+
+    public MacDesktopAutomation(IDesktopUiDispatcher? uiDispatcher)
     {
         if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsMacCatalyst())
             throw new PlatformNotSupportedException("MacDesktopAutomation runs only on macOS (including Mac Catalyst processes).");
+        _uiDispatcher = uiDispatcher;
     }
 
     /// <summary>True when this process has Accessibility permission (AXIsProcessTrusted).</summary>

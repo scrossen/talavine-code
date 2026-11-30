@@ -54,7 +54,8 @@ public static class EditorCommandResolver
 {
     private static readonly char[] BatchUnsafe = ['&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n', '`'];
 
-    public static IReadOnlyList<EditorLaunchStep> Plan(string fullPath, int? line, int? column, string? configuredCommand, EditorEnvironment env)
+    public static IReadOnlyList<EditorLaunchStep> Plan(string fullPath, int? line, int? column, string? configuredCommand, EditorEnvironment env,
+        bool directory = false)
     {
         var steps = new List<EditorLaunchStep>();
         var location = line is { } l ? column is { } c ? $"{fullPath}:{l}:{c}" : $"{fullPath}:{l}" : fullPath;
@@ -68,21 +69,21 @@ public static class EditorCommandResolver
                     ? tokens.Skip(1).Select(t => t.Replace("{file}", fullPath, StringComparison.Ordinal)
                         .Replace("{line}", (line ?? 1).ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
                         .Replace("{column}", (column ?? 1).ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)).ToList()
-                    : tokens.Skip(1).Concat(["--goto", location]).ToList();
+                    : tokens.Skip(1).Concat(directory ? [fullPath] : ["--goto", location]).ToList();
                 var program = FindOnPath(tokens[0], env) ?? tokens[0];
                 AddProcess(steps, program, arguments, "configured editor", env);
             }
-            steps.Add(new EditorDefaultAppStep(fullPath, "default app"));
+            if (!directory) steps.Add(new EditorDefaultAppStep(fullPath, "default app"));
             return steps;
         }
 
         foreach (var cli in VsCodeCandidates(env).Distinct(env.Platform == EditorPlatform.Linux ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase))
         {
-            AddProcess(steps, cli, ["--goto", location], "VS Code", env);
+            AddProcess(steps, cli, directory ? [fullPath] : ["--goto", location], "VS Code", env);
             break; // the first installed CLI is the person's VS Code; later candidates would be the same editor
         }
         steps.Add(new EditorUriStep(VsCodeUri(fullPath, line, column), "vscode:// link"));
-        steps.Add(new EditorDefaultAppStep(fullPath, "default app"));
+        if (!directory) steps.Add(new EditorDefaultAppStep(fullPath, "default app"));
         return steps;
     }
 
@@ -245,28 +246,39 @@ public sealed class EditorLauncher
             var column = target.Column;
             if (line is null && !string.IsNullOrWhiteSpace(target.SearchText))
                 (line, column) = await FindAsync(full, target.SearchText, ct).ConfigureAwait(false);
-            foreach (var step in EditorCommandResolver.Plan(full, line, column, configuredCommand, _environment()))
-            {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    var opened = step switch
-                    {
-                        EditorProcessStep process => _startProcess(ToStartInfo(process)),
-                        EditorUriStep uri => await _openUri(uri.Uri).ConfigureAwait(false),
-                        EditorDefaultAppStep app => await _openDefault(app.Path).ConfigureAwait(false),
-                        _ => false,
-                    };
-                    if (opened) return new EditorOpenResult(true, $"Opened {Path.GetFileName(full)} ({step.Via}).", step.Via);
-                }
-                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException
-                    or UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException or UriFormatException)
-                {
-                    // Try the next way to open it.
-                }
-            }
-            return new EditorOpenResult(false, $"Could not open {Path.GetFileName(full)}. Set an editor command in Settings.");
+            return await OpenLocationAsync(full, line, column, configuredCommand, directory: false, ct).ConfigureAwait(false);
         }, ct);
+
+    public Task<EditorOpenResult> OpenWorkspaceAsync(string root, string? configuredCommand, CancellationToken ct = default)
+        => Task.Run(() => Path.IsPathFullyQualified(root) && Directory.Exists(root)
+            ? OpenLocationAsync(root, null, null, configuredCommand, directory: true, ct)
+            : Task.FromResult(new EditorOpenResult(false, "The worktree's folder is unavailable.")), ct);
+
+    private async Task<EditorOpenResult> OpenLocationAsync(string full, int? line, int? column, string? configuredCommand,
+        bool directory, CancellationToken ct)
+    {
+        foreach (var step in EditorCommandResolver.Plan(full, line, column, configuredCommand, _environment(), directory))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var opened = step switch
+                {
+                    EditorProcessStep process => _startProcess(ToStartInfo(process)),
+                    EditorUriStep uri => await _openUri(uri.Uri).ConfigureAwait(false),
+                    EditorDefaultAppStep app => await _openDefault(app.Path).ConfigureAwait(false),
+                    _ => false,
+                };
+                if (opened) return new(true, $"Opened {Path.GetFileName(full)} ({step.Via}).", step.Via);
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException
+                or UnauthorizedAccessException or PlatformNotSupportedException or NotSupportedException or UriFormatException)
+            {
+                // Try the next way to open it.
+            }
+        }
+        return new(false, $"Could not open {Path.GetFileName(full)}. Set an editor command in Settings.");
+    }
 
     public static ProcessStartInfo ToStartInfo(EditorProcessStep step)
     {

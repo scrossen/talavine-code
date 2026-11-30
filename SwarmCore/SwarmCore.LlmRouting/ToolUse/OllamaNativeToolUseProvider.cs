@@ -24,13 +24,15 @@ namespace SwarmCore.LlmRouting.ToolUse;
 /// reply check, as it was when the compatible layer ignored the field.
 /// </para>
 /// </summary>
-public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrowableContextWindowSource
+public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider, IInertTextTransport, IToolUseGrowableContextWindowSource
 {
     /// <summary>
     /// Sampling Ollama's OpenAI-compatible layer applied to a turn that set
     /// none. Kept so tool-use evidence gathered through it still describes
     /// these turns.
     /// </summary>
+    public bool SupportsInertText(string model) => true;
+
     private const double CompatibleLayerTemperature = 1.0;
     private const double CompatibleLayerTopP = 1.0;
 
@@ -79,12 +81,21 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             body = await chat.Response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
 
-        var reply = JsonNode.Parse(body) as JsonObject
+        var evidence = new ToolUseResponseEvidence();
+        var reply = evidence.ReadFrame(body)
                     ?? throw new InvalidOperationException($"{ProviderName} returned a tool-use reply that is not a JSON object.");
+        if (request.RequireInertTextTransport && (reply["error"] is not null
+            || reply["done"] is not JsonValue done || !done.TryGetValue<bool>(out var completed) || !completed
+            || reply["done_reason"] is { } reason && (reason is not JsonValue stop || !stop.TryGetValue<string>(out var why) || why != "stop")
+            || reply["message"] is not JsonObject textMessage || textMessage["tool_calls"] is { } calls && calls is not JsonArray { Count: 0 }
+            || textMessage["function_call"] is not null))
+            throw new InvalidDataException("The provider did not return a complete tool-free response.");
         ThrowIfRuntimeError(reply, streaming: false);
+        evidence.ObserveModel(reply, "model");
         var message = reply["message"] as JsonObject;
         return BuildResponse(
             model,
+            evidence,
             turn,
             (string?)message?["content"],
             (string?)message?["thinking"],
@@ -102,6 +113,7 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
         var text = new StringBuilder();
         var reasoning = new StringBuilder();
         var toolCalls = new List<ToolUsePart>();
+        var evidence = new ToolUseResponseEvidence();
         JsonObject? final = null;
 
         // The connection is released before the final event, so a consumer
@@ -112,8 +124,9 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             using var reader = new StreamReader(body);
             while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
             {
-                if (string.IsNullOrWhiteSpace(line) || ParseChunk(line) is not { } chunk) continue;
+                if (string.IsNullOrWhiteSpace(line) || evidence.ReadFrame(line) is not { } chunk) continue;
                 ThrowIfRuntimeError(chunk, streaming: true);
+                evidence.ObserveModel(chunk, "model");
 
                 if (chunk["message"] is JsonObject message)
                 {
@@ -162,6 +175,7 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
 
         yield return new MessageStoppedEvent(BuildResponse(
             model,
+            evidence,
             turn,
             text.Length == 0 ? null : text.ToString(),
             reasoning.Length == 0 ? null : reasoning.ToString(),
@@ -216,9 +230,9 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             reasoning == OllamaToolUseReasoning.None ? JsonValue.Create(false) : JsonValue.Create(reasoning),
             wire,
             privacy,
-            LlmReservedExecutionSettings.GetExpectedModelArtifactDigest(wire),
+            options?.LocalInferenceRoute?.ArtifactDigest ?? LlmReservedExecutionSettings.GetExpectedModelArtifactDigest(wire),
             BuildSizingText(request),
-            request.Messages.Sum(message => message.Parts.OfType<ImagePart>().Count()));
+            request.Messages.Sum(message => message.Parts.OfType<ImagePart>().Count()), options?.LocalInferenceRoute?.Endpoint, request.RequireInertTextTransport);
     }
 
     private static JsonArray BuildMessages(ChatToolUseRequest request)
@@ -370,19 +384,6 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             : base64;
     }
 
-    private JsonObject? ParseChunk(string line)
-    {
-        try
-        {
-            return JsonNode.Parse(line) as JsonObject;
-        }
-        catch (JsonException)
-        {
-            _logger.LogDebug("{Provider}: could not parse a streamed chunk '{Raw}'.", ProviderName, Truncate(line, 200));
-            return null;
-        }
-    }
-
     /// <summary>
     /// An error the runtime reports inside an accepted response: a streamed
     /// chunk after output began, or a body the runtime sent with success.
@@ -460,6 +461,7 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
 
     private ChatToolUseResponse BuildResponse(
         string model,
+        ToolUseResponseEvidence evidence,
         OllamaNativeToolChatRequest turn,
         string? text,
         string? reasoning,
@@ -471,18 +473,21 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             ? ChatStopReason.ToolUse
             : doneReason == "length" ? ChatStopReason.MaxTokens : ChatStopReason.EndTurn;
 
-        var promptTokens = ReadCount(final, "prompt_eval_count");
-        var outputTokens = ReadCount(final, "eval_count");
-        var usage = promptTokens is null && outputTokens is null
-            // The runtime counted nothing: estimate from what the model read
-            // (~4 chars/token) so usage never records a free turn.
-            ? new ChatUsage(
-                Math.Max(1, turn.SizingText.Length / 4),
-                ((text?.Length ?? 0) + (reasoning?.Length ?? 0)
-                 + toolCalls.Sum(call => call.Name.Length + call.Input.ToJsonString().Length)) / 4)
-            : new ChatUsage(promptTokens ?? 0, outputTokens ?? 0)
+        var promptTokens = ToolUseResponseEvidence.ReadCount(final, "prompt_eval_count");
+        var outputTokens = ToolUseResponseEvidence.ReadCount(final, "eval_count");
+        var cached = ToolUseResponseEvidence.ReadCount(final, "prompt_eval_cached_count", missingValue: 0);
+        var cacheIsValid = cached is { } count && count <= (promptTokens ?? 0);
+        var completed = final["done"] is JsonValue done && done.TryGetValue<bool>(out var finished) && finished;
+        // Keep whichever counts the runtime supplied and estimate the missing side from size.
+        var input = promptTokens ?? Math.Max(1, turn.SizingText.Length / 4);
+        var output = outputTokens ?? ((text?.Length ?? 0) + (reasoning?.Length ?? 0)
+            + toolCalls.Sum(call => call.Name.Length + call.Input.ToJsonString().Length)) / 4;
+        var usage = (long)input + output > int.MaxValue
+            ? null
+            : new ChatUsage(input, output)
             {
-                CachedInputTokens = ReadCount(final, "prompt_eval_cached_count") ?? 0,
+                CachedInputTokens = cacheIsValid ? cached.GetValueOrDefault() : 0,
+                Estimated = !completed || promptTokens is null || outputTokens is null || !cacheIsValid || evidence.UsageIsAmbiguous,
             };
 
         return new ChatToolUseResponse
@@ -493,12 +498,10 @@ public sealed class OllamaNativeToolUseProvider : IToolUseProvider, IToolUseGrow
             StopReason = stopReason,
             Provider = ProviderName,
             Model = model,
+            ModelIdentity = evidence.ModelIdentity,
             Usage = usage,
         };
     }
-
-    private static int? ReadCount(JsonObject reply, string name)
-        => reply[name] is JsonValue value && value.TryGetValue<int>(out var count) && count >= 0 ? count : null;
 
     private static string Truncate(string text, int max) => text.Length <= max ? text : text[..max] + "…";
 }

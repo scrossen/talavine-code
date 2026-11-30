@@ -171,10 +171,13 @@ public sealed class SecurityTaskService(MissionService missions, IMissionStore s
                 await budgetLease.MarkDispatchedAsync(lifetime.Token);
                 var output=(ShellExecTool.Output)(await new ShellExecTool(services.GetRequiredService<ISandboxPathResolver>(),services).Descriptor.Invoke(
                     new ShellExecTool.Input{FileName=file,ArgumentList=arguments,WorkingDirectory=target,TimeoutSeconds=120},lifetime.Token))!;
-                await budgetLease.CompleteAsync(new ScheduledToolResult(JsonSerializer.Serialize(output), output.ExitCode != 0,
-                    WasDispatched: true, LocalProcessCompleted: output.LocalProcessCompleted, TimedOut: output.TimedOut), CancellationToken.None);
-                evidence=new(id,ShellExecTool.ToolId,file,arguments,target,started,time.GetUtcNow(),output.ExitCode,output.TimedOut,false,
-                    Safe(output.Stdout),Safe(output.Stderr),output.LocalProcessCompleted);
+                await budgetLease.CompleteAsync(new ScheduledToolResult(JsonSerializer.Serialize(output), !output.Succeeded,
+                    WasDispatched: !output.NoPhysicalAction, LocalProcessCompleted: output.LocalProcessCompleted, TimedOut: output.TimedOut), CancellationToken.None);
+                // A refusal before launch has no exit code; its reason is the evidence.
+                evidence=output.Refused
+                    ? new(id,ShellExecTool.ToolId,file,arguments,target,started,time.GetUtcNow(),null,false,false,"",Safe(output.Error!),false)
+                    : new(id,ShellExecTool.ToolId,file,arguments,target,started,time.GetUtcNow(),output.ExitCode,output.TimedOut,false,
+                        Safe(output.Stdout),Safe(output.Stderr),output.LocalProcessCompleted);
             }
             catch(OperationCanceledException)
             { evidence=new(id,ShellExecTool.ToolId,file,arguments,target,started,time.GetUtcNow(),null,false,true,"","Command cancelled; no successful result inferred.",false); }

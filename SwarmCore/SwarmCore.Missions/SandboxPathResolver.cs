@@ -19,6 +19,13 @@ public sealed class SandboxOptions
             "SwarmCore", "missions", "workspace");
 
     /// <summary>
+    /// Host state no tool path may modify or remove on any authority: settings, secrets, goal stores, ownership records.
+    /// Absolute files or directories; a path under one is refused like git metadata. This fences the host's file tools;
+    /// a shell or a full-access native lane acts with the person's own authority and is not fenced here.
+    /// </summary>
+    public IList<string> ProtectedPaths { get; set; } = [];
+
+    /// <summary>
     /// When a turn runs in a host-selected workspace (<c>CurrentTurnContext.WorkspaceRoot</c>), may an explicit
     /// absolute path outside it be used on user-initiated authority? True keeps SwarmCode's single-repository
     /// policy (a direct request may name any path). A governed host sets false: a workspace turn is fenced to
@@ -74,6 +81,7 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
     {
         _allowOutsideTurnWorkspace = options.Value.AllowAbsolutePathsOutsideTurnWorkspace;
         _allowGitMetadataWrites = options.Value.AllowGitMetadataWritesInTurnWorkspace;
+        _protectedPaths = ProtectedSpellings(options.Value.ProtectedPaths);
         var root = Path.GetFullPath(options.Value.Root);
         Directory.CreateDirectory(root);
         ConfiguredRoot = ResolvePhysicalPath(root);
@@ -81,6 +89,7 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
 
     private readonly bool _allowOutsideTurnWorkspace;
     private readonly bool _allowGitMetadataWrites;
+    private readonly string[] _protectedPaths;
 
     /// <summary>
     /// True when <paramref name="full"/> (a resolved physical path) is git metadata: any <c>.git</c> component
@@ -170,6 +179,9 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
             throw new UnauthorizedAccessException(
                 $"Path '{userPath}' is git metadata (.git, .gitmodules or .gitattributes). A coding turn does not write it: " +
                 "it configures commands git runs (hooks, fsmonitor, filter and diff drivers). Ask the person to change it.");
+        if ((effect & (MissionEffect.Modify | MissionEffect.Remove)) != 0 && IsProtected(full))
+            throw new UnauthorizedAccessException(
+                $"Path '{userPath}' is host state (settings, secrets, goal stores or ownership records). No tool path writes or removes it on any authority.");
         if (turn?.MissionObjectiveId is not null)
         {
             var decision = turn.MissionResources?.Evaluate(new(
@@ -203,6 +215,54 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
         }
 
         return full;
+    }
+
+    // Every protected path is kept in both its given and its physical spelling, so a link anywhere in the profile path
+    // (TMPDIR under /var, a redirected Documents folder, a junction) cannot slip a write past the fence.
+    private static string[] ProtectedSpellings(IEnumerable<string>? paths)
+    {
+        var spellings = new List<string>();
+        foreach (var path in paths ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+            spellings.Add(full);
+            try { spellings.Add(ResolvePhysicalPath(full).TrimEnd(Path.DirectorySeparatorChar)); }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or ArgumentException) { }
+        }
+        return spellings.Distinct().ToArray();
+    }
+
+    private bool IsProtected(string full)
+    {
+        if (_protectedPaths.Length == 0) return false;
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var candidate = CanonicalPath(full);
+        foreach (var protectedPath in _protectedPaths)
+        {
+            var guarded = CanonicalPath(protectedPath);
+            if (string.Equals(candidate, guarded, comparison) || candidate.StartsWith(guarded + Path.DirectorySeparatorChar, comparison)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>On Windows, strip extended-length prefixes and canonicalize every segment (8.3 names, trailing dots, stream suffixes).</summary>
+    private static string CanonicalPath(string full)
+    {
+        if (!OperatingSystem.IsWindows()) return full;
+        if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) full = @"\\" + full[8..];
+        else if (full.StartsWith(@"\\?\", StringComparison.Ordinal)) full = full[4..];
+        var basePath = Path.GetPathRoot(full) ?? "";
+        var parent = basePath;
+        var builder = new System.Text.StringBuilder(basePath);
+        foreach (var segment in full[basePath.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var name = CanonicalSegment(parent, segment);
+            if (builder.Length > 0 && builder[^1] != Path.DirectorySeparatorChar) builder.Append(Path.DirectorySeparatorChar);
+            builder.Append(name);
+            parent = Path.Combine(parent, segment);
+        }
+        return builder.ToString();
     }
 
     // Walk every existing component: resolving only the final file misses parent-directory

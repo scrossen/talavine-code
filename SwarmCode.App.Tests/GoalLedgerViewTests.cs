@@ -143,7 +143,7 @@ public sealed class GoalLedgerViewTests : BunitContext
                 new("day-20261024", Goal, 3, 2, At, new DateOnly(2026, 10, 24), "Pinned the onboarding guide and pitched one editor",
                     "Posted the revised setup guide at https://github.com/scrossen/talavine-code/discussions/8, then pinned it.\n\nEmailed the editor; the draft is at https://example.com/pitches/2026-10-24?ref=agent (sent 4 PM).",
                     new Dictionary<string, string> { ["stars"] = "1 (+0 today)", ["downloads"] = "12" },
-                    [new GoalHeldItem("Post the comparison to Hacker News", "The repository is still private, so the link would fail for readers.") { Unblock = "Make the repository public or share a public mirror." }],
+                    [new GoalHeldItem("Post the comparison to Hacker News", "The repository is still private, so the link would fail for readers.") { Unblock = "Make the repository public or share a public mirror: https://example.com/mirror." }],
                     ["Follow up with the editor on Monday", "Reply to <em>every</em> discussion comment"], ["r1", "r2"], "agent", "/repo/reports/2026-10-24.md") { Revision = 2 },
             };
             return Task.FromResult(new GoalReportPage(reports, reports.Count, offset, false));
@@ -192,7 +192,8 @@ public sealed class GoalLedgerViewTests : BunitContext
         Assert.Equal("Held", held.QuerySelector(".sc-chip--danger")!.TextContent);
         Assert.Equal("Post the comparison to Hacker News", held.QuerySelector("li strong")!.TextContent);
         Assert.Contains("The repository is still private, so the link would fail for readers.", held.TextContent);
-        Assert.Contains("To unblock: Make the repository public or share a public mirror.", held.TextContent);
+        Assert.Contains("To unblock: Make the repository public or share a public mirror:", held.TextContent);
+        Assert.Equal("https://example.com/mirror", cut.Find(".sc-report__unblock a").GetAttribute("href"));
 
         var next = newest.QuerySelector(".sc-report__next")!;
         Assert.Contains("Follow up with the editor on Monday", next.TextContent);

@@ -1,0 +1,209 @@
+@page "/new-task"
+@using SwarmCore.Coding.Agents
+@inject AppState State
+@inject NavigationManager Nav
+
+<PageTitle>New task - @DesktopHost.ApplicationTitle</PageTitle>
+<div class="sc-page">
+    <header class="sc-topbar"><h1 class="sc-topbar__title">New task</h1></header>
+    <section class="sc-card">
+        <form @onsubmit="StartAsync" @onsubmit:preventDefault="true">
+            <label class="sc-field">Where to work
+                <select class="sc-input" @bind="_mode" @bind:after="LoadWorktreeChoicesAsync" disabled="@(_starting || _loading)">
+                    <option value="Local">Local</option>
+                    @if (State.HasProject) { <option value="Worktree">Worktree</option> }
+                </select>
+            </label>
+            @if (_mode == TaskMode.Local)
+            {
+                <p class="sc-muted">@(State.HasProject ? "Use the files in the open project." : "Start a chat without a project.")</p>
+            }
+            else if (_choices is { } choices)
+            {
+                @foreach (var retained in choices.RetainedWorktrees)
+                {
+                    <p class="sc-muted" role="status">@retained</p>
+                }
+                <label class="sc-field">Checkout
+                    <select class="sc-input" @bind="_checkoutMode" @bind:after="ResetSnapshot" disabled="@(_starting || _loading)">
+                        <option value="Create">Create a worktree</option>
+                        @if (choices.Borrowable.Count > 0) { <option value="Existing">Use an existing worktree</option> }
+                    </select>
+                </label>
+                @if (UseExisting)
+                {
+                    <label class="sc-field">Existing worktree
+                        <select class="sc-input" @bind="_checkoutPath" disabled="@_starting">
+                            <option value="">Choose a worktree</option>
+                            @foreach (var option in choices.Borrowable)
+                            {
+                                <option value="@option.Path">@TaskWorktrees.ShortRef(option.Ref) · @option.Path</option>
+                            }
+                        </select>
+                    </label>
+                    @if (SelectedCheckout is { } checkout)
+                    {
+                        <p class="sc-muted">Current commit <code>@checkout.Commit</code>. Sessions using this checkout share its files.</p>
+                    }
+                }
+                else
+                {
+                    <label class="sc-field">Starting branch
+                        <select class="sc-input" @bind="_branchRef" @bind:after="ResetSnapshot" disabled="@(_starting || _loading)">
+                            <option value="">Choose a branch</option>
+                            @foreach (var option in choices.Branches)
+                            {
+                                <option value="@option.Ref">@TaskWorktrees.ShortRef(option.Ref)</option>
+                            }
+                        </select>
+                    </label>
+                    @if (SelectedBranch is { } branch)
+                    {
+                        <p class="sc-muted">Starting commit <code>@branch.Commit</code>.</p>
+                        @if (branch.Commit == choices.Destination.Commit)
+                        {
+                            <label class="sc-row">
+                                <input type="checkbox" @bind="_includeChanges" @bind:after="ClearSnapshotPreview" disabled="@(_loading || _starting)" />
+                                <span>Include current changes</span>
+                            </label>
+                        }
+                        @if (_includeChanges)
+                        {
+                            <p class="sc-muted">Source checkout <code>@choices.Destination.Path</code> · <code>@TaskWorktrees.ShortRef(choices.Destination.Ref)</code></p>
+                            <button type="button" class="sc-btn" @onclick="PreviewSnapshotAsync" disabled="@(_loading || _starting)">Preview current changes</button>
+                            @if (_snapshotPreview is { } preview)
+                            {
+                                <p class="sc-muted">This preview covers the whole Git checkout. Tracked changes are included. Select any untracked files to copy. Ignored files stay in the source.</p>
+                                @if (preview.Files.Count == 0) { <p>No current changes to copy.</p> }
+                                else
+                                {
+                                    <ul class="sc-list" aria-label="Files in the snapshot preview">
+                                        @foreach (var file in preview.Files)
+                                        {
+                                            <li class="sc-list__row">
+                                                @if (file.Untracked)
+                                                {
+                                                    <label class="sc-grow">
+                                                        <input type="checkbox" checked="@_untracked.Contains(file.Path)" @onchange="args => SelectUntracked(file.Path, args)" disabled="@_starting" />
+                                                        @file.Path
+                                                    </label>
+                                                }
+                                                else { <span class="sc-grow">@file.Path</span> }
+                                                @if (file.Staged != '.') { <span class="sc-muted">Staged @ChangeText(file.Staged)</span> }
+                                                @if (file.Working != '.') { <span class="sc-muted">Working @ChangeText(file.Working)</span> }
+                                                @if (file.Untracked) { <span class="sc-muted">Untracked</span> }
+                                            </li>
+                                        }
+                                    </ul>
+                                }
+                            }
+                        }
+                        else { <p class="sc-muted">The new worktree starts from committed files.</p> }
+                    }
+                }
+            }
+            @if (_loading) { <p role="status">@(_includeChanges ? "Reading current changes…" : "Reading branches and worktrees…")</p> }
+            @if (_error is not null) { <p class="sc-notice sc-notice--error" role="alert">@_error</p> }
+            <div class="sc-row">
+                <button type="submit" class="sc-btn sc-btn--primary" disabled="@(_starting || _loading)">@(_starting ? "Starting…" : "Start task")</button>
+                @if (_mode == TaskMode.Worktree)
+                {
+                    <button type="button" class="sc-btn" @onclick="LoadWorktreeChoicesAsync" disabled="@(_starting || _loading)">Refresh choices</button>
+                }
+                <a class="sc-btn" href="/workspace">Cancel</a>
+            </div>
+        </form>
+    </section>
+</div>
+
+@code {
+    private enum TaskMode { Local, Worktree }
+    private enum CheckoutMode { Create, Existing }
+    private TaskMode _mode;
+    private CheckoutMode _checkoutMode;
+    private TaskWorktreeChoices? _choices;
+    private bool _starting, _loading;
+    private bool _includeChanges;
+    private TaskWorktreeSnapshotPreview? _snapshotPreview;
+    private readonly HashSet<string> _untracked = new(StringComparer.Ordinal);
+    private string? _branchRef, _checkoutPath, _error;
+    private bool UseExisting => _checkoutMode == CheckoutMode.Existing;
+    private TaskBranch? SelectedBranch => _choices?.Branches.FirstOrDefault(branch => branch.Ref == _branchRef);
+    private TaskCheckout? SelectedCheckout => _choices?.Borrowable.FirstOrDefault(checkout => checkout.Path == _checkoutPath);
+
+    private async Task LoadWorktreeChoicesAsync()
+    {
+        _error = null;
+        if (_mode != TaskMode.Worktree || _loading) return;
+        ResetSnapshot();
+        _loading = true;
+        _choices = null;
+        try
+        {
+            _choices = await State.ReadTaskWorktreeChoicesAsync();
+            if (SelectedBranch is null) _branchRef = _choices.Destination.Ref;
+            if (_choices.Borrowable.Count == 0) _checkoutMode = CheckoutMode.Create;
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _loading = false; }
+    }
+
+    private void ResetSnapshot()
+    {
+        _includeChanges = false;
+        ClearSnapshotPreview();
+    }
+
+    private void ClearSnapshotPreview()
+    {
+        _snapshotPreview = null;
+        _untracked.Clear();
+    }
+
+    private async Task PreviewSnapshotAsync()
+    {
+        if (_loading || _starting || _choices is not { } choices || SelectedBranch is not { } branch) return;
+        _loading = true;
+        _error = null;
+        ClearSnapshotPreview();
+        try { _snapshotPreview = await State.PreviewTaskWorktreeSnapshotAsync(choices, branch); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _loading = false; }
+    }
+
+    private void SelectUntracked(string path, ChangeEventArgs args)
+    {
+        if (args.Value is true) _untracked.Add(path);
+        else _untracked.Remove(path);
+    }
+
+    private static string ChangeText(char status) => status switch
+    {
+        'A' => "addition", 'D' => "deletion", 'M' => "edit", _ => "change",
+    };
+
+    private async Task StartAsync()
+    {
+        if (_starting || _loading) return;
+        _starting = true;
+        _error = null;
+        try
+        {
+            WorkspaceSessionInfo session;
+            if (_mode == TaskMode.Local) session = await State.NewSessionAsync();
+            else if (_choices is null) throw new InvalidOperationException("Refresh the worktree choices before starting.");
+            else
+            {
+                var branch = UseExisting ? null : SelectedBranch ?? throw new InvalidOperationException("Choose a starting branch.");
+                var checkout = UseExisting ? SelectedCheckout ?? throw new InvalidOperationException("Choose an existing worktree.") : null;
+                var snapshot = _includeChanges
+                    ? new TaskWorktreeSnapshotSelection(_snapshotPreview ?? throw new InvalidOperationException("Preview the current changes before starting."), _untracked.ToArray())
+                    : null;
+                session = await State.NewWorktreeTaskAsync(_choices, branch, checkout, snapshot: snapshot);
+            }
+            Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _starting = false; }
+    }
+}

@@ -1,147 +1,138 @@
 @using SwarmCore.Coding.Tools.BackgroundShell
+@using SwarmCore.Coding.Commands
 @implements IDisposable
 
-@if (_shells.Count > 0)
+@if (_scope is { } scope)
 {
-    <div class="sess-shells" role="region" aria-label="Background shells">
-        <span class="sess-shells__label">Background</span>
-        @foreach (var shell in _shells)
-        {
-            var id = shell.Id;
-            var open = id == _openId;
-            <button type="button" @key="id" class="sess-chip sess-shell-chip @(open ? "sess-shell-chip--open" : "")"
-                    title="@shell.Command" aria-expanded="@(open ? "true" : "false")" @onclick="() => Toggle(id)">
-                @if (shell.IsRunning) { <span class="sess-running__dot" aria-hidden="true"></span> }
-                <span class="sess-shell-chip__name">@shell.Name</span>
-                <span class="sess-shell-chip__state">@StateLabel(shell)</span>
-            </button>
-        }
-    </div>
-    @if (_shells.FirstOrDefault(s => s.Id == _openId) is { } current)
-    {
-        <div class="sess-shell-panel">
-            <div class="sess-shell-panel__head">
-                <strong class="sess-shell-panel__name">@current.Name</strong>
-                <span class="sess-muted" title="@current.WorkingDirectory">@current.Command</span>
-                <span class="sess-shell-panel__actions">
-                    @if (current.IsRunning)
-                    {
-                        <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => StopAsync(current.Id)">Stop</button>
-                    }
-                    else
-                    {
-                        <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => RemoveAsync(current.Id)">Remove</button>
-                    }
-                    <button type="button" class="sess-btn" @onclick="() => Toggle(current.Id)">Close</button>
-                </span>
-            </div>
-            <pre class="sess-shell-panel__output">@(_output.Length == 0 ? "No output yet." : _output)</pre>
-        </div>
-    }
-}
-
-@code {
-    /// <summary>The open workspace's shell manager; null when the host offers no background shells.</summary>
-    [Parameter] public BackgroundShellManager? Manager { get; set; }
-    [Parameter] public string SessionId { get; set; } = "";
-
-    private BackgroundShellManager? _subscribed;
-    private string? _subscribedSession;
-    private IReadOnlyList<BackgroundShellInfo> _shells = [];
-    private string? _openId;
-    private string _output = "";
-    private bool _busy;
-    private int _refreshPending;
-    private bool _disposed;
-
-    protected override void OnParametersSet()
-    {
-        if (ReferenceEquals(_subscribed, Manager) && _subscribedSession == SessionId) return;
-        if (_subscribed is not null) _subscribed.Changed -= OnChanged;
-        _subscribed = Manager;
-        _subscribedSession = SessionId;
-        _openId = null;
-        _output = "";
-        _shells = [];
-        if (Manager is not null)
-        {
-            Manager.Changed += OnChanged;
-            ScheduleRefresh(TimeSpan.Zero);
-        }
-    }
-
-    private static string StateLabel(BackgroundShellInfo shell) => shell.Status switch
-    {
-        BackgroundShellStatus.Running => "running",
-        BackgroundShellStatus.Exited => shell.ExitCode is { } code ? $"exited {code}" : "exited",
-        _ => "stopped",
-    };
-
-    private void OnChanged(BackgroundShellChange change)
-    {
-        if (change.Owner != _subscribedSession) return;
-        // Output only matters to the open panel; chips change on start, exit, stop and removal.
-        if (change.Kind == BackgroundShellChangeKind.Output && change.ShellId != _openId) return;
-        ScheduleRefresh(TimeSpan.FromMilliseconds(200));
-    }
-
-    /// <summary>Coalesces bursts of changes into one snapshot taken off the renderer and one render.</summary>
-    private void ScheduleRefresh(TimeSpan delay)
-    {
-        if (Interlocked.Exchange(ref _refreshPending, 1) == 1) return;
-        _ = Task.Run(async () =>
-        {
-            if (delay > TimeSpan.Zero) await Task.Delay(delay);
-            Interlocked.Exchange(ref _refreshPending, 0);
-            var manager = _subscribed;
-            var session = _subscribedSession;
-            var openId = _openId;
-            if (manager is null || session is null || _disposed) return;
-            IReadOnlyList<BackgroundShellInfo> shells;
-            string output = "";
-            try
+    <section class="sess-command" aria-label="Task commands" @onkeydown:stopPropagation="true">
+        @{ var projectCheckout = CheckoutRevision; }
+        <div class="sess-shells">
+            <button type="button" class="sess-btn" aria-expanded="@(_open ? "true" : "false")"
+                    aria-controls="@scope.PanelId" @onclick="() => TogglePanel(scope)">Run command</button>
+            @if (scope.Control is ITaskProjectCommandControl)
             {
-                shells = manager.List(session);
-                if (openId is not null && shells.Any(s => s.Id == openId)) output = manager.Peek(session, openId);
+                <button type="button" class="sess-btn" aria-expanded="@(_projectOpen ? "true" : "false")"
+                        aria-controls="@scope.ProjectPanelId" @onclick="() => ToggleProjectCommands(scope)">Build / Run / Test</button>
             }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { shells = []; }
-            if (_disposed) return;
-            await InvokeAsync(() =>
+            @if (TerminalAvailable(scope))
             {
-                if (_disposed || !ReferenceEquals(manager, _subscribed) || session != _subscribedSession) return;
-                _shells = shells;
-                if (_openId == openId) _output = output;
-                if (_openId is not null && !shells.Any(s => s.Id == _openId)) { _openId = null; _output = ""; }
-                StateHasChanged();
-            });
-        });
-    }
-
-    private void Toggle(string id)
-    {
-        _openId = _openId == id ? null : id;
-        _output = "";
-        ScheduleRefresh(TimeSpan.Zero);
-    }
-
-    private async Task StopAsync(string id) => await RunAsync(manager => manager.Stop(SessionId, id));
-
-    private async Task RemoveAsync(string id) => await RunAsync(manager => manager.Forget(SessionId, id));
-
-    private async Task RunAsync(Action<BackgroundShellManager> action)
-    {
-        if (Manager is not { } manager) return;
-        _busy = true;
-        try { await Task.Run(() => action(manager)); }
-        catch (InvalidOperationException) { /* already gone */ }
-        finally { _busy = false; }
-        ScheduleRefresh(TimeSpan.Zero);
-    }
-
-    public void Dispose()
-    {
-        _disposed = true;
-        if (_subscribed is not null) _subscribed.Changed -= OnChanged;
-        _subscribed = null;
-    }
+                <button type="button" class="sess-btn" aria-expanded="@(_terminalOpen ? "true" : "false")"
+                        aria-controls="@scope.TerminalPanelId" @onclick="() => ToggleTerminal(scope)">Terminal</button>
+            }
+            @if (_runs.Count > 0)
+            {
+                <div class="sess-command__runs" role="group" aria-label="Command runs">
+                    @foreach (var run in _runs)
+                    {
+                        var selected = _open && run.Id == scope.SelectedId;
+                        <button type="button" @key="run.Id" class="sess-chip sess-shell-chip @(selected ? "sess-shell-chip--open" : "")"
+                                title="@run.Command" data-command-run="@run.Id" aria-pressed="@(selected ? "true" : "false")" aria-controls="@scope.PanelId"
+                                @onclick="() => SelectRun(scope, run.Id)">
+                            <span>@OwnerLabel(run)</span>
+                            <span class="sess-shell-chip__name">@run.Name</span>
+                            <span class="sess-shell-chip__state">@StateLabel(run)</span>
+                        </button>
+                    }
+                </div>
+            }
+        </div>
+        @if (_projectVisited && scope.Control is ITaskProjectCommandControl projects)
+        {
+            <TaskProjectCommandsPanel @key="(scope, projectCheckout)" PanelId="@scope.ProjectPanelId"
+                                      Control="scope.Control" Projects="projects" Active="_projectOpen"
+                                      IsCurrent="@(() => ProjectPaneIsCurrent(scope, projectCheckout))"
+                                      OnRun="@(run => ShowProjectRun(scope, projectCheckout, run))" />
+        }
+        @if (_terminalOpen && TerminalAvailable(scope))
+        {
+            <TaskTerminalPanel @key="scope" PanelId="@scope.TerminalPanelId" Control="scope.Control"
+                               AttachmentGeneration="scope.Generation" CheckoutRevision="CheckoutRevision"
+                               IsCurrent="@(() => _terminalOpen && CanUse(scope))" />
+        }
+        <div id="@scope.PanelId" hidden="@(!_open)">
+        @if (_open)
+        {
+            var binding = _binding;
+            var command = _command;
+            var draftRevision = _draftRevision;
+            var bindingRevision = _bindingRevision;
+            <div class="sess-shell-panel">
+                <div class="sess-command__entry">
+                    @if (binding is not null)
+                    {
+                        <p class="sess-command__folder">Working folder <code>@binding.WorkingDirectory</code></p>
+                    }
+                    @if (_bindingMessage is not null)
+                    {
+                        <p class="sess-muted" role="status">@_bindingMessage</p>
+                        @if (!_checkingBinding && binding is null)
+                        {
+                            <button type="button" class="sess-btn" @onclick="() => CheckBinding(scope)">Check folder</button>
+                        }
+                    }
+                    <div class="sess-command__fields">
+                        <input aria-label="Command" placeholder="Enter a shell command" type="text" class="sc-input sc-input--mono"
+                               value="@command" maxlength="32768" spellcheck="false" autocomplete="off" @oninput="args => EditCommand(scope, args)" />
+                        <button type="button" class="sess-btn sess-btn--primary"
+                                disabled="@(binding is null || _starting || string.IsNullOrWhiteSpace(command))"
+                                @onclick="() => StartAsync(scope, binding, command, draftRevision, bindingRevision)">Run</button>
+                    </div>
+                    @if (_starting) { <p role="status">Starting command…</p> }
+                    @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
+                </div>
+                @if (_runs.FirstOrDefault(run => run.Id == scope.SelectedId) is { } current)
+                {
+                    <div class="sess-shell-panel__head">
+                        <strong class="sess-shell-panel__name">@OwnerLabel(current) · @current.Name</strong>
+                        <span role="status">@StateLabel(current)</span>
+                        <div class="sess-shell-panel__actions">
+                            @if (current.IsRunning)
+                            {
+                                <button type="button" class="sess-btn" disabled="@_changingRun"
+                                        @onclick="() => ChangeRunAsync(scope, current, remove: false)">Stop</button>
+                            }
+                            else if (current.Status != BackgroundShellStatus.CleanupPending)
+                            {
+                                <button type="button" class="sess-btn" disabled="@_changingRun"
+                                        @onclick="() => ChangeRunAsync(scope, current, remove: true)">Remove</button>
+                            }
+                        </div>
+                    </div>
+                    <div class="sess-command__details">
+                        @if (current.ProjectCommandResult is { } result)
+                        {
+                            <p role="status">@result</p>
+                        }
+                        <code title="@current.WorkingDirectory">@current.Command</code>
+                        @if (binding is null || binding.WorkingDirectory != current.WorkingDirectory)
+                        {
+                            <p class="sess-command__folder">Run folder <code>@current.WorkingDirectory</code></p>
+                        }
+                        <input aria-label="Search output" placeholder="Search output" type="search" class="sc-input"
+                               value="@_search" maxlength="256" @oninput="args => SearchOutput(scope, current.Id, args)" />
+                        @if (_search.Length > 0 && _output is { } search)
+                        {
+                            <p role="status">@(search.MatchCount == 1 ? "1 match" : $"{search.MatchCount} matches") in retained output.
+                                @if (search.MatchCount > 0 && search.OmittedCharacters > 0) { <span>Starts at the first match.</span> }
+                            </p>
+                        }
+                        @if (_output is { RetentionOmittedCharacters: > 0 } output)
+                        {
+                            <p class="sess-muted">@output.RetentionOmittedCharacters.ToString("N0") characters discarded by the output limit.</p>
+                        }
+                        @if (_output is { OmittedCharacters: > 0 } shown)
+                        {
+                            <p class="sess-muted">@shown.OmittedCharacters.ToString("N0") retained characters outside this view.</p>
+                        }
+                    </div>
+                    <pre @key="(scope, _outputRevision)" class="sess-shell-panel__output" tabindex="0" aria-label="Command output">@OutputText</pre>
+                }
+                else if (_runs.Count == 0 && _loadingRuns == false)
+                {
+                    <p class="sess-command__empty sess-muted">Run a command to see its output here.</p>
+                }
+            </div>
+        }
+        </div>
+    </section>
 }

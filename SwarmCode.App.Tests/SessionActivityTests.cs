@@ -36,11 +36,52 @@ public sealed class SessionActivityTests : BunitContext
         var activity = SessionActivityView.Create(true, "Running", Goal(ContinualObjectiveStatus.Uncertain) with
         { LastFailure = new string('x', 5000), LastOutput = "Last verified file readback" }, []);
         var view = Render<SessionActivity>(p => p.Add(c => c.Activity, activity).Add(c => c.InboxUrl, "/goals/test"));
-        Assert.Contains("uncertain outcome", view.Find(".sess-current__reason").TextContent);
+        Assert.Contains("Choose Resume", view.Find(".sess-current__reason").TextContent);
         Assert.Equal(5000, view.Find("details pre").TextContent.Length);
         Assert.False(view.Find("details").HasAttribute("open"));
         Assert.DoesNotContain("Full objective", view.Markup);
         Assert.Equal("/goals/test", view.Find("a").GetAttribute("href"));
+    }
+
+    [Fact]
+    public void Stopped_work_keeps_complete_explanation_in_readable_details_with_a_real_next_action()
+    {
+        var text = "Technical saved receipt " + new string('x', 900) + " final recovery instructions";
+        var activity = SessionActivityView.Create(false, "Incomplete", Goal(ContinualObjectiveStatus.Uncertain) with
+        { LastOutput = text, LastFailure = "RetainedIntegrationReceipts missing" }, []);
+        var view = Render<SessionActivity>(p => p.Add(c => c.Activity, activity).Add(c => c.ReviewUrl, "/goals/test/progress"));
+        Assert.Equal(text, view.Find(".sess-current__update").TextContent.Replace(activity.UpdateLabel, "").Trim());
+        Assert.False(view.Find(".sess-current__recorded").HasAttribute("open"));
+        Assert.DoesNotContain("RetainedIntegrationReceipts", view.Find(".sess-current__reason").TextContent);
+        Assert.Equal("/goals/test/progress", view.Find("a").GetAttribute("href"));
+        Assert.Contains("Get help continuing", view.Find("a").TextContent);
+    }
+
+    [Fact]
+    public void Resume_checks_show_plain_progress_and_keep_internal_diagnosis_in_details()
+    {
+        var goal = Goal(ContinualObjectiveStatus.InProgress);
+        goal = goal with { Receipts = [new(goal.Id, 1, 1, "internal-call", "remote.write", ContinualToolReceiptState.Completed,
+            ContinualSideEffectClass.ExternalSend, "{}", "Timed out", true, At, At.AddSeconds(1))], LastOutput = "cli_123 has no retained integration receipts" };
+        var activity = SessionActivityView.Create(true, "Running", goal, []);
+        var view = Render<SessionActivity>(p => p.Add(c => c.Activity, activity).Add(c => c.ReviewUrl, "/goals/test/progress"));
+        Assert.True(activity.Busy);
+        Assert.Equal("Checking earlier work", activity.State);
+        Assert.Contains("No action is needed", view.Find(".sess-current__reason").TextContent);
+        Assert.DoesNotContain("cli_123", view.Find(".sess-current__heading").TextContent);
+        Assert.False(view.Find(".sess-current__recorded").HasAttribute("open"));
+        Assert.Empty(view.FindAll("a"));
+    }
+
+    [Fact]
+    public void Progress_links_and_steps_are_actionable_without_exposing_raw_markup()
+    {
+        var activity = SessionActivityView.Create(false, "Incomplete", Goal(ContinualObjectiveStatus.WaitingForInput) with
+        { LastOutput = "Open the [sign-in page](https://example.test/login).\n\n1. Choose Email.\n2. Return here." }, []);
+        var view = Render<SessionActivity>(p => p.Add(c => c.Activity, activity));
+        Assert.Equal("https://example.test/login", view.Find(".sess-current__update a").GetAttribute("href"));
+        Assert.Equal(2, view.FindAll(".sess-current__update ol li").Count);
+        Assert.DoesNotContain("[sign-in page]", view.Markup);
     }
 
     [Fact]
@@ -56,7 +97,7 @@ public sealed class SessionActivityTests : BunitContext
         assistant.AppendText("Checking the saved changes.");
         var current = new ToolCallEntry { ToolCallId = "current", ToolName = "fs.read_file", AtUtc = At.AddMinutes(3).UtcDateTime };
         var activity = SessionActivityView.Create(true, "Running", null, [old, user, assistant, current]);
-        Assert.Equal("Current action: fs.read_file", activity.Action);
+        Assert.Equal("Reading a saved file", activity.Action);
         Assert.Equal(assistant.AtUtc, activity.RecordedAt!.Value.UtcDateTime);
         Assert.Equal(assistant.Text, activity.Update);
     }
@@ -102,7 +143,7 @@ public sealed class SessionActivityTests : BunitContext
         var correction = new UserEntry { Text = "A new inbox message", IsContinuation = true, AtUtc = At.AddMinutes(2).UtcDateTime };
         var activity = SessionActivityView.Create(true, "Running", null,
             [new UserEntry { Text = "Start", AtUtc = At.UtcDateTime }, tool, correction], phase: "working", jobStartedUtc: At.UtcDateTime);
-        Assert.Equal("Current action: fs.read_file", activity.Action);
+        Assert.Equal("Reading a saved file", activity.Action);
         Assert.Equal(tool.AtUtc, activity.ActionStartedAt!.Value.UtcDateTime);
     }
 

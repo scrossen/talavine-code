@@ -1,0 +1,542 @@
+@using SwarmCore.Coding.Projects
+@using SwarmCore.Coding.Permissions
+@using SwarmCode.Hosting.Projects
+@using Microsoft.JSInterop
+@using System.Globalization
+@implements IDisposable
+@inject IJSRuntime JS
+
+@if (!_open)
+{
+    <div class="sess-preview-entry"><button type="button" class="sess-btn" @onclick="ShowAsync">Preview</button></div>
+}
+else
+{
+    <section class="sess-current sess-preview" aria-label="App preview" data-preview-input @onkeydown:stopPropagation="true">
+        <div class="sc-row">
+            <strong>App preview</strong>
+            <button type="button" class="sess-btn" @onclick="Close">Close preview</button>
+        </div>
+        <p role="status">@_status</p>
+        @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
+        @if (_plan is { } plan)
+        {
+            @if (_run is { } run)
+            {
+                var capture = _frame;
+                var human = _input;
+                var ownership = _ownership;
+                <div class="sc-row">
+                    <label>Viewport <select class="sc-select" aria-label="Preview viewport" value="@_viewport" disabled="@_busy"
+                                            @onchange="args => ChangeViewportAsync(run, args)">
+                        <option value="Desktop">Desktop</option><option value="Mobile">Mobile</option>
+                    </select></label>
+                    <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => RefreshAsync(run)">Refresh preview</button>
+                    <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => StopAsync(run)">Stop preview</button>
+                </div>
+                @if (Control is not null)
+                {
+                    <div class="sc-row sess-preview__control" aria-label="Input ownership">
+                        <strong aria-live="polite">@OwnershipLabel</strong>
+                        @if (ownership?.Owner == TaskPreviewOwner.Agent)
+                        {
+                            <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => ChangeOwnerAsync(ownership, true)">Take control</button>
+                        }
+                        else if (ownership?.Owner == TaskPreviewOwner.Human)
+                        {
+                            <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => ChangeOwnerAsync(ownership, false)">Return to agent</button>
+                            @if (capture is not null)
+                            {
+                                <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => RefreshAsync(run)">Resume preview input</button>
+                            }
+                            else
+                            {
+                                <button type="button" class="sess-btn" disabled="@(_busy || ownership.ActionInFlight)" @onclick="() => CaptureForDraftAsync(ownership)">Capture for draft</button>
+                            }
+                        }
+                    </div>
+                }
+                <p class="sess-muted">@TaskPreviewDraft.DisplayLocation(run.Origin)</p>
+                <details><summary>Run details</summary><p>Working folder <code>@run.Binding.WorkingRoot</code></p><p>Process @run.ProcessId</p></details>
+                <details class="sess-preview__diagnostics" aria-label="Preview diagnostics">
+                    <summary>
+                        Diagnostics
+                        @if (_diagnostics is { } latestDiagnostics)
+                        {
+                            var totals = latestDiagnostics.Summary;
+                            <span class="sess-muted">· @(totals.ConsoleWarnings + totals.ConsoleErrors) console · @totals.PageErrors page · @(totals.FailedRequests + totals.HttpErrors) network</span>
+                            @if (totals.Dropped > 0 || totals.Truncated > 0)
+                            {
+                                <span class="sess-muted">· @totals.Dropped @(totals.Dropped == 1 ? "entry" : "entries") dropped · @totals.Truncated @(totals.Truncated == 1 ? "entry" : "entries") shortened</span>
+                            }
+                        }
+                    </summary>
+                    <div class="sc-row">
+                        <button type="button" class="sess-btn" disabled="@(_busy || _diagnosticBusy)" @onclick="() => RefreshDiagnosticsAsync(run)">Refresh diagnostics</button>
+                        <button type="button" class="sess-btn" disabled="@(_busy || _diagnosticBusy || _diagnostics is null)" @onclick="() => ClearDiagnosticsAsync(run)">Clear diagnostics</button>
+                    </div>
+                    @if (_diagnosticNotice is not null) { <p role="status">@_diagnosticNotice</p> }
+                    @if (_diagnosticReadFailure is not null && _diagnosticReadFailure != _diagnosticNotice) { <p role="status">@_diagnosticReadFailure</p> }
+                    @if (_diagnostics is { } diagnostics)
+                    {
+                        <p class="sess-muted">@diagnostics.Summary.ConsoleWarnings console warnings · @diagnostics.Summary.ConsoleErrors console errors · @diagnostics.Summary.PageErrors page errors</p>
+                        <p class="sess-muted">@diagnostics.Summary.FailedRequests failed requests · @diagnostics.Summary.HttpErrors HTTP errors</p>
+                        @if (diagnostics.Entries.Count == 0) { <p class="sess-muted">No entries to show.</p> }
+                        else
+                        {
+                            <ul class="sess-preview__diagnostics-list" aria-label="Recent diagnostics">
+                                @foreach (var diagnostic in diagnostics.Entries)
+                                {
+                                    <li @key="diagnostic.Sequence">
+                                        <strong>@TaskPreviewDraft.DiagnosticName(diagnostic.Kind)</strong>
+                                        @if (diagnostic.HttpStatus is { } status) { <span> · HTTP @status</span> }
+                                        <span class="sess-muted"> · @UtcLabel(diagnostic.ObservedAt)</span>
+                                        @if (TaskPreviewDraft.DiagnosticSource(diagnostic) is { } source) { <p class="sess-muted">@source</p> }
+                                        @if (!string.IsNullOrWhiteSpace(diagnostic.Message)) { <p class="sess-preview__diagnostic-text">@diagnostic.Message</p> }
+                                        <button type="button" class="sess-btn" disabled="@(_busy || _diagnosticBusy || AddDiagnostic is null)"
+                                                @onclick="() => AddDiagnosticAsync(run, diagnostic)">Add to draft</button>
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    }
+                </details>
+                @if (Preview is ITaskPreviewChecks)
+                {
+                    <section class="sess-preview__checks" aria-label="Saved browser checks">
+                        <button type="button" class="sess-btn" disabled="@_busy" aria-expanded="@(_checksOpen ? "true" : "false")"
+                                @onclick="() => ToggleChecksAsync(run)">Saved browser checks</button>
+                        @if (_checksOpen)
+                        {
+                            var checkEpoch = ownership?.Epoch ?? 0;
+                            var canRun = CanRunChecks(run, checkEpoch);
+                            <div class="sc-row">
+                                <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => RefreshChecksAsync(run)">Refresh checks</button>
+                                <button type="button" class="sess-btn" disabled="@(!canRun)" @onclick="() => NewCheck(run, checkEpoch)">New check</button>
+                            </div>
+                            @if (_checkNotice is not null) { <p role="status">@_checkNotice</p> }
+                            @if (!canRun && !_busy) { <p class="sess-muted">Take control of the preview to verify, run or restore a check.</p> }
+                            @if (_checkDraft is { } draft)
+                            {
+                                <div class="sc-row sess-preview__check-fields" role="group" aria-label="Browser check fields" @key="draft">
+                                    <label>Check title <input type="text" class="sc-input" maxlength="100" disabled="@_busy" @bind="draft.Title" @bind:event="oninput" /></label>
+                                    <label>Accessibility role <input type="text" class="sc-input" placeholder="For example, button" maxlength="48" disabled="@_busy" @bind="draft.Role" @bind:event="oninput" /></label>
+                                    <label>Accessible name <input type="text" class="sc-input" maxlength="200" disabled="@_busy" @bind="draft.Name" @bind:event="oninput" /></label>
+                                    <label>Exact visible text (optional) <input type="text" class="sc-input" maxlength="500" disabled="@_busy" @bind="draft.ExactText" @bind:event="oninput" /></label>
+                                    <label>Check viewport <select class="sc-select" disabled="@_busy" @bind="draft.Viewport">
+                                        <option value="Desktop">Desktop</option>
+                                        <option value="Mobile">Mobile</option>
+                                    </select></label>
+                                </div>
+                                <div class="sc-row">
+                                    <button type="button" class="sess-btn sess-btn--primary" disabled="@(!canRun)" @onclick="() => VerifyCheckAsync(run, checkEpoch, draft)">Verify and save</button>
+                                    <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => _checkDraft = null">Cancel edit</button>
+                                </div>
+                            }
+                            @if (_checkResult is { } result)
+                            {
+                                <div aria-label="Browser check result">
+                                    <p role="status"><strong>@(result.Passed ? "Passed in the running preview" : "Check did not pass")</strong> · @result.Message</p>
+                                    <details>
+                                        <summary>Result details</summary>
+                                        <p>@result.Observation.Viewport · @result.Observation.Width × @result.Observation.Height · @UtcLabel(result.Observation.ObservedAt)</p>
+                                        <p>@TaskPreviewDraft.DisplayLocation(result.Observation.Location)</p>
+                                        @if (result.SourceState == TaskPreviewCheckSource.Changed)
+                                        {
+                                            <p>Source changed while checking the preview.</p>
+                                        }
+                                        else if (result.SourceState == TaskPreviewCheckSource.Stable && result.SourceAfter is { } source)
+                                        {
+                                            <p>Source snapshot <code>@source.ContentSha256</code></p>
+                                        }
+                                        <p>Launch plan <code>@result.LaunchPlanHash</code></p>
+                                        <p>Evidence <code>@result.EvidenceHash</code></p>
+                                    </details>
+                                </div>
+                            }
+                            @if (_checks.Count > 0)
+                            {
+                                <ul class="sess-preview__check-list" aria-label="Saved check list">
+                                    @foreach (var check in _checks)
+                                    {
+                                        @if (ActiveCheck(check) is { } active)
+                                        {
+                                            <li @key="check.Id">
+                                                <strong>@active.Definition.Title</strong>
+                                                <p class="sess-muted">@active.Definition.Viewport · Verified @UtcLabel(active.VerifiedAt)</p>
+                                                <div class="sc-row">
+                                                    <button type="button" class="sess-btn" disabled="@(!canRun)" @onclick="() => RunCheckAsync(run, checkEpoch, check)">Run check</button>
+                                                    <button type="button" class="sess-btn" disabled="@(!canRun)" @onclick="() => EditCheck(run, checkEpoch, check)">Edit check</button>
+                                                </div>
+                                                <details>
+                                                    <summary>Verification history</summary>
+                                                    <ol reversed>
+                                                        @foreach (var revision in check.Revisions.Reverse())
+                                                        {
+                                                            <li @key="revision.Id">
+                                                                <p>@revision.Definition.Title · @revision.Definition.Viewport · @UtcLabel(revision.VerifiedAt) @(revision.Id == active.Id ? "· Active" : "")</p>
+                                                                <p>@revision.Definition.Role · @revision.Definition.Name</p>
+                                                                @if (revision.Definition.ExactText is { } text) { <p>Exact text @text</p> }
+                                                                <details>
+                                                                    <summary>Revision details</summary>
+                                                                    <p>Evidence <code>@revision.EvidenceHash</code></p>
+                                                                    @if (revision.SourceFingerprint is { } fingerprint) { <p>Source snapshot <code>@fingerprint</code></p> }
+                                                                </details>
+                                                                @if (revision.Id != active.Id)
+                                                                {
+                                                                    <button type="button" class="sess-btn" disabled="@(!canRun || _checkDraft is not null)"
+                                                                            @onclick="() => RestoreCheckAsync(run, checkEpoch, check, revision.Id)">Restore revision</button>
+                                                                }
+                                                            </li>
+                                                        }
+                                                    </ol>
+                                                </details>
+                                            </li>
+                                        }
+                                    }
+                                </ul>
+                            }
+                            else if (!_busy && _checkNotice is null)
+                            {
+                                <p class="sess-muted">No saved checks for this task.</p>
+                            }
+                        }
+                    </section>
+                }
+                @if (human is not null)
+                {
+                    var observation = human.Observation;
+                    var disabled = _busy || !CurrentInput(human);
+                    <p class="sess-muted">@TaskPreviewDraft.DisplayLocation(observation.Url) · @observation.Width × @observation.Height · @UtcLabel(observation.CapturedAt)</p>
+                    <img @ref="_screen" class="sess-preview__image sess-preview__image--input" src="@("data:image/png;base64," + observation.PngBase64)"
+                         width="@observation.Width" height="@observation.Height" alt="Task app preview under your control" draggable="false"
+                         @onclick="args => ClickHumanImageAsync(human, args)" />
+                    <div class="sc-row">
+                        <button type="button" class="sess-btn" disabled="@disabled" @onclick="() => ScrollHumanAsync(human, -1)">Scroll up</button>
+                        <button type="button" class="sess-btn" disabled="@disabled" @onclick="() => ScrollHumanAsync(human, 1)">Scroll down</button>
+                        <label>Key <select class="sc-select" aria-label="Preview key" disabled="@disabled" @bind="_inputKey">
+                            @foreach (var choice in PreviewKeys) { <option value="@choice.Value">@choice.Label</option> }
+                        </select></label>
+                        <button type="button" class="sess-btn" disabled="@disabled" @onclick="() => PressHumanKeyAsync(human)">Press key</button>
+                    </div>
+                    <div class="sc-row">
+                        <label>Text for preview <input class="sc-input" type="text" maxlength="16000" disabled="@disabled" @bind="_inputText" @bind:event="oninput"
+                                                       @onkeydown="args => PreviewTextKeyAsync(human, args)" /></label>
+                        <button type="button" class="sess-btn" disabled="@(disabled || _inputText.Length == 0)" @onclick="() => TypeHumanAsync(human)">Type text</button>
+                    </div>
+                    <details>
+                        <summary>Click by coordinates</summary>
+                        <div class="sc-row">
+                            <label>X <input class="sc-input" type="number" min="0" max="@(observation.Width - 1)" disabled="@disabled" @bind="_x" /></label>
+                            <label>Y <input class="sc-input" type="number" min="0" max="@(observation.Height - 1)" disabled="@disabled" @bind="_y" /></label>
+                            <button type="button" class="sess-btn" disabled="@disabled" @onclick="() => ClickHumanPointAsync(human)">Click point</button>
+                        </div>
+                    </details>
+                }
+                else if (capture is not null && _image is not null)
+                {
+                    <p class="sess-muted">@TaskPreviewDraft.DisplayLocation(capture.Location) · @capture.Width × @capture.Height · @UtcLabel(capture.CapturedAt)</p>
+                    <p class="sess-muted">Select a point in the screenshot to inspect an element.</p>
+                    <img @ref="_screen" class="sess-preview__image" src="@_image" width="@capture.Width" height="@capture.Height"
+                         alt="Screenshot of the task app preview" draggable="false" @onclick="args => InspectImageAsync(capture, args)" />
+                    <details>
+                        <summary>Inspect an element by coordinates</summary>
+                        <div class="sc-row">
+                            <label>X <input class="sc-input" type="number" min="0" max="@(capture.Width - 1)" @bind="_x" /></label>
+                            <label>Y <input class="sc-input" type="number" min="0" max="@(capture.Height - 1)" @bind="_y" /></label>
+                            <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => InspectAsync(capture, _x, _y)">Inspect point</button>
+                        </div>
+                    </details>
+                    @if (capture.Element is { } element)
+                    {
+                        <p>Selected element <strong>@element.Tag</strong> @element.Role @element.Label</p>
+                    }
+                    <div class="sc-row">
+                        <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => AttachAsync(capture, false)">Attach screenshot</button>
+                        <button type="button" class="sess-btn" disabled="@(_busy || capture.Element is null)" @onclick="() => AttachAsync(capture, true)">Attach element</button>
+                    </div>
+                }
+            }
+            else if (plan.ApprovedPlan is { } launch)
+            {
+                <details open="@(_approval == plan)">
+                    <summary>Launch command</summary>
+                    <pre class="sess-artifacts__text">@launch</pre>
+                </details>
+                @if (_approval == plan)
+                {
+                    <p>Your permission settings ask before running code from this task’s folder.</p>
+                    <button type="button" class="sess-btn sess-btn--primary" disabled="@_busy" @onclick="() => StartAsync(plan, true)">Allow this launch</button>
+                    <button type="button" class="sess-btn" disabled="@_busy" @onclick="() => _approval = null">Cancel</button>
+                }
+                else
+                {
+                    <button type="button" class="sess-btn sess-btn--primary" disabled="@_busy" @onclick="() => StartAsync(plan, false)">Start preview</button>
+                }
+            }
+            else
+            {
+                <button type="button" class="sess-btn" disabled="@_busy" @onclick="PrepareSetupAsync">Prepare setup request</button>
+            }
+        }
+        @if (_run is null)
+        {
+            <button type="button" class="sess-btn" disabled="@_busy" @onclick="ReviewAsync">Check preview setup</button>
+        }
+    </section>
+}
+
+@code {
+    public sealed record Scope(string TaskId, string WorkingRoot, int Generation);
+
+    [Parameter, EditorRequired] public Scope Binding { get; set; } = default!;
+    [Parameter, EditorRequired] public ITaskPreviewService Preview { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<bool> IsCurrent { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<CodingPermissionDecision> ReadPermission { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<Task> PrepareSetup { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<TaskPreviewFrame, bool, CancellationToken, Task> Attach { get; set; } = default!;
+
+    private Scope? _binding;
+    private ITaskPreviewService? _preview;
+    private CancellationTokenSource? _lifetime;
+    private TaskPreviewPlan? _plan, _approval;
+    private TaskPreviewRun? _run;
+    private TaskPreviewFrame? _frame;
+    private TaskPreviewViewport _viewport;
+    private ElementReference _screen;
+    private string? _image, _error;
+    private string _status = "";
+    private bool _open, _busy;
+    private int _x, _y;
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (_binding == Binding && ReferenceEquals(_preview, Preview) && ReferenceEquals(_control, Control)) return Task.CompletedTask;
+        var reopen = _open;
+        Close();
+        _binding = Binding;
+        _preview = Preview;
+        _control = Control;
+        return reopen ? ShowAsync() : Task.CompletedTask;
+    }
+
+    private async Task ShowAsync()
+    {
+        if (_open || !IsCurrent()) return;
+        _open = true;
+        var lifetime = _lifetime = new CancellationTokenSource();
+        _ = ObserveAsync(lifetime.Token);
+        await ReviewAsync();
+    }
+
+    private bool Current(CancellationToken token) => _open && !token.IsCancellationRequested && IsCurrent();
+
+    private Task ReviewAsync() => RunAsync("Checking preview setup…", async token =>
+    {
+        var scope = Binding;
+        _plan = _approval = null;
+        ClearRun();
+        var service = Preview;
+        var plan = await Task.Run(async () =>
+        {
+            var reviewed = await service.ReviewAsync(scope.TaskId, scope.WorkingRoot, token);
+            if (reviewed.Binding.TaskId != scope.TaskId || !CodingAppPaths.Same(reviewed.Binding.WorkingRoot, scope.WorkingRoot))
+                throw new InvalidOperationException("The reviewed launch belongs to a different task or checkout.");
+            return reviewed;
+        }, token);
+        if (!Current(token)) return;
+        var run = await Task.Run(() => service.CurrentAsync(plan.Binding, token), token);
+        if (!Current(token)) return;
+        if (run is not null && run.Binding != plan.Binding)
+            throw new InvalidOperationException("The running preview belongs to a different checkout.");
+        _plan = plan;
+        _run = run;
+        if (run is not null) await RefreshViewAsync(run, token);
+        else _status = plan.ApprovedPlan is null ? "Prepare a launch plan for this task first." : "Ready to start this task’s preview.";
+    });
+
+    private Task PrepareSetupAsync() => RunAsync("Preparing setup request…", async token =>
+    {
+        if (_plan is not { ApprovedPlan: null } || !Current(token)) return;
+        await PrepareSetup();
+        if (Current(token)) _status = "Setup request added to your draft. Send it when you’re ready.";
+    });
+
+    private Task StartAsync(TaskPreviewPlan plan, bool approved) => RunAsync("Starting preview…", async token =>
+    {
+        if (_plan != plan || _run is not null || approved && _approval != plan) return;
+        _approval = null;
+        var service = Preview;
+        var readPermission = ReadPermission;
+        var permission = await Task.Run(readPermission, token);
+        if (!Current(token)) return;
+        if (permission.Verdict == CodingPermissionVerdict.Deny) throw new InvalidOperationException(permission.Reason);
+        if (permission.Verdict == CodingPermissionVerdict.Ask && !approved)
+        { _approval = plan; _status = "Review the launch command."; return; }
+
+        var run = await Task.Run(() => service.OpenAsync(plan, async ct =>
+        {
+            await InvokeAsync(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!Current(token) || _plan != plan) throw new InvalidOperationException("The preview changed before launch.");
+            });
+            var current = readPermission();
+            if (current.Verdict == CodingPermissionVerdict.Deny || current.Verdict == CodingPermissionVerdict.Ask && !approved)
+                throw new InvalidOperationException("Launch permissions changed. Review the launch again.");
+        }, token), token);
+        if (!Current(token)) return;
+        if (run.Binding != plan.Binding) throw new InvalidOperationException("The launch returned a different task or checkout.");
+        _run = run;
+        await RefreshViewAsync(run, token);
+    });
+
+    private Task StopAsync(TaskPreviewRun run) => RunAsync("Stopping preview…", async token =>
+    {
+        if (_run != run) return;
+        var service = Preview;
+        ClearFrame();
+        ClearInput();
+        ResetDiagnostics();
+        await Task.Run(() => service.StopAsync(run, token), token);
+        if (!Current(token)) return;
+        ClearRun();
+        _status = "Preview stopped.";
+    });
+
+    private Task RefreshAsync(TaskPreviewRun run) => RunAsync("Refreshing preview…", token => RefreshViewAsync(run, token));
+
+    private Task ChangeViewportAsync(TaskPreviewRun run, ChangeEventArgs args) => RunAsync("Changing viewport…", token =>
+    {
+        if (_run != run || !Enum.TryParse<TaskPreviewViewport>(args.Value as string, out var viewport) || !Enum.IsDefined(viewport))
+            return Task.CompletedTask;
+        _viewport = viewport;
+        return RefreshViewAsync(run, token);
+    });
+
+    private Task InspectImageAsync(TaskPreviewFrame frame, MouseEventArgs args) => RunAsync("Inspecting element…", async token =>
+    {
+        if (_frame != frame) return;
+        var point = await JS.InvokeAsync<double[]>("swarmcode.previewPoint", token, _screen, args.ClientX, args.ClientY);
+        if (Current(token) && point is [var x, var y])
+            await InspectCoreAsync(frame, x * frame.Width, y * frame.Height, token);
+    });
+
+    private Task InspectAsync(TaskPreviewFrame frame, double x, double y) =>
+        RunAsync("Inspecting element…", token => InspectCoreAsync(frame, x, y, token));
+
+    private Task InspectCoreAsync(TaskPreviewFrame frame, double x, double y, CancellationToken token)
+    {
+        if (_frame != frame || !double.IsFinite(x) || !double.IsFinite(y) || x < 0 || y < 0 || x >= frame.Width || y >= frame.Height)
+            throw new InvalidOperationException("Choose a point inside the current screenshot.");
+        return CaptureAsync(frame.Run, new(frame.ObservationId, x, y), token);
+    }
+
+    private async Task CaptureAsync(TaskPreviewRun run, TaskPreviewPoint? point, CancellationToken token)
+    {
+        if (_run != run || !Current(token)) return;
+        var viewport = _viewport;
+        var service = Preview;
+        ClearFrame();
+        var (frame, image) = await Task.Run(async () =>
+        {
+            var capture = await service.CaptureAsync(run, viewport, point, token);
+            if (capture.Run != run || capture.Viewport != viewport || capture.Width <= 0 || capture.Height <= 0 || capture.Png.Length == 0)
+                throw new InvalidOperationException("The preview changed during capture. Refresh it and try again.");
+            return (capture, "data:image/png;base64," + Convert.ToBase64String(capture.Png));
+        }, token);
+        if (!Current(token)) return;
+        _frame = frame;
+        _image = image;
+        _status = point is not null && frame.Element is null ? "No element at that point." : "Preview ready.";
+    }
+
+    private Task AttachAsync(TaskPreviewFrame frame, bool element) => RunAsync("Adding to draft…", async token =>
+    {
+        if (_frame != frame || _run != frame.Run) return;
+        try { await Attach(frame, element, token); }
+        catch { if (Current(token) && _frame == frame) ClearFrame(); throw; }
+        if (Current(token)) _status = element ? "Element added to your draft." : "Screenshot and capture details added to your draft.";
+    });
+
+    private async Task RunAsync(string status, Func<CancellationToken, Task> work)
+    {
+        if (_busy || _lifetime is not { } lifetime || !Current(lifetime.Token)) return;
+        var token = lifetime.Token;
+        _busy = true;
+        _error = null;
+        _status = status;
+        try { await work(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or Microsoft.Playwright.PlaywrightException)
+        {
+            if (Current(token))
+            {
+                ClearFrame(); ClearInput();
+                _status = ex is Microsoft.Playwright.PlaywrightException ? "Preview connection lost. Refresh the preview." : "Preview timed out. Try again.";
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException or JSException)
+        {
+            if (Current(token)) { _error = ex.Message; _status = "Preview needs attention."; }
+        }
+        finally { if (Current(token)) _busy = false; }
+    }
+
+    private async Task ObserveAsync(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token)) await InvokeAsync(async () =>
+            {
+                await CheckCurrentRunAsync(token);
+                await PollDiagnosticsAsync(token);
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (InvalidOperationException) when (token.IsCancellationRequested) { }
+    }
+
+    private async Task CheckCurrentRunAsync(CancellationToken token)
+    {
+        if (!Current(token) || _busy || _run is not { } run) return;
+        var frame = _frame;
+        var input = _input;
+        var ownership = _ownership;
+        var service = Preview;
+        var control = Control;
+        try
+        {
+            var current = await Task.Run(() => service.CurrentAsync(run.Binding, token), token);
+            if (!Current(token) || _busy || _run != run || _frame != frame || _input != input || _ownership != ownership) return;
+            if (current != run) { ClearRun(); _status = "Preview stopped or changed. Check preview setup."; StateHasChanged(); return; }
+            if (control is null) return;
+            var state = await Task.Run(() => control.StateAsync(run, token), token);
+            if (!Current(token) || _busy || _run != run || _frame != frame || _input != input || _ownership != ownership) return;
+            if (SetOwnership(run, state)) StateHasChanged();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or TimeoutException or Microsoft.Playwright.PlaywrightException)
+        {
+            if (!Current(token) || _busy || _run != run || _frame != frame || _input != input || _ownership != ownership) return;
+            ClearFrame(); ClearInput(); _ownership = null;
+            _status = "Preview changed. Refresh to get a current screenshot.";
+            StateHasChanged();
+        }
+    }
+
+    private static string UtcLabel(DateTimeOffset time) => time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+    private void ClearFrame() { _frame = null; _image = null; }
+    private void ClearRun() { _run = null; _ownership = null; ClearFrame(); ClearInput(); ResetDiagnostics(); ResetChecks(); }
+    private void Close()
+    {
+        _open = _busy = false;
+        _lifetime?.Cancel();
+        _lifetime?.Dispose();
+        _lifetime = null;
+        _plan = _approval = null;
+        _viewport = TaskPreviewViewport.Desktop;
+        ClearRun();
+    }
+    public void Dispose() => Close();
+}

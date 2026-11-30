@@ -51,6 +51,7 @@ public sealed class CodingScheduler : IAsyncDisposable, IDisposable
     private readonly CodingSchedulerOptions _options;
     private readonly TimeProvider _time;
     private readonly ILogger _logger;
+    private readonly RuntimeWorkAdmission? _work;
     private readonly string _instance;
     private readonly ConcurrentDictionary<string, ActiveRun> _active = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _runSessions = new(StringComparer.Ordinal);
@@ -64,13 +65,14 @@ public sealed class CodingScheduler : IAsyncDisposable, IDisposable
     private DateTime? _earliestNext;
 
     public CodingScheduler(ICodingScheduleStore store, IScheduledRunHost host, CodingSchedulerOptions? options = null,
-        TimeProvider? time = null, ILogger<CodingScheduler>? logger = null)
+        TimeProvider? time = null, ILogger<CodingScheduler>? logger = null, RuntimeWorkAdmission? work = null)
     {
         _store = store;
         _host = host;
         _options = options ?? new CodingSchedulerOptions();
         _time = time ?? TimeProvider.System;
         _logger = (ILogger?)logger ?? NullLogger.Instance;
+        _work = work;
         using var self = Process.GetCurrentProcess();
         _instance = $"{Environment.ProcessId}:{self.StartTime.ToUniversalTime().Ticks}:{Guid.NewGuid():N}";
         LiveInstances[_instance] = 0;
@@ -295,6 +297,7 @@ public sealed class CodingScheduler : IAsyncDisposable, IDisposable
 
     private async Task<ScheduledRunStart> FireAsync(string id, bool manual, DateTime now, CancellationToken ct)
     {
+        using var admission = _work is null ? null : await _work.EnterAsync(ct).ConfigureAwait(false);
         var active = new ActiveRun();
         if (!_active.TryAdd(id, active))
         {
@@ -343,6 +346,11 @@ public sealed class CodingScheduler : IAsyncDisposable, IDisposable
             {
                 handle = await _host.StartRunAsync(new ScheduledRunRequest(stored.Id, stored.Title, stored.Prompt, stored.RepositoryRoot,
                     stored.Lane, stored.Model, stored.AllowNativeLanes, now, manual), ct).ConfigureAwait(false);
+            }
+            catch (ScheduledRunDeferredException ex)
+            {
+                await FinishAsync(id, active, null, new ScheduledRunResult(ScheduleRunOutcome.Cancelled, ex.Message)).ConfigureAwait(false);
+                return new ScheduledRunStart(false, null, ex.Message);
             }
             catch (Exception ex)
             {
@@ -401,6 +409,7 @@ public sealed class CodingScheduler : IAsyncDisposable, IDisposable
         {
             _active.TryRemove(new KeyValuePair<string, ActiveRun>(id, active));
             if (sessionId is not null) _runSessions.TryRemove(sessionId, out _);
+            _work?.NotifyActivity();
             Notify();
             Wake();
         }

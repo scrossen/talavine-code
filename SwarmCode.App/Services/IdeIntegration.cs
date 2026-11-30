@@ -18,21 +18,27 @@ public sealed class IdeIntegration : IAsyncDisposable
     private readonly IServiceProvider _services;
     private readonly ILogger _logger;
     private readonly EditorLauncher _launcher;
+    private readonly SemaphoreSlim _bridgeLifetime = new(1, 1);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _pending = new(StringComparer.Ordinal);
     private IdeBridgeServer? _bridge;
+    private IdeCompanionServer? _companion;
+    private AppState? _sessionOwner;
+    private bool _disposed;
 
     // Resolved on first use so starting the bridge at launch does not construct the app state early.
     private AppState State => _services.GetRequiredService<AppState>();
 
-    public IdeIntegration(IServiceProvider services, ILoggerFactory loggers)
+    public IdeIntegration(IServiceProvider services, ILoggerFactory loggers, EditorLauncher? launcher = null)
     {
         _services = services;
         _logger = loggers.CreateLogger<IdeIntegration>();
-        _launcher = new EditorLauncher(openUri: OpenUriAsync, openDefault: OpenDefaultAsync);
+        _launcher = launcher ?? new EditorLauncher(openUri: OpenUriAsync, openDefault: OpenDefaultAsync);
     }
 
     /// <summary>The session on screen; set by <c>IdeBridgeHost</c> as the person navigates.</summary>
     public string? ActiveSessionId { get; set; }
+
+    internal void AttachSessionOwner(AppState owner) => Volatile.Write(ref _sessionOwner, owner);
 
     /// <summary>A selection was parked for this session: show it and insert the block into its composer.</summary>
     public event Action<string>? SelectionRouted;
@@ -44,33 +50,54 @@ public sealed class IdeIntegration : IAsyncDisposable
     public string OpenLabel => string.IsNullOrWhiteSpace(State.Preferences.Current.EditorCommand) ? "Open in VS Code" : "Open in editor";
 
     /// <summary>Starts the selection endpoint and its discovery record. Safe to call from any thread.</summary>
-    public void Start()
+    public async Task StartAsync()
     {
-        if (_bridge is not null) return;
+        await _bridgeLifetime.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed || _bridge is not null) return;
             var version = typeof(IdeIntegration).Assembly.GetName().Version?.ToString();
             _bridge = new IdeBridgeServer("swarmcode", "Talavine Code", version, DeliverAsync, _logger);
-            _bridge.Start();
-            _logger.LogInformation("Editor bridge listening; discovery record {Path}", _bridge.DiscoveryPath);
+            if (_bridge.Start())
+                _logger.LogInformation("Editor bridge listening; discovery record {Path}", _bridge.DiscoveryPath);
+
+            var catalog = _services.GetRequiredService<WorkspaceSessionCatalog>();
+            var paths = _services.GetRequiredService<SwarmCodeDataPaths>();
+            var tasks = new IdeCompanionTasks(catalog, paths, id => Volatile.Read(ref _sessionOwner)?.TryGetRunner(id));
+            var creation = new IdeTaskCreation(catalog, paths, tasks, (task, ct) =>
+            {
+                var owner = Volatile.Read(ref _sessionOwner) ?? throw new InvalidOperationException("The desktop is still opening.");
+                return owner.EditorOwners.OpenAsync(task, owner.TryGetRunner, ct);
+            });
+            _companion = new IdeCompanionServer(tasks.ProfileId, tasks, _logger, creation: creation);
+            await _companion.StartAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Editor bridge did not start");
             DesktopHost.LogToFile($"Editor bridge did not start: {ex.Message}");
         }
+        finally { _bridgeLifetime.Release(); }
     }
 
     /// <summary>Opens a file location; reports failures through <see cref="Notice"/>.</summary>
-    public async Task<bool> OpenAsync(EditorTarget target, string? repositoryRoot)
+    public async Task<bool> OpenAsync(EditorTarget target, string? repositoryRoot, CancellationToken ct = default)
     {
         EditorOpenResult result;
-        try { result = await _launcher.OpenAsync(target, repositoryRoot, State.Preferences.Current.EditorCommand).ConfigureAwait(false); }
+        try { result = await _launcher.OpenAsync(target, repositoryRoot, State.Preferences.Current.EditorCommand, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Open in editor failed");
             result = new EditorOpenResult(false, "Could not open the file in your editor.");
         }
+        if (!result.Opened) Notice?.Invoke(result.Message, false);
+        return result.Opened;
+    }
+
+    public async Task<bool> OpenWorkspaceAsync(string root)
+    {
+        var result = await _launcher.OpenWorkspaceAsync(root, State.Preferences.Current.EditorCommand).ConfigureAwait(false);
         if (!result.Opened) Notice?.Invoke(result.Message, false);
         return result.Opened;
     }
@@ -85,7 +112,7 @@ public sealed class IdeIntegration : IAsyncDisposable
 
     private async Task<IdeDeliveryResult> DeliverAsync(IdeSelection selection, CancellationToken ct)
     {
-        var sessions = await State.Sessions.ListAsync(ct: ct).ConfigureAwait(false);
+        var sessions = await State.Sessions.ObserveListAsync(ct: ct).ConfigureAwait(false);
         var candidates = sessions
             .Select(s => new IdeSessionCandidate(s.Id, s.RepositoryRoot, s.LastActivityUtc, s.ParentSessionId is null))
             .ToList();
@@ -148,8 +175,18 @@ public sealed class IdeIntegration : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_bridge is not null) await _bridge.DisposeAsync().ConfigureAwait(false);
-        _bridge = null;
+        await _bridgeLifetime.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Volatile.Write(ref _sessionOwner, null);
+            if (_companion is not null) await _companion.DisposeAsync().ConfigureAwait(false);
+            if (_bridge is not null) await _bridge.DisposeAsync().ConfigureAwait(false);
+            _companion = null;
+            _bridge = null;
+        }
+        finally { _bridgeLifetime.Release(); }
     }
 
 #if WINDOWS

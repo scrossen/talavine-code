@@ -237,7 +237,8 @@ public static class ToolSchemaGenerator
             schema = new JsonObject { ["type"] = "string" };
             return true;
         }
-        if (type == typeof(object))
+        // JsonObject enumerates members in .NET, but its JSON wire shape is an object.
+        if (type == typeof(object) || type == typeof(JsonObject))
         {
             schema = new JsonObject { ["type"] = "object" };
             return true;

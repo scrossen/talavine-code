@@ -30,7 +30,7 @@ public static class AgentSettingsTools
     [
         ToolDescriptor.Create<SettingsReadInput, IReadOnlyList<AgentSettingsDocument>>("settings.read", "settings",
             "Read app settings with values, editable JSON schemas, revision tokens and when changes apply. Query filters document id or description. "
-            + "Includes appearance, permissions, defaults, memory, model sources, automatic selection, lanes, work limits, computer, attachments, connectors, hooks and search. Credentials are never returned.",
+            + "Includes appearance, permissions, defaults and favorites, memory, model sources, automatic selection, lanes, work limits, computer, attachments, connectors, hooks, search and host-specific documents such as an apps folder. Credentials are never returned.",
             ToolCostClass.Trivial, ToolSideEffect.ReadOnly, (input, ct) => host.ReadAsync(input.Query, ct),
             keywords: ["settings", "preferences", "default model", "provider", "reasoning", "configure"]),
         ToolDescriptor.Create<SettingsUpdateInput, SettingsChangeResult>("settings.update", "settings",

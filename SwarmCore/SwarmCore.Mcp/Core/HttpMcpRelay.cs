@@ -10,6 +10,8 @@ public sealed class HttpMcpRelay : IAsyncDisposable
 {
     private readonly McpClient _client;
     private readonly McpCredentialRedactor _credentials;
+    private int _transportFaulted;
+    public bool TransportFaulted => Volatile.Read(ref _transportFaulted) != 0;
     private HttpMcpRelay(McpClient client, string? bearer) { _client = client; _credentials = new([bearer]); }
 
     public static async Task<HttpMcpRelay> ConnectAsync(Uri endpoint, string? bearer, CancellationToken ct = default)
@@ -49,7 +51,7 @@ public sealed class HttpMcpRelay : IAsyncDisposable
             return _credentials.Sanitize(result);
         }
         catch (OperationCanceledException) { throw; }
-        catch { throw new McpException("HTTP MCP relay could not list tools."); }
+        catch { Interlocked.Exchange(ref _transportFaulted, 1); throw new McpException("HTTP MCP relay could not list tools."); }
     }
 
     public async ValueTask<CallToolResult> CallToolAsync(CallToolRequestParams? request, CancellationToken ct = default)
@@ -62,7 +64,7 @@ public sealed class HttpMcpRelay : IAsyncDisposable
             return _credentials.Sanitize(result);
         }
         catch (OperationCanceledException) { throw; }
-        catch { return new() { IsError = true, Content = [new TextContentBlock { Text = "HTTP MCP relay tool call failed." }] }; }
+        catch { Interlocked.Exchange(ref _transportFaulted, 1); return new() { IsError = true, Content = [new TextContentBlock { Text = "HTTP MCP relay tool call failed." }] }; }
     }
 
     public McpServerOptions ServerOptions(string name) => new()
@@ -78,7 +80,7 @@ public sealed class HttpMcpRelay : IAsyncDisposable
 
     public ValueTask DisposeAsync() => _client.DisposeAsync();
 
-    private sealed class OriginBoundHandler(Uri endpoint) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    private sealed class OriginBoundHandler(Uri endpoint) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {

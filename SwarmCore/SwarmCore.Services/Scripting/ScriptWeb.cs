@@ -7,7 +7,12 @@ namespace SwarmCore.Services.Scripting;
 /// response body, and whether the status was a success (2xx). Returned by
 /// <see cref="ScriptWeb.Send"/> when a script needs more than just the body.
 /// </summary>
-public sealed record ScriptWebResponse(int Status, string Body, bool Ok);
+public sealed record ScriptWebResponse(int Status, string Body, bool Ok)
+{
+    public long? ByteCount { get; init; }
+    public string? BodySha256 { get; init; }
+    public string? ContentType { get; init; }
+}
 
 /// <summary>
 /// The single controlled web channel exposed to agent-authored C# tools/scripts
@@ -97,7 +102,8 @@ public sealed class ScriptWeb
                 new ServiceHttpRequest(method, url, AsReadOnly(headers), body, AllowRedirects: _allowedHosts is null),
                 _ct).ConfigureAwait(false);
             _activity?.Invoke($"HTTP {method} {SafeHost(url)} returned {resp.Status}");
-            return new ScriptWebResponse(resp.Status, resp.Body, resp.Ok);
+            return new ScriptWebResponse(resp.Status, resp.Body, resp.Ok)
+            { ByteCount = resp.ByteCount, BodySha256 = resp.BodySha256, ContentType = resp.ContentType };
         }
         catch
         {
@@ -140,7 +146,8 @@ public sealed class ScriptWeb
                         : contentType),
                 _ct).ConfigureAwait(false);
             _activity?.Invoke($"HTTP {method} {SafeHost(url)} returned {resp.Status}");
-            return new ScriptWebResponse(resp.Status, resp.Body, resp.Ok);
+            return new ScriptWebResponse(resp.Status, resp.Body, resp.Ok)
+            { ByteCount = resp.ByteCount, BodySha256 = resp.BodySha256, ContentType = resp.ContentType };
         }
         catch
         {

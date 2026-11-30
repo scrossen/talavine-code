@@ -13,6 +13,10 @@ public interface IDesktopSecretSlots
     IReadOnlyCollection<string> SlotNames { get; }
     /// <summary>The current value, or null when the slot cannot be resolved now.</summary>
     Task<string?> ResolveAsync(string slot, CancellationToken ct);
+    /// <summary>Non-null requires signed-destination delivery; raw typing is forbidden for this slot.</summary>
+    DesktopSecretRequirement? GetRequirement(string slot) => null;
+    Task<string?> ResolveBoundAsync(string slot, DesktopSecretRequirement requirement, CancellationToken ct)
+        => Task.FromResult<string?>(null);
 }
 
 /// <summary>Conventional slot names. <c>otp:email</c> is written <c>{{slot:otp:email}}</c> in prose; in a step it is <c>secret: "otp:email"</c>.</summary>
@@ -40,6 +44,10 @@ public sealed class DelegateSecretSlots(IReadOnlyCollection<string> names, Func<
 /// <summary>The first slot source that knows a name wins.</summary>
 public sealed class CompositeSecretSlots(params IDesktopSecretSlots[] sources) : IDesktopSecretSlots
 {
+    public DesktopSecretRequirement? GetRequirement(string slot) => sources.FirstOrDefault(s => s.SlotNames.Contains(slot))?.GetRequirement(slot);
+    public Task<string?> ResolveBoundAsync(string slot, DesktopSecretRequirement requirement, CancellationToken ct) =>
+        sources.FirstOrDefault(s => s.SlotNames.Contains(slot)) is { } source
+            ? source.ResolveBoundAsync(slot, requirement, ct) : Task.FromResult<string?>(null);
     public IReadOnlyCollection<string> SlotNames => sources.SelectMany(s => s.SlotNames).Distinct(StringComparer.Ordinal).ToArray();
     public Task<string?> ResolveAsync(string slot, CancellationToken ct) =>
         sources.FirstOrDefault(s => s.SlotNames.Contains(slot)) is { } source ? source.ResolveAsync(slot, ct) : Task.FromResult<string?>(null);

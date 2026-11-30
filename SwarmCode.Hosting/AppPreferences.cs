@@ -10,6 +10,10 @@ namespace SwarmCode.Hosting;
 /// <summary>Desktop app preferences. Stored as JSON at <see cref="SwarmCodeDataPaths.PreferencesPath"/>.</summary>
 public sealed class AppPreferences
 {
+    public long ControlRevision { get; set; }
+    internal void AdvanceControlRevision(AppPreferences previous)
+        => ControlRevision = previous.Mode != Mode || previous.HandOffOnRefusal != HandOffOnRefusal
+            ? checked(previous.ControlRevision + 1) : previous.ControlRevision;
     /// <summary>"system", "light", or "dark".</summary>
     public string Theme { get; set; } = "system";
 
@@ -107,6 +111,13 @@ public sealed class AppPreferencesStore
 
     public event Action? Changed;
     internal void NotifyChanged() => Changed?.Invoke();
+    // An executing remote control must not replace an unreadable permission/handoff choice with defaults.
+    internal AppPreferences ReadForTaskControl()
+        => Settings.SettingsJsonFile.Read(_path).Deserialize<AppPreferences>(Json)
+            ?? throw new InvalidDataException("The saved control settings are unreadable.");
+    internal T WithControlSettings<T>(Func<AppPreferences,T> read)
+        => Settings.SettingsJsonFile.UnderReadLease(_path, root => read(root.Deserialize<AppPreferences>(Json)
+            ?? throw new InvalidDataException("The saved task settings are unreadable.")));
     // Detached, fresh snapshots: another host's change is visible and callers cannot mutate the cache.
     public AppPreferences Current
     {
@@ -122,7 +133,10 @@ public sealed class AppPreferencesStore
         Settings.SettingsJsonFile.Mutate(_path, root =>
         {
             var prefs = root.Deserialize<AppPreferences>(Json) ?? new();
+            var previous = new AppPreferences { HandOffOnRefusal = prefs.HandOffOnRefusal, ControlRevision = prefs.ControlRevision };
+            previous.SetMode(prefs.Mode);
             change(prefs);
+            prefs.AdvanceControlRevision(previous);
             // Preserve fields from newer versions of the app.
             Settings.SettingsJsonFile.Merge(root, JsonSerializer.SerializeToNode(prefs, Json)!.AsObject());
             return true;
@@ -178,7 +192,7 @@ public sealed class UserSettingsFile
     public void WriteLanes(CodingLaneOptions lanes)
     {
         WriteSections((new[] { "CodingLanes" }, (object)lanes));
-        if (lanes.Lanes.Count == 0 && lanes.DefaultLane is null && lanes.HandOffOnRefusal && lanes.MaxLanesPerRequest == 3 && lanes.UnavailableLaneCooldown == TimeSpan.FromMinutes(10))
+        if (JsonNode.DeepEquals(JsonSerializer.SerializeToNode(lanes, Json), JsonSerializer.SerializeToNode(new CodingLaneOptions(), Json)))
             Settings.SettingsJsonFile.Mutate(_path, root =>
             {
                 var raw = Find(root, ["CodingLanes"]) as JsonObject;
@@ -191,9 +205,15 @@ public sealed class UserSettingsFile
             });
     }
     public void WriteRuntimeSettings(CodingExecutionLimits limits, CodingAcceptanceOptions acceptance, CodingComputerOptions computer)
-        => WriteSections((new[] { "Coding", "ExecutionLimits" }, limits), (new[] { "Coding", "Acceptance" }, acceptance), (new[] { "Coding", "Computer" }, computer));
+    {
+        acceptance.Validate();
+        WriteSections((new[] { "Coding", "ExecutionLimits" }, limits), (new[] { "Coding", "Acceptance" }, acceptance), (new[] { "Coding", "Computer" }, computer));
+    }
     public void WriteWorkSettings(CodingExecutionLimits limits, CodingAcceptanceOptions acceptance)
-        => WriteSections((new[] { "Coding", "ExecutionLimits" }, limits), (new[] { "Coding", "Acceptance" }, acceptance));
+    {
+        acceptance.Validate();
+        WriteSections((new[] { "Coding", "ExecutionLimits" }, limits), (new[] { "Coding", "Acceptance" }, acceptance));
+    }
 
     private void WriteSections(params (string[] Path, object Value)[] writes)
     {

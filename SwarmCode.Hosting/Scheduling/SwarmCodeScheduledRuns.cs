@@ -141,7 +141,7 @@ namespace SwarmCode.Hosting.Scheduling
     public sealed class ScheduledRunWorkspaces(
         Func<string, string, CancellationToken, Task<ConversationRunner?>> openInCurrentWorkspace,
         Func<string, CancellationToken, Task<WorkspaceHost>> createBackgroundWorkspace,
-        ILogger<ScheduledRunWorkspaces>? logger = null) : IScheduledRunWorkspaces, IConversationRunnerSource, IAsyncDisposable
+        ILogger<ScheduledRunWorkspaces>? logger = null, SwarmCore.Coding.RuntimeWorkAdmission? work = null) : IScheduledRunWorkspaces, IConversationRunnerSource, IAsyncDisposable
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, Pooled> _hosts = new(StringComparer.OrdinalIgnoreCase);
@@ -159,11 +159,24 @@ namespace SwarmCode.Hosting.Scheduling
         /// <summary>Every runner serving a background run right now (scheduled runs and self-improvement cycles).</summary>
         public IReadOnlyCollection<ConversationRunner> BackgroundRunners => _runners.Values.ToList();
 
+        public bool HasActiveOrQueuedWork
+        {
+            get
+            {
+                if (_runners.Values.Any(r => r.HasActiveOrQueuedWork)) return true;
+                lock (_gate)
+                    return _hosts.Values.Any(p => p.Host.IsValueCreated && p.Host.Value.IsCompletedSuccessfully
+                        && p.Host.Value.Result.Services.GetService(typeof(SwarmCore.Coding.Tools.BackgroundShell.BackgroundShellManager))
+                            is SwarmCore.Coding.Tools.BackgroundShell.BackgroundShellManager { RunningCount: > 0 });
+            }
+        }
+
         Task<ConversationRunner?> IConversationRunnerSource.GetRunnerAsync(string conversationId, CancellationToken ct)
             => Task.FromResult(TryGetRunner(conversationId));
 
         public async Task<ScheduledRunnerLease> AcquireAsync(string repositoryRoot, string sessionId, CancellationToken ct)
         {
+            using var admission = work is null ? null : await work.EnterAsync(ct).ConfigureAwait(false);
             if (await openInCurrentWorkspace(repositoryRoot, sessionId, ct).ConfigureAwait(false) is { } current)
                 return new ScheduledRunnerLease(current, () => ValueTask.CompletedTask);
 

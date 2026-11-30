@@ -17,6 +17,7 @@ public sealed record CodingSchedule
     public required string Id { get; init; }
     public required string Title { get; init; }
     public required string Prompt { get; init; }
+    public IReadOnlyList<SwarmCore.Agent.Runtime.AgentInstructionRevision> PromptHistory { get; init; } = [];
     public required string RepositoryRoot { get; init; }
     public string? Lane { get; init; }
     public string? Model { get; init; }

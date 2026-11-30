@@ -25,7 +25,7 @@ public static class CodingAppFiles
         return text;
     }
 
-    private static bool Sensitive(string path) => Path.GetFileName(path).StartsWith(".env", StringComparison.OrdinalIgnoreCase)
+    internal static bool Sensitive(string path) => Path.GetFileName(path).StartsWith(".env", StringComparison.OrdinalIgnoreCase)
         || new[] { ".pfx", ".p12", ".key", ".pem" }.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase)
         || Path.GetFileName(path).Equals("appsettings.Development.json", StringComparison.OrdinalIgnoreCase);
 }

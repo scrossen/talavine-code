@@ -11,6 +11,8 @@ public sealed record NativeLaneTurn(
     string Authority,
     bool IsContinuation)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public ContextAttemptObservation? ContextObservation { get; init; }
     /// <summary>Opaque own-bridge attempt binding; runtime/configuration only, never model input.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? HostToolBridgeCapability { get; init; }
@@ -43,6 +45,9 @@ public sealed record NativeLaneTurn(
         return (id, name);
     }
     public IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> Attachments { get; init; } = [];
+    /// <summary>Host-supplied standing operating instructions appended to the system prompt on every spin-up.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? SystemPromptSupplement { get; init; }
     /// <summary>Host correlation from <see cref="CodingTurnRequest.Metadata"/>.</summary>
     public IReadOnlyDictionary<string, string>? Metadata { get; init; }
     /// <summary>Containment for this turn. Null uses <see cref="NativeAgentOptions.DefaultContainment"/>.</summary>
@@ -65,7 +70,10 @@ public sealed record NativeLaneTurn(
 }
 
 /// <summary>One named block of host context for a native CLI prompt.</summary>
-public sealed record NativeHostContextBlock(string Name, string Text);
+public sealed record NativeHostContextBlock(string Name, string Text)
+{
+    public int? RetainedCharacters { get; init; }
+}
 
 /// <summary>
 /// Runs a native coding-agent lane: the external CLI owns its tools and loop inside the

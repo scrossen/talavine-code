@@ -1,0 +1,284 @@
+@using SwarmCore.Agent.Runtime
+@implements IDisposable
+
+<section class="context-inspector" aria-label="Message context">
+    <button type="button" class="@ButtonClass" aria-expanded="@(_open ? "true" : "false")"
+            aria-controls="@_bodyId" @onclick="Toggle">
+        Context
+        @if (NeedsReview)
+        {
+            <span> · Review source choices</span>
+        }
+        else if (Selection is { } choice)
+        {
+            <span> · @choice.ExcludedKeys.Count omitted</span>
+        }
+    </button>
+    <div id="@_bodyId" class="context-inspector__body" hidden="@(!_open)" tabindex="0" role="region" aria-label="Context details">
+        @if (_open)
+        {
+            <section aria-label="Sources for the next message">
+                <h3>Next message</h3>
+                @if (!string.IsNullOrWhiteSpace(SelectedModel))
+                {
+                    <p>Selected model · <bdi>@SelectedModel</bdi></p>
+                }
+                @if (NeedsReview)
+                {
+                    <p role="alert">The source choices need a fresh review before sending.</p>
+                    <button type="button" class="@ButtonClass" @onclick="() => SelectionChanged.InvokeAsync(null)">Clear omissions and recheck</button>
+                }
+                else
+                {
+                    @if (Selection is not null || _draft?.Sources.Any(source => source.Key is not null) == true)
+                    {
+                        <p>These choices apply to this draft when sent directly. Earlier messages may still contain the same material.</p>
+                    }
+                    @if (Selection is not null && !CanChoose)
+                    {
+                        <p role="status">Send this draft with its choices when the current task is idle.</p>
+                    }
+                    @if (_readFailed)
+                    {
+                        <p role="alert">The draft sources could not be checked.</p>
+                        <button type="button" class="@ButtonClass" @onclick="Retry">Check again</button>
+                    }
+                    else if ((Selection?.Draft ?? _draft) is { } shown)
+                    {
+                        @if (shown.Sources.Count == 0)
+                        {
+                            <p>No file or editor sources found for this draft.</p>
+                        }
+                        else
+                        {
+                            <ul aria-label="Draft sources">
+                                @foreach (var source in shown.Sources)
+                                {
+                                    var included = source.Key is null || Selection?.ExcludedKeys.Contains(source.Key, StringComparer.Ordinal) != true;
+                                    <li>
+                                        @if (source.Key is { } key && source.Label is not null)
+                                        {
+                                            <label>
+                                                <input type="checkbox" checked="@included" disabled="@(!CanChoose)"
+                                                       @onchange="args => ChooseAsync(shown, key, args.Value is true)" />
+                                                Include <bdi>@source.Label</bdi>
+                                            </label>
+                                        }
+                                        else
+                                        {
+                                            <span>@SourceName(source)</span>
+                                        }
+                                        <span class="context-inspector__metadata">@(included ? SourceDetail(source) : "Omitted for this message")</span>
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    }
+                    else if (_request is not null)
+                    {
+                        <p role="status">Checking draft sources…</p>
+                    }
+                    else
+                    {
+                        <p>@(CanChoose ? "Type a message with file or editor references to review its sources." : "Source choices are available for a direct message when the task is idle.")</p>
+                    }
+                }
+            </section>
+            <section aria-label="Observed attempts">
+                <h3>Observed attempts</h3>
+                @if (Attempts.Count == 0)
+                {
+                    <p>No attempt context recorded yet.</p>
+                }
+                @foreach (var attempt in Attempts)
+                {
+                    <details @key="attempt.Id" open="@(attempt.Id == Attempts[0].Id)">
+                        <summary>Turn @attempt.Turn, attempt @attempt.Attempt · <bdi>@attempt.Lane</bdi> · @attempt.State</summary>
+                        @if (attempt.Native)
+                        {
+                            <p>The CLI’s internal context and token budget are unknown.</p>
+                        }
+                        @if (attempt.Sources.Count > 0)
+                        {
+                            <details>
+                                <summary>Initial sources assembled by the app</summary>
+                                <ol aria-label="Observed source decisions in assembly order">
+                                    @foreach (var source in attempt.Sources)
+                                    {
+                                        <li><bdi>@SourceName(source)</bdi><span class="context-inspector__metadata">@SourceDetail(source)</span></li>
+                                    }
+                                </ol>
+                            </details>
+                        }
+                        @foreach (var preflight in attempt.Preflights)
+                        {
+                            <p><strong>Context check</strong> · <bdi>@(preflight.Model ?? "Model unknown")</bdi></p>
+                            <p class="context-inspector__metadata">Estimated @preflight.EstimatedTokens.ToString("N0") tokens · @(preflight.WindowTokens is { } window ? $"{window:N0} token window" : "Context window unknown") · @preflight.Decision</p>
+                        }
+                        @if (attempt.Preflights.Any(check => check.Provider is not null))
+                        {
+                            <details>
+                                <summary>Technical route details</summary>
+                                <ul>
+                                    @foreach (var route in attempt.Preflights.Where(check => check.Provider is not null)
+                                        .Select(check => (check.Provider, check.Model)).Distinct())
+                                    {
+                                        <li><code>@route.Provider</code> · <bdi>@(route.Model ?? "Model unknown")</bdi></li>
+                                    }
+                                </ul>
+                            </details>
+                        }
+                        @if (!attempt.Native && attempt.Preflights.Count == 0)
+                        {
+                            <p>Context check unavailable.</p>
+                        }
+                        @foreach (var compaction in attempt.Compactions)
+                        {
+                            <p><strong>@(compaction.Applied ? "Context compacted" : "Compaction left context unchanged")</strong> · @compaction.Reason</p>
+                            <p class="context-inspector__metadata">@compaction.BeforeCharacters.ToString("N0") → @compaction.AfterCharacters.ToString("N0") characters</p>
+                        }
+                        @foreach (var reduction in attempt.Reductions)
+                        {
+                            <p><strong>@reduction.Operation</strong>
+                                @if (reduction.CharactersRemoved is { } removed)
+                                {
+                                    <span> · @removed.ToString("N0") characters removed</span>
+                                }
+                                @if (reduction.MessageLimit is { } limit)
+                                {
+                                    <span> · @limit.ToString("N0") message limit</span>
+                                }
+                            </p>
+                        }
+                    </details>
+                }
+            </section>
+        }
+    </div>
+</section>
+
+@code {
+    [Parameter, EditorRequired] public IContextInspectorSource Source { get; set; } = default!;
+    [Parameter, EditorRequired] public Func<bool> IsCurrent { get; set; } = default!;
+    [Parameter] public IReadOnlyList<ContextAttemptView> Attempts { get; set; } = [];
+    [Parameter] public string DraftText { get; set; } = "";
+    [Parameter] public string? SelectedModel { get; set; }
+    [Parameter] public bool CanChoose { get; set; }
+    [Parameter] public ContextInspectorSelection? Selection { get; set; }
+    [Parameter] public EventCallback<ContextInspectorSelection?> SelectionChanged { get; set; }
+    [Parameter] public string ButtonClass { get; set; } = "sm-btn sc-btn";
+
+    private readonly string _bodyId = "chat-context-" + Guid.NewGuid().ToString("N");
+    private static readonly TimeSpan DraftDelay = TimeSpan.FromMilliseconds(250);
+    private bool _open, _reading, _readFailed, _disposed;
+    private DraftRequest? _request;
+    private ContextDraftView? _draft;
+
+    private bool NeedsReview => Selection is { } choice && (choice.RequiresReview || !choice.Matches(Source, DraftText) || !IsCurrent());
+
+    protected override void OnParametersSet() => UpdateRequest();
+
+    private void Toggle()
+    {
+        _open = !_open;
+        UpdateRequest();
+    }
+
+    private void Retry() { ReplaceRequest(null); UpdateRequest(); }
+
+    private void UpdateRequest()
+    {
+        var text = DraftText;
+        var read = !_disposed && _open && CanChoose && Selection is null && !string.IsNullOrWhiteSpace(text) && IsCurrent();
+        if (!read) { ReplaceRequest(null); return; }
+        if (_request is { } request && ReferenceEquals(request.Source, Source) && request.Text == text) return;
+        ReplaceRequest(new DraftRequest(Source, text));
+        if (!_reading) _ = ReadDraftsAsync();
+    }
+
+    private void ReplaceRequest(DraftRequest? request)
+    {
+        if (ReferenceEquals(_request, request)) return;
+        var previous = _request;
+        _request = request;
+        previous?.Dispose();
+        _draft = null;
+        _readFailed = false;
+    }
+
+    private async Task ReadDraftsAsync()
+    {
+        _reading = true;
+        try
+        {
+            while (_request is { } request)
+            {
+                try
+                {
+                    await Task.Delay(DraftDelay, request.Token);
+                    if (!IsLive(request)) continue;
+                    var draft = await Task.Run(() => request.Source.ReadDraftAsync(request.Text, request.Token), request.Token);
+                    if (!IsLive(request)) continue;
+                    _draft = draft;
+                    StateHasChanged();
+                    return;
+                }
+                catch (Exception)
+                {
+                    if (!IsLive(request)) continue;
+                    _readFailed = true;
+                    StateHasChanged();
+                    return;
+                }
+                finally
+                {
+                    // A closing or replaced view owns cancellation. An unchanged request
+                    // remains the cache key until its parameters change or it is retried.
+                    if (ReferenceEquals(_request, request) && !IsLive(request))
+                        ReplaceRequest(null);
+                }
+            }
+        }
+        finally { _reading = false; }
+    }
+
+    private bool IsLive(DraftRequest request) => !_disposed && _open && !request.Token.IsCancellationRequested
+        && ReferenceEquals(_request, request) && ReferenceEquals(Source, request.Source) && IsCurrent();
+
+    private Task ChooseAsync(ContextDraftView shown, string key, bool included)
+    {
+        if (_disposed || !_open || !CanChoose || NeedsReview || !IsCurrent() || !ReferenceEquals(Selection?.Draft ?? _draft, shown))
+            return Task.CompletedTask;
+        var keys = (Selection?.ExcludedKeys ?? []).ToHashSet(StringComparer.Ordinal);
+        if (included) keys.Remove(key);
+        else keys.Add(key);
+        return SelectionChanged.InvokeAsync(keys.Count == 0 ? null : new(Source, DraftText, shown, Array.AsReadOnly(keys.ToArray())));
+    }
+
+    private static string SourceName(ContextSourceView source) => source.Label ?? source.Kind;
+
+    private static string SourceDetail(ContextSourceView source)
+    {
+        var range = (source.StartLine, source.StartColumn, source.EndLine, source.EndColumn) switch
+        {
+            ({ } start, { } firstColumn, { } end, { } lastColumn) => $" · Range {start}:{firstColumn}–{end}:{lastColumn}",
+            ({ } start, _, { } end, _) when start == end => $" · Line {start}",
+            ({ } start, _, { } end, _) => $" · Lines {start}–{end}",
+            _ => ""
+        };
+        var size = source.Characters > 0 ? $" · {source.Characters:N0} characters" : "";
+        return source.Decision + range + size;
+    }
+
+    public void Dispose() { _disposed = true; ReplaceRequest(null); }
+
+    private sealed class DraftRequest : IDisposable
+    {
+        private readonly CancellationTokenSource _cancel = new();
+        public DraftRequest(IContextInspectorSource source, string text) => (Source, Text, Token) = (source, text, _cancel.Token);
+        public IContextInspectorSource Source { get; }
+        public string Text { get; }
+        public CancellationToken Token { get; }
+        public void Dispose() { _cancel.Cancel(); _cancel.Dispose(); }
+    }
+}

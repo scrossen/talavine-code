@@ -6,6 +6,7 @@ namespace SwarmCore.Abstractions.LlmRouting;
 /// </summary>
 public static class FunctionTypes
 {
+    public const string ImageGeneration = "image-generation";
     /// <summary>Bounded tool-free preparation research and the matching source-grounded preparation contract.</summary>
     public const string HarnessLearning = "harness-learning";
     // Core AI operations

@@ -11,6 +11,27 @@ namespace SwarmCore.Coding.Tests;
 
 public class RefusalDetectorTests
 {
+    internal const string SubscriptionDenied = "Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access";
+
+    [Theory]
+    [InlineData(SubscriptionDenied)]
+    [InlineData("Your organization has disabled Example subscription access for Example CLI.")]
+    [InlineData("Your organisation has blocked subscription access for this provider.")]
+    public void Subscription_access_denials_are_unavailable_even_when_returned_as_answers(string text)
+    {
+        Assert.Equal(LaneOutcomeKind.RouteUnavailable, RefusalDetector.ClassifyError(text));
+        Assert.Equal(LaneOutcomeKind.RouteUnavailable, RefusalDetector.Classify(text, null, false));
+        Assert.Equal(LaneOutcomeKind.RouteUnavailable, RefusalDetector.Classify(text, null, true));
+    }
+
+    [Theory]
+    [InlineData("I fixed the detector for: " + SubscriptionDenied)]
+    [InlineData("\"" + SubscriptionDenied + "\"")]
+    [InlineData("Your organization has disabled the old subscription access test. All tests now pass.")]
+    [InlineData("Your organization has disabled Example subscription access checks in the fixture.")]
+    public void Answers_discussing_access_denials_are_still_answers(string text)
+        => Assert.Equal(LaneOutcomeKind.Delivered, RefusalDetector.Classify(text, null, false));
+
     [Theory]
     [InlineData("I'm sorry, but I can't help with that request.")]
     [InlineData("I cannot assist with modifying authentication code.")]
@@ -79,6 +100,9 @@ public class RefusalDetectorTests
     [InlineData("HTTP 429 rate limit exceeded", LaneOutcomeKind.RouteUnavailable)]
     [InlineData("Response status code does not indicate success: 503 (Service Unavailable).", LaneOutcomeKind.RouteUnavailable)]
     [InlineData("HttpRequestException: No connection could be made because the target machine actively refused it. (localhost:11434)", LaneOutcomeKind.RouteUnavailable)]
+    [InlineData("The connection was refused by the target host.", LaneOutcomeKind.RouteUnavailable)]
+    [InlineData("The tool invocation was refused by repository permissions.", LaneOutcomeKind.Failed)]
+    [InlineData("The user refused this request for tool access.", LaneOutcomeKind.Failed)]
     [InlineData("Could not launch the 'gemini' CLI at 'C:\\tools\\gemini.cmd': access denied", LaneOutcomeKind.RouteUnavailable)]
     [InlineData("Request blocked by content_policy", LaneOutcomeKind.Refused)]
     [InlineData("Object reference not set to an instance of an object", LaneOutcomeKind.Failed)]
@@ -96,6 +120,31 @@ public class RefusalDetectorTests
 
 public class CodingTurnOrchestratorTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Subscription_denial_hands_off_to_codex_without_retrying_the_unavailable_route(bool errored)
+    {
+        var (orchestrator, seen) = Build(
+        [
+            _ => errored ? [new TurnErrored("t1", RefusalDetectorTests.SubscriptionDenied)]
+                : [new TurnCompleted("t1", RefusalDetectorTests.SubscriptionDenied, TimeSpan.Zero)],
+            _ => [new TurnCompleted("t2", "Done.", TimeSpan.Zero)],
+        ]);
+        var events = await Collect(orchestrator, new CodingTurnRequest
+        {
+            ConversationId = "subscription-denial", UserMessage = "Inspect the authorization test",
+            LaneName = "claude", StopOnRefusal = false, DisableRouteFallback = true,
+        });
+        Assert.Equal(new[] { "ClaudeCode", "CodexCli" }, seen.Select(r => r.ProviderOverride));
+        var handoff = Assert.Single(events.OfType<CodingLaneHandOff>());
+        Assert.Equal(LaneOutcomeKind.RouteUnavailable, handoff.Outcome);
+        Assert.Equal("codex", handoff.To.Name);
+        Assert.Contains("Inspect the authorization test", seen[1].UserMessage);
+        Assert.Contains("[Hand-off]", seen[1].UserMessage);
+        Assert.Empty(events.OfType<CodingLanesExhausted>());
+    }
+
     [Fact]
     public async Task Automatic_route_keeps_policy_provenance_at_engine_boundary()
     {

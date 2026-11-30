@@ -9,6 +9,7 @@
   <ItemGroup><Using Include="Xunit" /></ItemGroup>
   <ItemGroup>
     <Compile Include="../SwarmCore/Testing/OwnedTestScratch.cs" Link="TestSupport/OwnedTestScratch.cs" />
+    <Compile Include="../SwarmCore/Testing/TestGit.cs" Link="TestSupport/TestGit.cs" />
     <Compile Include="../TestSupport/TestTempRoot.cs" Link="TestSupport/TestTempRoot.cs" />
   </ItemGroup>
 </Project>

@@ -99,7 +99,7 @@ public static class ConversationHistoryTools
 }
 
 /// <summary>Publishes <c>history.search</c> and <c>history.summary</c> when the host supplies an <see cref="IConversationHistorySource"/> and the tools are enabled.</summary>
-public sealed class ConversationHistoryToolRegistration(IServiceProvider services) : IHostedService
+public sealed class ConversationHistoryToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
 {
     public Task StartAsync(CancellationToken cancellationToken)
     {

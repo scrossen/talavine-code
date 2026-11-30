@@ -44,6 +44,10 @@ public sealed record ContextInjectionRequest(
     Action<Func<CancellationToken, Task<string>>>? RegisterWorkingContextAuthorityRefresh = null,
     string? WorkspaceRoot = null)
 {
+    /// <summary>Transient metadata; the registry stages each injector's observations until it accepts the block.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Action<ContextSourceView>? ObserveSource { get; init; }
+
     /// <summary>Host-compiled original-request restriction; never supplied by context/tool content.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool? ToolsWithheldByUser { get; init; }

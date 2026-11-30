@@ -38,6 +38,8 @@ public static class FeatureRequestTool
             ToolCostClass.Cheap, ToolSideEffect.ReadOnly,
             async (input, ct) =>
             {
+                if (SwarmCore.Abstractions.LlmRouting.LocalInferenceTaskScope.Required)
+                    return new FeatureRequestOutput(false, null, "The background improvement worker cannot enforce this task's local inference setting.");
                 if (conversation() is not { Length: > 0 } conversationId)
                     return new FeatureRequestOutput(false, null, "Feature requests can be recorded only inside a conversation turn.");
                 if (string.IsNullOrWhiteSpace(input.Request))
@@ -82,7 +84,7 @@ public static class SelfImprovementServiceCollectionExtensions
         services.TryAddSingleton<ISelfImprovementBacklog, InMemorySelfImprovementBacklog>();
         services.TryAddSingleton(sp => new SelfImprovementReporter(sp.GetRequiredService<ISelfImprovementBacklog>(),
             () => sp.GetRequiredService<IOptions<SelfImprovementOptions>>().Value,
-            logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<SelfImprovementReporter>>()));
+            logger: sp.GetService<Microsoft.Extensions.Logging.ILogger<SelfImprovementReporter>>(), privacy: sp.GetService<SwarmCore.Abstractions.LlmRouting.ITaskInferenceDestinationPolicy>()));
         if (!services.Any(d => d.ImplementationType == typeof(FeatureRequestToolRegistration)))
             services.AddHostedService<FeatureRequestToolRegistration>();
         services.PostConfigure<CodingOptions>(coding =>

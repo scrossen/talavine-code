@@ -62,14 +62,25 @@ public sealed class NativeHostContextTests
         var digest = new NativeHostContextBlock("personal-memory", "<user-memory-profile>User prefers small commits.</user-memory-profile>");
         var index = new NativeHostContextBlock("repoMemory", "## Repository memory\nIndex: MEMORY.md");
 
-        var first = NativeLaneSupport.BuildPrompt(Turn(conversation, [digest, index]), isFirstTurn: true, mcp: null, "CLAUDE.md");
+        var observed = new List<ContextAttemptView>();
+        var inspector = new ContextAttemptObservation(conversation, 1, observed.Add);
+        inspector.Begin(1, "native", true, []);
+        var first = NativeLaneSupport.BuildPrompt(Turn(conversation, [digest, index]) with { ContextObservation = inspector },
+            isFirstTurn: true, mcp: null, "CLAUDE.md");
+        Assert.Equal(["personal-memory", "repoMemory"], observed[^1].Sources.Select(source => source.Label));
+        Assert.True(observed[^1].Native);
+        Assert.Empty(observed[^1].Preflights);
+        Assert.Empty(observed[^1].Compactions);
         Assert.Contains(NativeHostContext.Preamble, first);
         Assert.Contains("User prefers small commits.", first);
         Assert.Contains("Index: MEMORY.md", first);
         Assert.True(first.IndexOf("User prefers", StringComparison.Ordinal) < first.IndexOf("Current user request:", StringComparison.Ordinal));
 
         // Same context on a resumed CLI session: plain user message, nothing repeated.
-        var resumed = NativeLaneSupport.BuildPrompt(Turn(conversation, [digest, index], "next step"), isFirstTurn: false, mcp: null, "CLAUDE.md");
+        inspector.Begin(2, "native", true, []);
+        var resumed = NativeLaneSupport.BuildPrompt(Turn(conversation, [digest, index], "next step") with { ContextObservation = inspector },
+            isFirstTurn: false, mcp: null, "CLAUDE.md");
+        Assert.Empty(observed[^1].Sources);
         Assert.Equal("next step", resumed);
 
         // The digest changed (a memory was learned): only that block is re-sent, framed as reference data.

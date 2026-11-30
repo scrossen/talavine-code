@@ -39,4 +39,55 @@ public sealed class NativeCliCapabilitiesAppleSiliconTests
             Directory.Delete(directory, recursive: true);
         }
     }
+
+    /// <summary>
+    /// A CLI that never answers <c>--help</c> makes the probe wait out its timeout, kill the child, and give up with
+    /// "not supported" — abandoning its own stdout/stderr reads without awaiting them. Those reads were started
+    /// against the pipes the probe's own "using" disposes on its way out, so the kill races that disposal: a read
+    /// that loses faults later, after the probe already returned, and with nothing left awaiting it the fault used
+    /// to reach the process as an unobserved task exception instead of staying inside this call.
+    /// </summary>
+    [PosixFact]
+    public void A_cli_that_never_exits_never_leaves_an_unobserved_task_exception()
+    {
+        var directory = Directory.CreateTempSubdirectory("native-cli-hang-").FullName;
+        try
+        {
+            // Chatty, not silent: a read loop that never completes a chunk can't lose a race to a disposal
+            // that happens between chunks, so the child keeps writing for as long as it lives.
+            var script = WriteExecutable(directory, "cli-hang",
+                "#!/bin/sh\nwhile true; do printf 'chatter-chatter-chatter'; done\n"u8.ToArray());
+
+            Exception? unobserved = null;
+            void OnUnobserved(object? _, UnobservedTaskExceptionEventArgs e)
+            {
+                unobserved = e.Exception.Flatten().InnerException;
+                e.SetObserved();
+            }
+            TaskScheduler.UnobservedTaskException += OnUnobserved;
+            try
+            {
+                // The race is timing-dependent (it depends on exactly when the kill's effect and the probe's own
+                // stream disposal land relative to the read loop), so repeat several short-timeout attempts.
+                for (var attempt = 0; attempt < 15 && unobserved is null; attempt++)
+                {
+                    NativeCliCapabilities.Reset();
+                    NativeCliCapabilities.ProbeTimeoutOverride = TimeSpan.FromMilliseconds(5 + attempt % 7);
+                    Assert.False(NativeCliCapabilities.Supports(script, "--restricted"));
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                    GC.WaitForPendingFinalizers();
+                }
+            }
+            finally
+            {
+                NativeCliCapabilities.ProbeTimeoutOverride = null;
+                TaskScheduler.UnobservedTaskException -= OnUnobserved;
+            }
+            Assert.Null(unobserved);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

@@ -128,6 +128,31 @@ public sealed class CodingGoalReceiptRecoveryTests : TempDirTest
         if (saved is not null) Assert.All(saved.Receipts, receipt => Assert.Null(receipt.HostResolution));
     }
 
+    [Fact]
+    public async Task Unresolved_recovery_with_a_saved_candidate_settles_once_instead_of_losing_the_hold_forever()
+    {
+        var h = await Seed();
+        Assert.True(await h.Store.SaveVerificationCandidateAsync(h.Failed.ObjectiveId, h.Lease.Token, "Original saved output", h.Time.Now));
+        var before = (await h.Store.GetAsync(h.Failed.ObjectiveId))!;
+        Assert.True(await h.Store.ApplyTransitionAsync(before.Id, h.Lease.Token, new(ContinualObjectiveStatus.RetryScheduled,
+            h.Time.Now, h.Time.Now, h.Time.Now, before.LastOutput, "Needs inspection", before.LastOutputFingerprint, null, 0)));
+        var inner = new Inner(); var acceptance = new Acceptance();
+        var goals = new CodingGoalOrchestrator(inner, h.Store, acceptance, time: h.Time);
+        var request = SwarmCodeTurnPolicy.Apply(new() { ConversationId = "conversation", UserMessage = "Finish the requested work" },
+            CodingPermissionPolicy.AutoNoRules, "test");
+        using var bounded = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await foreach (var _ in goals.RunAsync(request, before.Id, bounded.Token)) { }
+        var saved = (await h.Store.GetAsync(before.Id))!;
+        Assert.Equal(ContinualObjectiveStatus.Uncertain, saved.Status);
+        Assert.Null(saved.LeaseToken); Assert.Null(saved.NextAttemptAtUtc);
+        Assert.Equal(before.VerificationCandidate, saved.VerificationCandidate);
+        Assert.Equal("Original saved output", saved.LastOutput); Assert.True(saved.VerificationCandidatePending);
+        Assert.Single(inner.Requests); Assert.Equal(0, acceptance.Calls);
+        await foreach (var _ in goals.RunAsync(request, before.Id, bounded.Token)) { }
+        Assert.Single(inner.Requests);
+        Assert.Equal(saved.AttemptCount, (await h.Store.GetAsync(before.Id))!.AttemptCount);
+    }
+
     private sealed class Inner(bool sensitiveRead = false, bool inspectionThrows = false) : ICodingTurnOrchestrator
     {
         public List<CodingTurnRequest> Requests = [];

@@ -49,12 +49,7 @@ public sealed class SwarmCodeApiKeyProvider : ILlmApiKeyProvider
         key = await _options.GetApiKeyAsync(providerName).ConfigureAwait(false);
         if (!string.IsNullOrEmpty(key)) return key;
 
-        foreach (var variable in AliasVariables(providerName))
-        {
-            var value = Environment.GetEnvironmentVariable(variable);
-            if (!string.IsNullOrWhiteSpace(value)) return value;
-        }
-        return null;
+        return ReadAliasKey(providerName);
     }
 
     public Task<string?> GetCredentialReferenceAsync(string providerName) => _vault.GetCredentialReferenceAsync(providerName);
@@ -91,6 +86,26 @@ public sealed class SwarmCodeApiKeyProvider : ILlmApiKeyProvider
     public async Task<bool> HasApiKeyAsync(string providerName)
         => !string.IsNullOrEmpty(await GetApiKeyAsync(providerName).ConfigureAwait(false));
 
+    /// <summary>Checks key configuration without reading a vault value or migrating a legacy key.</summary>
+    public async Task<bool> HasConfiguredApiKeyAsync(string providerName)
+    {
+        if (await _vault.HasApiKeyAsync(providerName).ConfigureAwait(false)) return true;
+        if (_legacy is not null)
+        {
+            try
+            {
+                if (await _legacy.HasApiKeyAsync(providerName).ConfigureAwait(false)) return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                // Other configured sources remain usable when the legacy file is unreadable.
+            }
+        }
+        return !string.IsNullOrWhiteSpace(_sourceEnvironment?.Get(providerName))
+            || await _options.HasApiKeyAsync(providerName).ConfigureAwait(false)
+            || ReadAliasKey(providerName) is not null;
+    }
+
     /// <summary>Moves a plaintext key from llm-settings.json into the vault and blanks the JSON copy.</summary>
     private async Task<string?> MigrateLegacyAsync(string providerName)
     {
@@ -119,6 +134,16 @@ public sealed class SwarmCodeApiKeyProvider : ILlmApiKeyProvider
                 return null;
             }
         }
+    }
+
+    private static string? ReadAliasKey(string providerName)
+    {
+        foreach (var variable in AliasVariables(providerName))
+        {
+            var value = Environment.GetEnvironmentVariable(variable);
+            if (!string.IsNullOrWhiteSpace(value)) return value;
+        }
+        return null;
     }
 
     private static string[] AliasVariables(string providerName) => providerName.ToUpperInvariant() switch

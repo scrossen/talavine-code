@@ -418,6 +418,9 @@ public class MacLayoutTests
         Assert.False(CgWindowFilter.IsCandidate(0, 1, new RectD(0, 0, 0, 10), "TextEdit"));
         Assert.False(CgWindowFilter.IsCandidate(0, 1, null, "TextEdit"));
         Assert.False(CgWindowFilter.IsCandidate(0, 1, new RectD(0, 0, 10, 10), ""));
+        Assert.True(CgWindowFilter.IsCandidate(8, 1, new RectD(0, 0, 10, 10), "Fixture", includeFloating: true));
+        Assert.False(CgWindowFilter.IsCandidate(-1, 1, new RectD(0, 0, 10, 10), "Fixture", includeFloating: true));
+        Assert.False(CgWindowFilter.IsCandidate(8, 0, new RectD(0, 0, 10, 10), "Fixture", includeFloating: true));
     }
 }
 

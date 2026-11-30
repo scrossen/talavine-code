@@ -17,7 +17,7 @@ public sealed record CodingAppRunStatus(CodingAppRunState State, string Message,
 
 /// <summary>Owns app processes independently of chat/workspace navigation. Model-authored launch plans are
 /// validated against fresh local evidence before the shared learned-procedure runtime can promote/replay them.</summary>
-public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string profileScope, Func<string, IDisposable> acquireLease) : IAsyncDisposable
+public sealed partial class CodingAppRuntime(IAgentProcedureStore procedures, string profileScope, Func<string, IDisposable> acquireLease) : IAsyncDisposable
 {
     private sealed class Run : IDisposable
     {
@@ -25,6 +25,8 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
         public readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Task => Completion.Task;
         public IChildProcess? Process;
+        public TaskCompletionSource<PreviewProcess>? Preview;
+        public Guid Invocation { get; } = Guid.NewGuid();
         public void Dispose() { Process?.Dispose(); Stop.Dispose(); }
     }
     private readonly ConcurrentDictionary<string, Run> _runs = new();
@@ -65,7 +67,7 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
         Process? diagnostics = null;
         AgentProcedureRuntime? routine = null;
         AgentProcedureContext? context = null;
-        var invocation = Guid.NewGuid().ToString("N");
+        var invocation = run.Invocation.ToString("N");
         var dispatched = false;
         var checkpointCreated = false;
         var recorded = false;
@@ -82,6 +84,8 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
             var plan = CodingAppLaunchFile.Read(app.Root) ?? throw new InvalidOperationException("Set up Run app in a project chat first.");
             if (approvedPlan is not null && approvedPlan != JsonSerializer.Serialize(plan, CodingAppLaunchFile.Json))
                 throw new InvalidOperationException("The launch command changed after review. Review the current command before running it.");
+            if (run.Preview is not null && plan.ReadyWhen != "http")
+                throw new InvalidOperationException("Task preview requires an HTTP launch target.");
             var fingerprint = Fingerprint(app.Root, plan);
             var descriptor = ToolDescriptor.Create<JsonObject, JsonObject>("apps.launch", "app-launch", "Launch the current app with fresh readiness verification.",
                 ToolCostClass.Cheap, ToolSideEffect.Exec, (_, _) => throw new NotSupportedException()) with { ImplementationFingerprint = "app-launch-v1" };
@@ -133,6 +137,7 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
                 try { await VerifyReadyAsync(process, plan, readiness.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new InvalidOperationException("The app did not become ready in time. Use Set up Run app to diagnose its launch."); }
             }
+            var preview = run.Preview is null ? null : CreatePreviewProcess(run, diagnostics, containment, new Uri(plan.Url!));
             await routine.RecordAsync(new(descriptor.ToolId, arguments, new JsonObject { ["verified"] = true }, false, true, true,
                 HostCompletionVerified: true, OutcomeUncertain: false, InvocationId: invocation), CancellationToken.None).ConfigureAwait(false);
             recorded = true;
@@ -143,13 +148,15 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
             else
             {
                 Set(app.Id, new(CodingAppRunState.Running, plan.ReadyWhen == "http" ? "Ready to open" : "Started · running process", plan.Url, replayed));
+                if (preview is not null) run.Preview!.TrySetResult(preview);
                 await process.WaitForExitAsync(token).ConfigureAwait(false);
                 Set(app.Id, new(process.ExitCode == 0 ? CodingAppRunState.Stopped : CodingAppRunState.Failed,
                     process.ExitCode == 0 ? "App closed" : $"App exited with code {process.ExitCode}. Set up Run app to diagnose it."));
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { Set(app.Id, new(CodingAppRunState.Stopped, "Stopped")); }
-        catch (Exception ex) { Set(app.Id, new(CodingAppRunState.Failed, ex.Message)); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        { run.Preview?.TrySetCanceled(token); Set(app.Id, new(CodingAppRunState.Stopped, "Stopped")); }
+        catch (Exception ex) { run.Preview?.TrySetException(ex); Set(app.Id, new(CodingAppRunState.Failed, ex.Message)); }
         finally
         {
             var stopped = true;
@@ -181,10 +188,14 @@ public sealed class CodingAppRuntime(IAgentProcedureStore procedures, string pro
                 catch { /* A failed inspection commit retains the barrier. */ }
             }
             lease?.Dispose();
-            containment?.Dispose();
-            diagnostics?.Dispose();
+            lock (_lifecycle)
+            {
+                containment?.Dispose();
+                diagnostics?.Dispose();
+            }
             if (!stopped) Set(app.Id, new(CodingAppRunState.Failed, "The app process could not be proven stopped. Inspect its run before trying again."));
             _runs.TryRemove(app.Id, out _);
+            if (run.Preview is not null) _statuses.TryRemove(app.Id, out _);
             run.Dispose();
             run.Completion.TrySetResult();
             Notify();

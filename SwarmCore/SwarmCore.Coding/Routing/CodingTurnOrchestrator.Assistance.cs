@@ -13,7 +13,63 @@ public sealed partial class CodingTurnOrchestrator
     private static readonly AgentConversationExecutionGate AssistanceExecutions = new();
     public async IAsyncEnumerable<TurnEvent> RunAsync(CodingTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
     {
+        using var services = scopes.CreateScope();
+        var store = services.ServiceProvider.GetService<SwarmCore.Abstractions.Budgets.ITaskModelBudgetStore>();
+        var events = RunBoundAsync(request, ct).GetAsyncEnumerator(ct);
+        try
+        {
+            while (true)
+            {
+                bool moved;
+                using (SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(store, request.ModelPolicyTask))
+                    moved = await events.MoveNextAsync().ConfigureAwait(false);
+                if (!moved) break;
+                yield return events.Current;
+            }
+        }
+        finally
+        {
+            using (SwarmCore.Abstractions.Budgets.TaskModelBudgetScope.Enter(store, request.ModelPolicyTask))
+                await events.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private async IAsyncEnumerable<TurnEvent> RunBoundAsync(CodingTurnRequest request, [EnumeratorCancellation] CancellationToken ct)
+    {
+        if (request.SelectionEdit is not null)
+            request = request with { Assistance = new(), HostToolsWithheld = true, RouteSwitch = null, RememberModelResponses = false };
+        if (request.LocalInferenceOnly || LocalInferenceTaskScope.Required)
+        {
+            request = request with { LocalInferenceOnly = true };
+            if (request.Assistance.Enabled && !request.RequireSelectedRoute)
+            {
+                yield return new CodingLanesExhausted(NewId(), "Opinions and review have no verified local inference destination. Turn them off to continue this task locally.")
+                    { HeldForInferenceDestination = true, ReassessModel = false };
+                yield break;
+            }
+        }
         await using var assistanceOwnership = await AssistanceExecutions.AcquireAsync(request.ConversationId, ct);
+        if (request.LocalInferenceOnly)
+        {
+            // Each yield restores the consumer's context. Keep every move, including setup,
+            // compaction, tool dispatch, acceptance and disposal, inside the task restriction.
+            var events = RunCoreAsync(request, ct).GetAsyncEnumerator(ct);
+            try
+            {
+                while (true)
+                {
+                    bool moved;
+                    using (LocalInferenceTaskScope.Enter(true)) moved = await events.MoveNextAsync().ConfigureAwait(false);
+                    if (!moved) break;
+                    yield return events.Current;
+                }
+            }
+            finally
+            {
+                using (LocalInferenceTaskScope.Enter(true)) await events.DisposeAsync().ConfigureAwait(false);
+            }
+            yield break;
+        }
         if (!request.Assistance.Enabled || request.RequireSelectedRoute)
         {
             var selected = request.RequireSelectedRoute ? request with { Assistance = new() } : request;

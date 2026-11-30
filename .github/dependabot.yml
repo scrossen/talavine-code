@@ -1,12 +1,24 @@
 version: 2
 updates:
+  # One grouped pull request per ecosystem. Ungrouped updates were opening a
+  # separate pull request per package and per project (the test SDK and xunit
+  # runner are not on one version across projects), which left duplicate
+  # Dependabot pull requests open.
   - package-ecosystem: nuget
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      nuget:
+        patterns:
+          - "*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"

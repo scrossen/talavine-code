@@ -2,6 +2,7 @@ using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Coding.Routing;
 using SwarmCore.LlmRouting.Configuration;
+using SwarmCore.LlmRouting.LocalRuntime;
 
 namespace SwarmCode.Hosting;
 
@@ -69,6 +70,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
             {
                 Description = $"{provider} API (BYOK)",
                 Priority = priority++,
+                ReducedRefusal = LocalModelBehaviors.Classify(model).ReducedRefusal,
             });
         }
 
@@ -82,6 +84,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
                 Description = "Venice API (BYOK), tried first when another model declines a request",
                 Priority = priority++,
                 PreferOnDecline = true,
+                ReducedRefusal = true,
             });
         }
 

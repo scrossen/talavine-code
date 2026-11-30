@@ -75,12 +75,14 @@ public class LaneSeederTests
         Assert.Equal("Venice", lane.Provider);
         Assert.Equal("zai-org-glm-5-2", lane.Model);
         Assert.False(lane.PreferOnDecline);
+        Assert.False(lane.ReducedRefusal);
         // The decline fallback comes after the ordinary Venice lane: tried first only once another model declines.
         var fallback = options.Lanes[1];
         Assert.Equal(DefaultLaneSeeder.DeclineFallbackLaneName, fallback.Name);
         Assert.Equal("Venice", fallback.Provider);
         Assert.Equal("venice-uncensored-1-2", fallback.Model);
         Assert.True(fallback.PreferOnDecline);
+        Assert.True(fallback.ReducedRefusal);
         Assert.True(fallback.Priority > lane.Priority);
     }
 

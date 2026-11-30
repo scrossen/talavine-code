@@ -19,6 +19,17 @@ Browser access may expose authenticated accounts to authorized tools.
 Use the credential vault or provider environment variables. Do not put credentials
 in prompts or command arguments. Redaction reduces accidental disclosure but is
 not a guarantee that arbitrary tool output cannot contain sensitive data.
+
+Abliterated and uncensored models are third-party weights whose publishers say
+they refuse less often. Talavine Code does not audit those weights. A publisher
+label is not proof of what the checkpoint will do. When a turn hands off to one
+of those models, the rest of that turn asks before shell commands and other
+risky actions, even if the session is in the default `auto` mode. Choosing that
+model yourself keeps the permission mode you selected. An explicit deny rule
+still blocks a tool. An allow rule you already saved can still skip a prompt.
+A working directory is not an operating-system sandbox. Do not point a
+reduced-refusal model at credentials, production machines, or repositories you
+cannot afford to damage.
 Vault availability depends on platform keystore support; verify the active
 protection mode before storing sensitive values. Conversation and ordinary
 workspace files are not promised to be encrypted at rest.

@@ -1,0 +1,59 @@
+name: Bug report
+description: A reproducible problem in Talavine Code
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe a synthetic case. Do not paste API keys, password exports, personal messages, private repositories, or live profiles.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Use a scratch repository. Include the permission mode and whether a model hand-off occurred.
+      placeholder: |
+        1. Open a scratch repository
+        2. Select a model
+        3. Send this prompt...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Talavine Code version
+      description: The app version, or the git commit if you built from source.
+      placeholder: "1.0.3 or a commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows x64
+        - macOS Apple Silicon
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: sdk
+    attributes:
+      label: .NET SDK
+      description: Required for a source build. Leave blank if you used an installer.
+      placeholder: "11.0.100-rc.2 or n/a"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs
+      description: Remove secrets before pasting. A short excerpt is more useful than a full profile.
+    validations:
+      required: false

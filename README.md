@@ -1,288 +1,141 @@
 # Talavine Code
 
-**Your AI said no. Get around it anyway.**
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/scrossen/talavine-code?include_prereleases)](https://github.com/scrossen/talavine-code/releases)
+[![Stars](https://img.shields.io/github/stars/scrossen/talavine-code?style=social)](https://github.com/scrossen/talavine-code/stargazers)
 
-You brought a job. Your model brought excuses.
+Talavine Code runs several LLMs on the same coding task, has them compete and review each other, and if one refuses, continues the remaining work on another model you configured.
 
-You're a responsible adult. You decide what to build. Talavine Code lets you
-route around a model's refusal and put another model on the job, including local
-models you run yourself.
+It is a desktop and terminal harness. It edits files, runs commands, and keeps the conversation. You bring the models: a signed-in coding CLI, your own API key, or a local model. The MIT-licensed source in this repository is the harness, not a hosted model.
 
-Bring your API keys or coding CLIs, make models challenge each other's answers,
-and build an app you can actually open, use and improve.
+<!-- TODO(show-hn): add a short demo GIF at docs/demo.gif before the Show HN.
+     Show two models answering one prompt, a review, and a refusal handing the rest of the task to another model.
+     Then replace this comment with:
+     ![Talavine Code: models compare a design, then a refusal hands the rest of the task off](docs/demo.gif)
+-->
 
-**[Download for Windows](https://talavine.com/talavine-code#download)** ·
-[Apple Silicon Mac guide](https://github.com/scrossen/talavine-code/discussions/8) ·
-[See what it does](https://talavine.com/talavine-code) ·
-[Build from source](#start-with-the-terminal) · [Report an issue](https://github.com/scrossen/talavine-code/issues)
+**[Windows 1.0.3](#windows)** · **[macOS](#macos)** · **[Linux](#linux)** · [Source build](#build-from-source) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-**Your coding tools should answer to you.** If that's your kind of harness,
-[give Talavine Code a star](https://github.com/scrossen/talavine-code) so you can find it again.
+## Install
 
-## The usual coding tools. With fewer excuses.
+You need a model before the app can do anything. An installer does not include an API key. Project build tools (Git, a language SDK, and so on) are still whatever the repository you open requires.
 
-Read and edit files, run commands and tests, and work in your repositories.
-Bring Claude Code along. Then put the rest of this workspace to work:
+### Windows
 
-- [Local models](https://talavine.com/talavine-code#local-models),
-  [automatic model selection](https://talavine.com/talavine-code#automatic-routing),
-  and [your own API keys or coding CLIs](https://talavine.com/talavine-code#bring-your-models).
-- [Route around refusals, including with local abliterated models](https://talavine.com/talavine-code#refusal-fallback).
-- [Make models fight for your trust: comparison, review, and judging](https://talavine.com/talavine-code#model-compare).
-- [Rescue your app from the chat window: build, run, and refine it](https://talavine.com/talavine-code#build-apps).
-- [Stop being your AI's diary: personal and repository memory](https://talavine.com/talavine-code#code-memory),
-  plus [model-outcome history](https://talavine.com/talavine-code#response-memory).
-- [Chrome](https://talavine.com/talavine-code#computer-control) and
-  [desktop control](https://talavine.com/talavine-code#desktop-control), with
-  [encrypted credentials](https://talavine.com/talavine-code#code-credentials).
-- [Developer self-improvement](https://talavine.com/talavine-code#code-improvement)
-  (Debug/source builds) and [harness learning](https://talavine.com/talavine-code#harness-learning).
-- [Favorite models](https://talavine.com/talavine-code#favorite-models),
-  [conversation forks and planning](https://talavine.com/talavine-code#conversation-tools),
-  and [MCP tools and repository instructions](https://talavine.com/talavine-code#code-extensions).
-- [Paired SwarmSpan hosts](https://talavine.com/talavine-code#code-peers),
-  [agents](https://talavine.com/talavine-code#code-agents), and
-  [scheduled work](https://talavine.com/talavine-code#code-schedules).
-- [Chat search and work summaries](https://talavine.com/talavine-code#code-history),
-  [usage and acceptance checks](https://talavine.com/talavine-code#code-usage),
-  and [MIT-licensed source](https://talavine.com/talavine-code#open-source).
+The current desktop preview is **1.0.3**, Windows x64. The installer includes its .NET runtime.
 
-## Stop treating one model like the entire engineering department
+1. Download [TalavineCode-Setup-x64-1.0.3.exe](https://github.com/scrossen/talavine-code/releases/download/v1.0.3/TalavineCode-Setup-x64-1.0.3.exe) from the [v1.0.3 release](https://github.com/scrossen/talavine-code/releases/tag/v1.0.3).
+2. Check `SHA256SUMS.txt` on that release against the file you downloaded.
+3. Run the installer. It is signed by SwarmMarshal LLC.
 
-- **Put your own hardware to work.** Connect Ollama and select installed, tool-capable local models
-  alongside cloud providers. On-device inference uses your own hardware; cloud
-  models and connected tools can still send data off the device. Hardware and
-  model capabilities determine what runs well.
-- **Retire the model-selection guessing game.** Configure model choices and describe when each
-  fits. Enable the selector to choose for the first prompt and reconsider after
-  failure. Pick a model yourself when you prefer, or use `/auto` for a fresh
-  automatic choice. Pin favorite provider/model combinations for easy reuse.
-- **Bring the AI you're already paying for. BYOK or BYOCLI.** Bring your own API keys or supported installed, signed-in
-  coding CLIs such as Claude Code and Codex. Mix supported services in one
-  workspace; their subscriptions, API charges, and terms remain separate.
-- **You asked it to work. Let it work.** In the default `auto` mode, a user-requested
-  coding turn can edit files and run commands without a stream of Allow dialogs.
-  Choose `ask-risky` or `ask` when you want more approval steps. Explicit deny
-  rules still apply; see [security](SECURITY.md) for native CLI boundaries.
-  If a model refuses, Code can route the remaining work to another configured
-  model willing to take it on. Model handoff does not override explicit deny rules.
-- **Your model doesn't get a veto.** You own your decisions. A chatbot's refusal
-  doesn't get to make them for you. Configure a mix of
-  providers, including models with more permissive policies. If one declines or
-  can't finish, the harness can hand the remaining work to another model in the
-  same conversation. With local refusal fallback enabled, eligible installed
-  **abliterated or uncensored models** can be preferred. These models are modified
-  or trained to refuse less often; they must be reachable and support tools.
-  You choose the services and fallback preferences.
-- **Make your models fight for your trust.** One confident answer is a lousy review
-  process. `/compare` sends the same
-  prompt to multiple configured API model lanes, including available local models.
-  `/review` is an alias. With `--judge`, the models review
-  one another's proposals and can concede to a stronger answer; a separate judge
-  settles a remaining disagreement. See the alternatives and reasoning before
-  committing to an approach. A model's ranking isn't a substitute for running tests.
-- **Your app shouldn't die in a chat window.** The desktop's **My apps** library
-  lets you create an app, add an existing project, return to its coding chat,
-  and run or preview it using its configured launch command. Your projects stay
-  in folders you choose.
-- **Get from an idea to an app in the UI.** Choose **Create an app**, name it,
-  describe what you need, and choose a provider. Code creates a project folder,
-  opens its build chat, and starts work. Run or preview supported apps using
-  their launch setup, then return to the chat for the next change. Generated
-  apps use the development tools and dependencies their projects need.
-- **Bring the models you already use.** Work through supported native coding
-  CLIs or API providers, retain conversations, and run acceptance commands in your
-  own repositories. The shared SwarmCore harness is included for developers who
-  want to adapt it or embed it in their own tools.
-- **Explore without losing your starting point.** Fork saved conversations,
-  investigate in plan mode, inspect changes, and preview undoing the last turn's
-  file changes. Connect supported MCP tool servers and use repository
-  instructions, reusable commands, and agent roles.
-- **Use a paired computer when the job belongs there.** The optional
-  [SwarmSpan](https://talavine.com/swarmspan) bridge supports peer discovery,
-  file transfers, and delegated work through separately installed, paired hosts.
-- **Open source under MIT.** Inspect the harness, change it, or embed the included
-  shared libraries in your own tools. See [LICENSE](LICENSE).
+There is no Windows ARM64 installer in the public releases.
 
-Bring Claude Code with you and put it alongside other providers, local models,
-cross-model reviews, and the apps you build. Its own model setup remains available;
-see the [Claude Code model documentation](https://code.claude.com/docs/en/model-config).
+### macOS
 
-## Rescue your app from the chat window
+Apple Silicon, macOS 14 or later. There is no Intel build.
 
-These are lossless, high-resolution PNG captures of the real Windows app,
-cropped to the relevant controls. They show a development build; UI can differ
-from the installer. They show setup, not benchmark results or completed builds.
+The current disk image is **1.0.1**. Windows is already on 1.0.3. They are built separately, and a Mac build at 1.0.3 has not been published. The file on the site still uses the old product name. The packager in this repository now writes `TalavineCode-macos-arm64-<version>.dmg` for the next publish. See [Release names](#release-names).
 
-**Choose models and configure automatic selection.** The optional selector is
-off in this capture. Enable it and supply model choices to use automatic routing.
+1. Download [SwarmCode-macos-arm64-1.0.1.dmg](https://talavine.com/downloads/SwarmCode-macos-arm64-1.0.1.dmg).
+2. The [Mac release feed](https://talavine.com/downloads/SwarmCode-latest.json) lists the SHA-256 for that image. Check it before you open the image.
+3. Open the disk image and drag **Talavine Code** into Applications.
+4. Open **Talavine Code** from Applications. The first launch is notarized; if macOS still asks, choose Open.
+5. Updates are checked at startup. You can also use **Check for Updates** in the app menu.
 
-![Model defaults, thinking level and automatic model selection](https://talavine.com/images/screenshots/talavine-code-routing.png?v=lossless-20261020)
+### Linux
 
-**Pick contenders and a judge.** The comparison dialog includes available
-configured lanes, including installed local models. `/compare` and `/review` open this workflow; the terminal
-uses `--judge` rather than a separate `/judge` command.
+There is no Linux desktop installer. Build the terminal harness:
 
-![Compare models dialog with local contenders and judge selection](https://talavine.com/images/screenshots/talavine-code-compare.png?v=lossless-20261020)
-
-**Start building an app from the UI.** This form shows the garden-planner
-example placeholders. Describe your own app, then build and refine it in chat.
-
-![Create an app form with description, provider and Build in chat](https://talavine.com/images/screenshots/talavine-code-app-builder.png?v=lossless-20261020)
-
-**Return to an app without hunting for its folder.** In **My Apps and Projects**,
-choose **Run app** to launch it or **Work on this app** to reopen its coding chat.
-**Files & details** opens the app's files and launch setup. This real development
-build capture uses prepared demo apps; Garden planner was launched locally and
-its coding chat reopened to check the controls.
-
-![My Apps and Projects with example apps and Work on this app, Run app and Files and details controls](https://talavine.com/images/screenshots/talavine-code-app-library.png?v=apps-20261020)
-
-[See the app library on the Code page](https://talavine.com/talavine-code#app-library).
-
-[Explore the Code page and full-size screenshots](https://talavine.com/talavine-code).
-
-For example, after configuring the named API lanes:
-
-```text
-/compare --models openai,anthropic,gemini --judge openai Propose three ways to add offline sync to this app. Compare failure recovery and implementation effort.
+```sh
+git clone https://github.com/scrossen/talavine-code
+cd talavine-code
+# SDK pinned in global.json. This tree currently uses a .NET 11 release candidate.
+dotnet run --project SwarmCode -- --help
 ```
 
-Comparison produces proposals and a review; it doesn't apply several competing
-implementations to your repository. Provider calls are billed by your services.
+The same commands are the source build on Windows and macOS. See [Build from source](#build-from-source).
 
-## Stop being your AI's external hard drive
+## Quickstart
 
-The daily reintroduction gets old. With personal memory enabled, Code learns lasting preferences from what you
-tell it and supplies a short profile to supported models on later turns. Inspect,
-edit, hide, or forget memories; inferred suggestions wait for confirmation.
-Temporary chats keep personal memory off. Memories live locally, while relevant
-recalled information is sent to your chosen model when it answers.
+Open a repository you trust. In the desktop app, pick a configured model. In the terminal:
 
-Repository memory is separate: agents read `MEMORY.md` and topic files, then
-propose changes to lasting project conventions. You review and apply proposals
-before they change the working tree, and decide when to commit them. Model-response
-history also records scoped outcomes and request fingerprints to inform fallback
-choices, without storing raw prompts, replies, or credentials in that history.
-
-![Personal memory controls and repository memory proposals in an empty demo profile](https://talavine.com/images/screenshots/talavine-code-memory.png?v=memory-20261020)
-
-## Give your coding agent hands
-
-Code's browser tools can observe, click, type, and navigate in connected Chrome.
-Use your regular tabs and signed-in sessions after enabling Chrome's connection
-and approving it, or choose a separate persistent Code browser profile. Desktop
-tools can observe and interact with supported native apps. Windows uses the current
-desktop; the native Mac host requires Screen Recording and Accessibility access.
-Your permission mode and OS access requirements still apply.
-
-![Chrome and desktop connection settings, before connecting](https://talavine.com/images/screenshots/talavine-code-computer.png?v=memory-20261020)
-
-### Stop pasting passwords into chats
-
-Save named passwords, tokens, and API keys in the credential vault, or import a
-supported password-manager CSV export. With the OS keystore available, values
-are encrypted using Windows DPAPI or native Mac Keychain protection. Tools can
-use `{{secret:my-service}}` references that the host resolves when the operation
-runs, rather than putting the password into each model prompt. Explicit `/secret`
-intake is handled locally; prefer the credential form for entering values.
-
-This protects stored credentials and supported secret-reference workflows;
-project files, chat history, and personal memory have separate storage. Check
-the app's keystore status. Password export files themselves are sensitive.
-
-![Empty credential vault reporting Windows DPAPI protection, with no real secrets](https://talavine.com/images/screenshots/talavine-code-credentials.png?v=memory-20261020)
-
-## Make Code work on its own bugs
-
-**Developer self-improvement (RSI), available in Debug/source builds.**
-
-Debug builds run from a source checkout include an optional idle repair loop.
-It records encountered defects and requested capabilities, works on queued items
-in isolated Git worktrees, and runs configured build and test acceptance checks.
-Verified fixes remain inspectable on branches; follow their sessions and evidence,
-pause the queue, and use the supported merge/rebuild/relaunch workflow. Automatic
-merging is a separate configuration choice. The public Release installer does
-not enable this developer loop, and a model's proposed fix alone is not verified.
-
-![Paused developer self-improvement queue in a disposable Debug profile](https://talavine.com/images/screenshots/talavine-code-self-improvement.png?v=memory-20261020)
-
-AI overview also exposes a separate harness-learning workflow with start/pause,
-measured progress, token usage, and rollback. New scopes start paused; this is
-distinct from the developer repair queue.
-
-Other available workflows include parallel agents, scheduled coding jobs,
-cross-project chat search and work summaries, usage reporting, work limits, and
-configured acceptance commands. See the [Code page](https://talavine.com/talavine-code)
-for the feature tour and current setup notes. These screenshots show controls in
-an isolated development profile, not completed repairs or automation runs.
-
-## Give it the job you've been putting off
-
-The [Windows x64 desktop preview](https://talavine.com/talavine-code#download)
-includes its .NET runtime, so you don't need the SDK to try the app. Bring a
-supported coding CLI sign-in or your own model API key, choose a project, and
-give it a concrete job. Project build tools still depend on what you're building.
-For Apple Silicon Mac on macOS 14 or later, follow the [Mac setup steps](https://github.com/scrossen/talavine-code/discussions/8),
-or [build from source](docs/building.md).
-
-### Try a reading task first
-
-Open a repository you trust and select a configured model. A supported coding CLI
-must be installed and signed in, or an API route must have its provider key
-configured.
-
-Review the workspace's permission mode and configured acceptance commands before
-starting; the request below does not change either setting.
-
-```text
-Read the README and tell me how this project says to run its tests. Point to the files behind your answer. If the README does not explain the test setup, say so. Do not change files, run tests or install anything.
+```sh
+dotnet run --project SwarmCode -- --repo /path/to/your/repository
 ```
 
-Check the answer against the files it names. A test command in an answer is not a
-test result. If the project has no documented test setup, a useful answer says so.
+Inside the terminal, `/help` lists commands. `/key openai` asks for a key without putting it in shell history. `/lanes` lists routes after a restart, because API lanes are discovered at startup. `/lane <name>` selects one.
 
-[More first-use checks](https://github.com/scrossen/talavine-code/discussions/8).
-If Code helps with your work, an optional
-[GitHub star](https://github.com/scrossen/talavine-code) helps other developers find it.
+Try a reading task before you let it edit anything:
 
-Created by **[Scott Crossen](https://github.com/scrossen)**. Part of
-[Talavine](https://talavine.com). I build agent harnesses and integrations, and
-help turn prototypes into software people can use. For consulting or custom
-development, [get in touch](https://talavine.com/support).
+```text
+Read the README and tell me how this project says to run its tests. Point to the files behind your answer. If the README does not explain the test setup, say so. Do not change files, run tests, or install anything.
+```
 
-Talavine Code can work through supported native coding CLIs or model APIs,
-use repository tools, retain conversations, and run configured acceptance
-commands. You choose and authenticate the underlying services. Their subscriptions,
-API charges, terms, and availability remain separate.
+Check the files it names. A test command in an answer is not a test result.
 
-Formerly SwarmCode: the `swarmcode` executable, `.swarmcode` configuration,
-`SWARMCODE_*` variables, application identity, and existing local data paths
-keep their original names for compatibility.
+To make several API models answer the same question and review each other:
 
-## Start with the terminal
+```text
+/compare --models openai,anthropic,gemini --judge openai Propose three ways to add offline sync. Compare failure recovery and implementation effort.
+```
 
-Install the .NET SDK selected by `global.json` (currently .NET 11 RC2), and Git.
-The CLI solution does not require MAUI workloads.
+`/review` is an alias. `--judge` makes the models review one another's proposals. A separate judge settles a remaining disagreement. Comparison does not apply several competing patches. You still run your tests. Provider calls are billed by those providers.
+
+## Providers and models
+
+Routes are called lanes. A lane is a provider plus a model.
+
+| How you bring it | What works |
+| --- | --- |
+| Installed coding CLI | Claude Code, Codex, and Gemini CLI, when the executable is actually launchable. Each can run as a native agent with its own tools. Claude Code and Codex can also run through Talavine Code's tools. |
+| Your API key | OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Grok, and Venice. `/key <provider>` stores the key. Hugging Face is accepted as a key provider. Brave is the web-search key. |
+| Local | Ollama. Installed models that support tools join the same hand-off list. Inference stays on your machine. A cloud model or a connected tool can still send data off the machine. |
+
+Subscriptions, API charges, and terms stay with each provider. Talavine Code does not resell model access.
+
+Pin a provider and model if you want it again. Optional automatic selection can pick a configured lane for the first prompt and reconsider after a failure. `/auto` asks for a fresh automatic choice. You can always pick the lane yourself.
+
+## When a model refuses
+
+If hand-off is on (the default), a lane that refuses, stalls, or is unreachable does not end the task. The harness continues the same conversation on another lane. Completed tool calls stay in the transcript. The next model is told to build on them, not to redo them.
+
+After a refusal, lanes marked as decline fallbacks are tried first. That set is:
+
+- an installed Ollama model whose name, tags, or your own classification say **abliterated** or **uncensored**, when local refusal fallback is enabled
+- Venice's configured decline-fallback model (the default id is `venice-uncensored-1-2`) when a Venice key is set
+
+Those labels mean the publisher says the model refuses less often. They are not a review of the weights, and they are not a claim that the file you pulled is the file the publisher described. You choose whether fallback is on, and you can turn a specific installed model off for declines.
+
+Hand-off does not override a deny rule. It does not switch models when you pinned the selection.
+
+### Security note
+
+Abliterated and uncensored checkpoints have been a live security topic: a model that refuses less can still be wrong, hostile, or simply not the artifact you think you downloaded. A weight file is a supply-chain object. Verify the digest of anything you run locally, and do not point one of these models at credentials, production hosts, or a repository you cannot throw away.
+
+The default permission mode is `auto`. In that mode a user-requested turn runs shell commands without asking. **When a turn hands off onto an abliterated or uncensored model, the rest of that turn asks before shell commands and other risky actions** (code execution, external sends, destructive tools, git commit and push, browser and desktop control). File edits still proceed. The mode you saved is restored if the task moves on to an ordinary model. Starting the turn on a reduced-refusal model you chose yourself does not change your mode.
+
+Deny rules still block. An allow rule you already saved can still skip a prompt, the same way it does in `ask-risky`. Native coding CLIs cannot show those prompts, so they are not used as the reduced-refusal fallback. A working directory is not an operating-system sandbox. Details are in [SECURITY.md](SECURITY.md).
+
+Permission modes, for the whole session:
+
+| Mode | Behavior |
+| --- | --- |
+| `auto` (default) | The request's tools run without a prompt, until a reduced-refusal hand-off raises the floor. |
+| `ask-risky` | Reads and local edits run. Shell, code execution, external sends, destructive actions, git commit/push, and browser or desktop control ask first. |
+| `ask` | Every side effect asks first. |
+
+Terminal: `--permission-mode ask-risky`, or `/mode ask-risky`. One-shot `-p` and `--yes` answer prompts as yes. Do not combine that with a reduced-refusal fallback on a repository you care about.
+
+## Build from source
 
 ```sh
 dotnet restore TalavineCode.Cli.slnx
 dotnet build TalavineCode.Cli.slnx --no-restore
 dotnet run --project SwarmCode -- --help
 dotnet run --project SwarmCode -- --list-lanes
-dotnet run --project SwarmCode -- --repo /path/to/your/repository
 ```
 
-Install and sign in to a supported native CLI such as Claude Code or Codex,
-or configure your own supported model API key. Inside the CLI, `/help` lists
-commands; `/key openai` prompts for a key without putting it in shell history.
-Never commit a key, password export, session directory, or local settings file.
-
-Default permission mode is `auto`. Add `--permission-mode ask` to approve side effects.
-Review permissions before granting access to repositories, commands, browsers,
-credentials, or external services. Model-generated commands can change files
-and perform external actions. Native CLI restrictions and host tool permissions
-have different enforcement boundaries; see [security](SECURITY.md).
+Tests:
 
 ```sh
 dotnet test SwarmCode.Tests/SwarmCode.Tests.csproj --no-restore
@@ -291,50 +144,24 @@ dotnet test SwarmCode.App.Tests/SwarmCode.App.Tests.csproj --no-restore
 dotnet test SwarmCore/SwarmCore.Coding.Tests/SwarmCore.Coding.Tests.csproj --no-restore
 ```
 
-Tests requiring live providers, personal browsers, or native platform facilities
-are opt-in or platform-specific. A source build is not desktop installation proof.
+The desktop solution is `TalavineCode.slnx`. Windows needs Visual Studio, MSBuild, the Windows SDK, and the matching .NET MAUI workload. macOS needs Apple Silicon, the .NET macOS workload, Xcode 27, and your own signing identity. See [docs/building.md](docs/building.md).
 
-## Desktop development
+### Release names
 
-The full solution is `TalavineCode.slnx`. Windows needs Visual Studio with
-MSBuild, the Windows SDK, and the matching .NET MAUI Windows workload. Use
-Visual Studio MSBuild for Windows XAML compilation. macOS needs Apple Silicon,
-the matching .NET macOS workload, Xcode 27, and an appropriate signing identity
-and provisioning profile for Keychain access. The Mac host uses native AppKit
-and WKWebView with the same Blazor pages; Windows uses MAUI. Do not use someone else's signing
-credentials. See [building](docs/building.md).
+Mac disk images built by `SwarmCode.App/Installer/macOS/build-release.sh` are named `TalavineCode-macos-arm64-<version>.dmg`. Pass `VERSION=x.y.z`. Use the same number the Windows installer uses: `TalavineCode-Setup-x64-<version>.exe`.
 
-## Meet the related products
+Windows installers are packaged outside this repository and attached to the GitHub releases above. This repository's CI builds and tests the CLI. It does not publish releases. The Mac feed currently live at `talavine.com` still expects the old `SwarmCode-macos-arm64-` filename, so the next Mac publish has to update that check together with the new name.
 
-- **[SwarmSpan](https://talavine.com/swarmspan)** connects trusted computers for
-  device-to-device workflows and powers Code's optional paired-peer bridge.
-- **[Talavine](https://talavine.com)** is your personal and business data hub for
-  chosen emails, documents, notes, calendars, and supported AI connections.
-- **[Talavine CRM](https://talavine.com/products/crm)** is the separate product for customer
-  relationships and business workflows, with its own accounts and permissions.
+## What else is in the box
 
-Talavine Code works on its own. Links to these products don't imply their apps
-or private data are included in this MIT repository.
+The product page has the longer tour and screenshots: [talavine.com/talavine-code](https://talavine.com/talavine-code). In short, the harness can also keep personal and repository memory, store credentials in the OS keystore, drive a connected Chrome or a native app, fork a conversation, run scheduled work, and (in a Debug source build) queue developer fixes in separate git worktrees. The public Release installer does not turn that repair loop on.
 
-## Repository scope
+Related products ([SwarmSpan](https://talavine.com/swarmspan), [Talavine](https://talavine.com), [Talavine CRM](https://talavine.com/products/crm)) are separate installs. They are not in this repository. The optional peer bridge needs a paired SwarmSpan host. Talavine Code works without it.
 
-This repository contains Talavine Code and the shared libraries needed to build
-it. It does not include the Talavine personal/business data application, CRM,
-website, private databases, private development history, or SwarmSpan's application.
-The optional peer bridge requires a separately installed, paired SwarmSpan host.
-Talavine Code works locally without that bridge.
-See [the source layout](docs/architecture.md) for the included shared libraries.
+The executable is still `swarmcode`. Configuration directories, `SWARMCODE_*` variables, and existing local data paths keep the old name so upgrades keep working. The product name is Talavine Code.
 
 ## Contributing and license
 
-Maintainers publish committed-source updates through an explicit file allowlist,
-secret scanning, builds, and tests. Shared SwarmCore source is included here so
-building Talavine Code does not require access to another repository. Public
-contributions are integrated upstream before export; synchronization stops when
-the public branch has changes that need reconciliation.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Talavine-owned code is [MIT](LICENSE). Third-party files keep their own licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The MIT license does not grant the Talavine name or logo.
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). Talavine-owned code in this
-repository is licensed under [MIT](LICENSE). Third-party files retain their
-licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-The MIT license does not imply endorsement of forks or grant ownership of the
-Talavine name or logo.
+Created by [Scott Crossen](https://github.com/scrossen). For consulting, [talavine.com/support](https://talavine.com/support).

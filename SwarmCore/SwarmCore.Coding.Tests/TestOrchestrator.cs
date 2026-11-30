@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using SwarmCore.Coding.Permissions;
 using SwarmCore.Coding.Routing;
 
 namespace SwarmCore.Coding.Tests;
@@ -20,7 +21,7 @@ internal static class TestOrchestrator
         services.AddSingleton<ICodingWorkspaceResolver>(new FixedWorkspace(new CodingWorkspace { RepositoryRoot = Workspace }));
         provider = services.BuildServiceProvider();
         return new CodingTurnOrchestrator(provider.GetRequiredService<IServiceScopeFactory>(), Options.Create(coding),
-            NullLogger<CodingTurnOrchestrator>.Instance, health);
+            NullLogger<CodingTurnOrchestrator>.Instance, health, activePermissions: provider.GetService<ActiveCodingPermissions>());
     }
 
     internal sealed class FixedWorkspace(CodingWorkspace? workspace) : ICodingWorkspaceResolver

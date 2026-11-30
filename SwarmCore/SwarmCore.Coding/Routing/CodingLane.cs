@@ -28,6 +28,13 @@ public sealed record CodingLane(string Name, string Provider, string Model)
     /// </summary>
     public bool PreferOnDecline { get; init; }
 
+    /// <summary>
+    /// The route is an abliterated or uncensored model (a publisher label or the person's own classification).
+    /// A hand-off onto this lane raises the turn's permission floor so shell commands ask first. Starting a
+    /// turn on the lane the person chose does not. The label is not an independent audit of the weights.
+    /// </summary>
+    public bool ReducedRefusal { get; init; }
+
     public string Route => $"{Provider}/{Model}";
 
     /// <summary>

@@ -139,6 +139,14 @@ public sealed record CodingPermissionPolicy
 
     /// <summary>The stricter of two modes (an agent never runs with less caution than the session that started it).</summary>
     public static CodingPermissionMode Stricter(CodingPermissionMode a, CodingPermissionMode b) => (CodingPermissionMode)Math.Max((int)a, (int)b);
+
+    /// <summary>
+    /// The floor used when a turn hands off to a reduced-refusal model. <see cref="CodingPermissionMode.Auto"/>
+    /// becomes <see cref="CodingPermissionMode.AskRisky"/>, so shell commands and other risky actions ask first.
+    /// Stricter modes stay as they are. Deny rules and explicit allow rules are unchanged: an allow rule the
+    /// person already saved still skips the prompt, the same way it does in ask-risky mode.
+    /// </summary>
+    public CodingPermissionPolicy WithRiskyCommandFloor() => this with { Mode = Stricter(Mode, CodingPermissionMode.AskRisky) };
 }
 
 /// <summary>
@@ -147,7 +155,12 @@ public sealed record CodingPermissionPolicy
 /// </summary>
 public sealed class ActiveCodingPermissions
 {
-    private readonly ConcurrentDictionary<string, CodingPermissionPolicy> _active = new(StringComparer.Ordinal);
+    private sealed class Slot(CodingPermissionPolicy policy)
+    {
+        public CodingPermissionPolicy Policy { get; set; } = policy;
+    }
+
+    private readonly ConcurrentDictionary<string, Slot> _active = new(StringComparer.Ordinal);
     private sealed record Bound(string ConversationId, CodingPermissionPolicy? Policy);
     private readonly AsyncLocal<Bound?> _bound = new();
     internal IDisposable BindBridgePolicy(string conversationId, CodingPermissionPolicy? policy)
@@ -159,22 +172,32 @@ public sealed class ActiveCodingPermissions
 
     public CodingPermissionPolicy? Get(string? conversationId)
         => _bound.Value is { } bound && bound.ConversationId == conversationId ? bound.Policy
-            : conversationId is not null && _active.TryGetValue(conversationId, out var policy) ? policy : null;
+            : conversationId is not null && _active.TryGetValue(conversationId, out var slot) ? slot.Policy : null;
+
+    /// <summary>
+    /// Replaces the policy for a conversation that already has one. The original <see cref="Enter"/> handle still
+    /// removes that conversation's slot when the turn ends. No-op when nothing is active.
+    /// </summary>
+    public void Replace(string conversationId, CodingPermissionPolicy policy)
+    {
+        if (_active.TryGetValue(conversationId, out var slot)) slot.Policy = policy;
+    }
 
     public IDisposable Enter(string conversationId, CodingPermissionPolicy policy)
     {
-        _active[conversationId] = policy;
-        return new Exit(this, conversationId, policy);
+        var slot = new Slot(policy);
+        _active[conversationId] = slot;
+        return new Exit(this, conversationId, slot);
     }
 
-    private sealed class Exit(ActiveCodingPermissions owner, string conversationId, CodingPermissionPolicy policy) : IDisposable
+    private sealed class Exit(ActiveCodingPermissions owner, string conversationId, Slot slot) : IDisposable
     {
         private int _disposed;
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            owner._active.TryRemove(new KeyValuePair<string, CodingPermissionPolicy>(conversationId, policy));
+            owner._active.TryRemove(new KeyValuePair<string, Slot>(conversationId, slot));
         }
     }
 }

@@ -62,3 +62,11 @@ The build script runs `scripts/verify-swarmcode-native-macos.sh` to check the
 bundle, signature, runtime, and CLI bridge. It requires `rg` (ripgrep) alongside
 the native Apple command-line tools. Native interaction and Keychain acceptance
 still require a Mac; the Windows CI lane does not establish those results.
+
+A notarized disk image is produced by `SwarmCode.App/Installer/macOS/build-release.sh`
+with `VERSION` set to the same `x.y.z` used for the Windows installer. The disk
+image is named `TalavineCode-macos-arm64-$VERSION.dmg`. The Windows installer
+name for that version is `TalavineCode-Setup-x64-$VERSION.exe`. Windows packaging
+is not in this repository. The copy of the Mac feed published today still uses
+the older `SwarmCode-macos-arm64-` filename; the private site check has to accept
+the new name before the next Mac publish.

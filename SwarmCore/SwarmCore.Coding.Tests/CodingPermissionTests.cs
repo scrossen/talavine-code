@@ -98,6 +98,44 @@ public class CodingPermissionTests
     }
 
     [Fact]
+    public void Reduced_refusal_floor_asks_for_shell_without_dropping_stricter_modes_or_rules()
+    {
+        var auto = Policy(CodingPermissionMode.Auto).WithRiskyCommandFloor();
+        Assert.Equal(CodingPermissionMode.AskRisky, auto.Mode);
+        Assert.Equal(CodingPermissionVerdict.Ask, auto.Decide("shell.exec", ToolSideEffect.Exec).Verdict);
+        Assert.Equal(CodingPermissionVerdict.Ask, auto.Decide("shell.background.start", ToolSideEffect.Exec).Verdict);
+        Assert.Equal(CodingPermissionVerdict.Run, auto.Decide("code.edit_file", ToolSideEffect.WritesLocal).Verdict);
+        Assert.Equal(CodingPermissionVerdict.Run, auto.Decide("grep", ToolSideEffect.ReadOnly).Verdict);
+
+        Assert.Equal(CodingPermissionMode.Ask, Policy(CodingPermissionMode.Ask).WithRiskyCommandFloor().Mode);
+        Assert.Equal(CodingPermissionMode.AskRisky, Policy(CodingPermissionMode.AskRisky).WithRiskyCommandFloor().Mode);
+
+        var allowed = Policy(CodingPermissionMode.Auto, allow: ["shell.*"]).WithRiskyCommandFloor();
+        Assert.Equal(CodingPermissionVerdict.Run, allowed.Decide("shell.exec", ToolSideEffect.Exec).Verdict);
+        Assert.Equal(CodingPermissionVerdict.Ask, allowed.Decide("git.push", ToolSideEffect.ExternalSend).Verdict);
+
+        var denied = Policy(CodingPermissionMode.Auto, deny: ["shell.exec"]).WithRiskyCommandFloor();
+        Assert.Equal(CodingPermissionVerdict.Deny, denied.Decide("shell.exec", ToolSideEffect.Exec).Verdict);
+    }
+
+    [Fact]
+    public async Task Replacing_the_active_policy_is_what_the_guard_sees_until_the_turn_ends()
+    {
+        var active = new ActiveCodingPermissions();
+        var guard = new CodingPermissionGuard(active);
+        using (active.Enter("c", Policy(CodingPermissionMode.Auto)))
+        {
+            Assert.False((await guard.InspectAsync(new("shell.exec", ToolSideEffect.Exec, new object(), "c"))).RequiresApproval);
+            active.Replace("c", Policy(CodingPermissionMode.Auto).WithRiskyCommandFloor());
+            var ask = await guard.InspectAsync(new("shell.exec", ToolSideEffect.Exec, new object(), "c"));
+            Assert.True(ask.RequiresApproval);
+            var edit = await guard.InspectAsync(new("code.edit_file", ToolSideEffect.WritesLocal, new object(), "c"));
+            Assert.False(edit.RequiresApproval);
+        }
+        Assert.False((await guard.InspectAsync(new("shell.exec", ToolSideEffect.Exec, new object(), "c"))).RequiresApproval);
+    }
+
+    [Fact]
     public void Stricter_never_loosens()
     {
         Assert.Equal(CodingPermissionMode.Ask, CodingPermissionPolicy.Stricter(CodingPermissionMode.Auto, CodingPermissionMode.Ask));

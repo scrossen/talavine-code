@@ -483,7 +483,9 @@ public sealed class TaskWorktreeSnapshot : IDisposable
             if (failure is { } failed) throw new InvalidOperationException(GitProcess.ErrorText(failed.ExitCode, failed.Stdout, failed.Stderr));
             drivers = overrides;
         }
-        var (exit, output, error) = await GitProcess.RunWithDriversAsync(root, args, drivers, GitTimeout, ct, environment ?? ReadOnlyGit, input).ConfigureAwait(false);
+        // The host-owned scratch index and its lock may exceed the Windows path limit.
+        var arguments = OperatingSystem.IsWindows() ? ["-c", "core.longpaths=true", .. args] : args;
+        var (exit, output, error) = await GitProcess.RunWithDriversAsync(root, arguments, drivers, GitTimeout, ct, environment ?? ReadOnlyGit, input).ConfigureAwait(false);
         if (exit != 0) throw new InvalidOperationException(GitProcess.ErrorText(exit, output, error));
         return output;
     }

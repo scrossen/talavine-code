@@ -62,6 +62,23 @@ public sealed class TaskWorktreeSnapshotTests : TempDirTest
     }
 
     [GitFact]
+    public async Task Snapshot_preview_uses_a_deep_scratch_index_without_changing_the_source_index()
+    {
+        var root = InitRepository();
+        Git(root, "config", "core.longpaths", "false");
+        Write(root, "stage.txt", "unsaved local change\n");
+        var index = File.ReadAllBytes(IndexPath(root));
+        var choices = await TaskWorktrees.ListAsync(root);
+        var branch = Assert.Single(choices.Branches);
+        var scratch = Path.Combine(Tmp, new string('s', 120), new string('t', 120));
+
+        var preview = await TaskWorktreeSnapshot.PreviewAsync(choices, branch, scratch);
+
+        Assert.Contains(preview.Files, file => file.Path == "stage.txt" && file.Working == 'M');
+        Assert.Equal(index, File.ReadAllBytes(IndexPath(root)));
+    }
+
+    [GitFact]
     public async Task Same_length_and_timestamp_changes_after_preview_refuse_creation()
     {
         var root = InitRepository();

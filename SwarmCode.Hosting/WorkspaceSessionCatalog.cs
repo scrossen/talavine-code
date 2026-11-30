@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Abstractions.LlmRouting.Decisions;
+using SwarmCore.Abstractions.Storage;
 using SwarmCore.Coding.Agents;
 
 namespace SwarmCode.Hosting;
@@ -265,14 +266,7 @@ public sealed partial class WorkspaceSessionCatalog
             await prepare(source, fork).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             doc.Sessions.Add(fork);
-            var tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(doc, Json), ct).ConfigureAwait(false);
-                File.Move(tmp, _path, overwrite: true);
-                Remember(doc);
-            }
-            finally { if (File.Exists(tmp)) File.Delete(tmp); }
+            await SaveUnderLeaseAsync(doc, ct).ConfigureAwait(false);
         }
         finally { _gate.Release(); }
         Changed?.Invoke();
@@ -461,7 +455,8 @@ public sealed partial class WorkspaceSessionCatalog
         try
         {
             await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(doc, Json), ct).ConfigureAwait(false);
-            File.Move(tmp, _path, overwrite: true);
+            TransientFileLock.Retry(() => File.Move(tmp, _path, overwrite: true),
+                accessDeniedIsTransient: OperatingSystem.IsWindows(), canRetry: () => !ct.IsCancellationRequested);
             committed?.Invoke(doc);
             if (remember) Remember(doc);
         }
@@ -522,8 +517,13 @@ public sealed partial class WorkspaceSessionCatalog
     }
 
     private async Task<Document> ParseAsync(CancellationToken ct)
-        => JsonSerializer.Deserialize<Document>(await File.ReadAllTextAsync(_path, ct).ConfigureAwait(false), Json)
-           ?? throw new InvalidDataException("Session index is empty or invalid.");
+    {
+        await using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete, bufferSize: 4096, useAsync: true);
+        using var reader = new StreamReader(stream);
+        return JsonSerializer.Deserialize<Document>(await reader.ReadToEndAsync(ct).ConfigureAwait(false), Json)
+            ?? throw new InvalidDataException("Session index is empty or invalid.");
+    }
 
     private (DateTime WriteUtc, long Length)? Stamp()
     {

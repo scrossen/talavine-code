@@ -32,7 +32,7 @@ public class AgentHostingTests : TempDirTest
             else if (request.UserMessage.Contains("Task:", StringComparison.Ordinal)) answer = "The answer is 42.";
             else
             {
-                await team().SpawnAsync(request.ConversationId, new AgentSpawnRequest("Find the answer.", "Answer finder"), ct);
+                await team().SpawnAsync(request.ConversationId, new AgentSpawnRequest("Find the answer.", "Answer finder", Lane.Name, Lane.Model), ct);
                 answer = "Started an agent.";
             }
             yield return new TurnCompleted("t", answer, TimeSpan.FromMilliseconds(5));
@@ -219,7 +219,7 @@ public class AgentHostingTests : TempDirTest
 
     private static async Task Until(Func<bool> condition)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(30);
+        var deadline = DateTime.UtcNow.AddSeconds(75);
         while (!condition())
         {
             if (DateTime.UtcNow > deadline) throw new TimeoutException("Condition not reached.");

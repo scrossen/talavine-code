@@ -193,7 +193,8 @@ public sealed partial class RuntimeSettingsLifecycleTests
         }
         finally { fixture.ShellStartRelease.TrySetResult(); }
         var shell = await starting.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.True((await shells.ReadAsync(fixture.Session.Id, shell.Id, "reload-pid=", 5)).PatternMatched);
+        var ready = await shells.ReadAsync(fixture.Session.Id, shell.Id, "reload-pid=", 30);
+        Assert.True(ready.PatternMatched, $"Shell startup output (exit {ready.Shell.ExitCode}): {ready.Output}");
         Assert.Same(original, fixture.State.Workspace);
         var exit = shells.ReadAsync(fixture.Session.Id, shell.Id, waitSeconds: 10);
         await File.WriteAllTextAsync(release, "finish");

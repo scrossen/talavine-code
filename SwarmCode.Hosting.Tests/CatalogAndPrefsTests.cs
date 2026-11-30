@@ -53,6 +53,33 @@ public class WorkspaceSessionCatalogTests : TempDirTest
         Assert.NotNull(await first.GetAsync(b.Id));
     }
 
+    [WindowsJobFileFact]
+    public async Task A_brief_reader_lock_does_not_lose_a_rename_or_restore_a_deleted_session()
+    {
+        var first = new WorkspaceSessionCatalog(Paths);
+        var second = new WorkspaceSessionCatalog(Paths);
+        var keep = await first.CreateAsync(Repo("keep"));
+        var remove = await first.CreateAsync(Repo("remove"));
+        var index = Paths.SessionIndexPath;
+        var scratch = Path.GetDirectoryName(index)!;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task rename;
+        Task delete;
+        using (new FileStream(index, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            rename = Task.Run(() => first.RenameAsync(keep.Id, "Renamed", deadline.Token));
+            while (!rename.IsCompleted && !Directory.EnumerateFiles(scratch, "*.tmp").Any())
+                await Task.Delay(5, deadline.Token);
+            delete = Task.Run(() => second.DeleteAsync(remove.Id, deadline.Token));
+            await Task.WhenAny(rename, Task.Delay(80, deadline.Token));
+        }
+        await Task.WhenAll(rename, delete).WaitAsync(deadline.Token);
+        await first.RenameAsync(remove.Id, "Late edit", deadline.Token);
+        var saved = Assert.Single(await new WorkspaceSessionCatalog(Paths).ListAsync());
+        Assert.Equal((keep.Id, "Renamed"), (saved.Id, saved.Title));
+        Assert.Empty(Directory.EnumerateFiles(scratch, "*.tmp"));
+    }
+
     [Fact]
     public async Task Touch_SetsLane_AndReplacesDefaultTitleOnce()
     {

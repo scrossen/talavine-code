@@ -10,7 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="../SwarmCore.Abstractions/SwarmCore.Abstractions.csproj" />
     <PackageReference Include="b2xtranslator.doc" Version="1.0.2" />
-    <PackageReference Include="PdfPig" Version="0.1.14" />
+    <PackageReference Include="PdfPig" Version="0.1.16" />
     <EmbeddedResource Include="LegacyWordRoots.xml" LogicalName="ILLink.Descriptors.xml" />
     <InternalsVisibleTo Include="SwarmCore.Knowledge.Tests" />
     <None Update="ThirdPartyNotices/b2xtranslator.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

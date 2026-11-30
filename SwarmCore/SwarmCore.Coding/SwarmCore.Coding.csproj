@@ -8,9 +8,9 @@
     <Authors>Scott Crossen</Authors>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
     <PackageReference Include="System.Drawing.Common" Version="11.0.0" />
-    <PackageReference Include="PdfPig" Version="0.1.14" />
+    <PackageReference Include="PdfPig" Version="0.1.16" />
     <ProjectReference Include="..\SwarmCore.Agent\SwarmCore.Agent.csproj" />
     <ProjectReference Include="..\SwarmCore.RemoteControl.Platform\SwarmCore.RemoteControl.Platform.csproj" />
     <ProjectReference Include="..\SwarmCore.Missions\SwarmCore.Missions.csproj" />

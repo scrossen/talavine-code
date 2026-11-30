@@ -144,9 +144,18 @@ public sealed class AgentGoalReportDeliveryTests : TempDirTest
             {
                 if (Interlocked.Increment(ref ParentCalls) == 1)
                 {
-                    await team().SpawnAsync(ParentId, new("Check the first saved receipt.", "First check"), ct);
-                    await team().SpawnAsync(ParentId, new("Check the second saved receipt.", "Second check"), ct);
-                    ChildrenStarted.TrySetResult();
+                    try
+                    {
+                        // Keep this report-delivery fixture on its scripted route.
+                        await team().SpawnAsync(ParentId, new("Check the first saved receipt.", "First check", Lane.Name, Lane.Model), ct);
+                        await team().SpawnAsync(ParentId, new("Check the second saved receipt.", "Second check", Lane.Name, Lane.Model), ct);
+                        ChildrenStarted.TrySetResult();
+                    }
+                    catch (Exception error)
+                    {
+                        ChildrenStarted.TrySetException(error);
+                        throw;
+                    }
                     await Task.Delay(Timeout.InfiniteTimeSpan, ct);
                 }
                 foreach (var child in await team().WaitAsync(ParentId, null, true, TimeSpan.FromSeconds(1), ct)) Collected.Enqueue(child.Id);

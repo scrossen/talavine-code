@@ -5,6 +5,8 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/../../.." && pwd -P)"
 version="${VERSION:?Set VERSION to an exact x.y.z release version}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+# shellcheck disable=SC1091
+source "$repo/scripts/release-names.sh"
 export MACOS_NOTARY_KEYCHAIN_PROFILE="${MACOS_NOTARY_KEYCHAIN_PROFILE:?A verified notarytool Keychain profile is required}"
 export CONFIGURATION=Release
 # Refuse development signing before starting the build.
@@ -16,7 +18,7 @@ xcrun notarytool history --keychain-profile "$MACOS_NOTARY_KEYCHAIN_PROFILE" >/d
 output="${SWARMCODE_RELEASE_DIR:-$repo/.artifacts/swarmcode-release/$version}"
 mkdir -p "$output/evidence"
 output="$(cd "$output" && pwd -P)"
-dmg="$output/SwarmCode-macos-arm64-$version.dmg"
+dmg="$output/$talavine_code_mac_dmg"
 [[ ! -e "$dmg" ]] || { echo 'An installer already exists; verify/resume it without rebuilding.' >&2; exit 1; }
 "$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.App.Tests/SwarmCode.App.Tests.csproj" -c Release --logger "trx;LogFileName=$output/evidence/app-tests.trx"
 "$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.Hosting.Tests/SwarmCode.Hosting.Tests.csproj" -c Release --filter 'FullyQualifiedName~MacDataPathCompatibilityTests|FullyQualifiedName~MacVaultBridgeTests|FullyQualifiedName~SecretsTests|FullyQualifiedName~HostToolBridgeHostingTests|FullyQualifiedName~McpBridgeToolsTests' --logger "trx;LogFileName=$output/evidence/hosting-tests.trx"

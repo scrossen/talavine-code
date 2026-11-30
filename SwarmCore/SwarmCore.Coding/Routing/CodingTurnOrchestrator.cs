@@ -66,6 +66,14 @@ public sealed partial class CodingTurnOrchestrator(
     /// <summary>Name of the lane built from <see cref="CodingTurnRequest.RouteProvider"/>/<see cref="CodingTurnRequest.RouteModel"/>.</summary>
     public const string SelectedRouteLane = "selected";
 
+    /// <summary>Shown when a hand-off lands on an abliterated or uncensored model. Not included in that model's prompt.</summary>
+    public const string ReducedRefusalApprovalNotice =
+        "Reduced-refusal fallback (an abliterated or uncensored publisher label, not an independent review of the weights). Shell commands and other risky actions now ask for approval. Deny rules still block a tool. An allow rule you already saved can still skip a prompt.";
+
+    /// <summary>Why a native lane is not used as a reduced-refusal fallback.</summary>
+    public const string ReducedRefusalNativeLaneBlock =
+        "a reduced-refusal fallback has to run on host tools so shell commands can ask for approval; native lanes run their own tools without those prompts";
+
     private readonly LaneHealthTracker _health = health ?? new LaneHealthTracker();
     private readonly ActiveCodingWorkspaces _active = activeWorkspaces ?? new ActiveCodingWorkspaces();
     private readonly Permissions.ActiveCodingPermissions _permissions = activePermissions ?? new Permissions.ActiveCodingPermissions();
@@ -162,8 +170,29 @@ public sealed partial class CodingTurnOrchestrator(
             ? request.RequireSelectedRoute ? "the host does not admit native execution for this inspection; the selected route is retained without substitution" : NativeLaneNotAdmitted
             : NativeLaneNeedsUserAuthority;
         // The request's permission policy holds for the turn's tools; native lanes cannot be held to one that asks or refuses.
-        using var activePermissions = request.Permissions is { } policy ? _permissions.Enter(request.ConversationId, policy) : null;
-        var permissionBlock = request.Permissions?.NativeLaneBlock;
+        var baselinePolicy = request.Permissions;
+        using var activePermissions = baselinePolicy is { } policy ? _permissions.Enter(request.ConversationId, policy) : null;
+        // A hand-off onto a reduced-refusal model installs this when the turn had no policy. Disposed with the turn.
+        IDisposable? reducedRefusalLease = null;
+        using var releaseReducedRefusalLease = new DisposeCallback(() => reducedRefusalLease?.Dispose());
+        var permissionBlock = baselinePolicy?.NativeLaneBlock;
+
+        void ApplyReducedRefusalFloor(bool reduced)
+        {
+            if (!reduced)
+            {
+                if (baselinePolicy is not null) _permissions.Replace(request.ConversationId, baselinePolicy);
+                if (reducedRefusalLease is not null)
+                {
+                    reducedRefusalLease.Dispose();
+                    reducedRefusalLease = null;
+                }
+                return;
+            }
+            var floor = (baselinePolicy ?? Permissions.CodingPermissionPolicy.AutoNoRules).WithRiskyCommandFloor();
+            if (baselinePolicy is not null) _permissions.Replace(request.ConversationId, floor);
+            else reducedRefusalLease ??= _permissions.Enter(request.ConversationId, floor);
+        }
         if (nativeAllowed && permissionBlock is not null) nativeDenial = permissionBlock;
         var turnArtifacts = options.Lanes.Select(l => l.ArtifactBinding).OfType<OllamaArtifactBinding>().Distinct().ToArray();
         var switchLanes = new Dictionary<string, CodingLane>(StringComparer.Ordinal);
@@ -416,10 +445,13 @@ public sealed partial class CodingTurnOrchestrator(
                 yield return proposal;
                 if (!proposal.Refused || !handOff || request.StopOnRefusal || attempt >= Math.Min(2, options.MaxLanesPerRequest)) yield break;
                 var fallback = CodingRoutingPolicy.HandOffCandidates(options.Lanes, tried, LaneOutcomeKind.Refused)
-                    .FirstOrDefault(candidate => candidate.PreferOnDecline && Unavailable(candidate) is null);
+                    .FirstOrDefault(candidate => candidate.PreferOnDecline && !candidate.IsNative && Unavailable(candidate) is null);
                 if (fallback is null) yield break;
                 yield return new CodingLaneHandOff(orchestratorTurnId, lane, fallback, "The selected route declined the edit.")
                     { Outcome = LaneOutcomeKind.Refused };
+                ApplyReducedRefusalFloor(fallback.ReducedRefusal);
+                if (fallback.ReducedRefusal)
+                    yield return new CodingLaneNotice(orchestratorTurnId, fallback.Name, ReducedRefusalApprovalNotice);
                 lane = fallback;
                 tried.Add(lane);
                 attempt++;
@@ -892,6 +924,9 @@ public sealed partial class CodingTurnOrchestrator(
                     yield return new CodingLaneHandOff(orchestratorTurnId, lane, engine,
                         "saved edits; finishing the original request with governed local git tools") { Outcome = LaneOutcomeKind.PartialRefusal };
                     message = NativeCommitFinishing.Prompt(request.UserMessage, outcome == LaneOutcomeKind.PartialRefusal ? NeutralStopNote : finalText ?? "", finishingCommit);
+                    ApplyReducedRefusalFloor(engine.ReducedRefusal);
+                    if (engine.ReducedRefusal)
+                        yield return new CodingLaneNotice(orchestratorTurnId, engine.Name, ReducedRefusalApprovalNotice);
                     tried.Add(engine); lane = engine; attempt++; continuation = true;
                     continue;
                 }
@@ -1011,6 +1046,11 @@ public sealed partial class CodingTurnOrchestrator(
                         if (finishingCommit is not null && candidate.IsNative) continue;
                         if (outcome is LaneOutcomeKind.Refused or LaneOutcomeKind.PartialRefusal
                             && attempt >= maxAttempts && !candidate.PreferOnDecline) continue;
+                        if (candidate.ReducedRefusal && candidate.IsNative)
+                        {
+                            yield return new CodingLaneSkipped(orchestratorTurnId, candidate, ReducedRefusalNativeLaneBlock);
+                            continue;
+                        }
                         if (Unavailable(candidate) is { } blockedNext)
                         {
                             yield return new CodingLaneSkipped(orchestratorTurnId, candidate, blockedNext);
@@ -1041,6 +1081,11 @@ public sealed partial class CodingTurnOrchestrator(
 
                 yield return new CodingLaneHandOff(orchestratorTurnId, lane, next, reason) { Outcome = outcome };
                 logger.LogInformation("Handing off from lane {From} to {To}: {Reason}", lane.Name, next.Name, reason);
+                // Only a hand-off onto a reduced-refusal model raises the floor. The lane the person
+                // started on keeps the mode they chose, including when that lane is itself reduced-refusal.
+                ApplyReducedRefusalFloor(next.ReducedRefusal);
+                if (next.ReducedRefusal)
+                    yield return new CodingLaneNotice(orchestratorTurnId, next.Name, ReducedRefusalApprovalNotice);
                 // A finishing lane can be unavailable before doing any work. Its own mutation flag does not
                 // describe the native work already saved. Keep the finishing evidence (or acceptance repair)
                 // with the restricted commit scope rather than rebuilding an original-request-only hand-off.
@@ -1184,6 +1229,11 @@ public sealed partial class CodingTurnOrchestrator(
              + "Treat recoverable environment or capability setup failures as part of completing this request. Use available tools and fresh evidence to repair ordinary prerequisites within the current authority, or complete the work with your supported capabilities. Preserve the selected model's artifact and settings during any candidate repair, verify actual behavior before activation, and never invent capability proof. Ask the user only for a genuinely missing decision or required human action.\n"
              + "If you also cannot do part of it, call harness.decline (or say so in one plain sentence first) and complete the rest.\n\n"
              + "Original request:\n" + original;
+    }
+
+    private sealed class DisposeCallback(Action dispose) : IDisposable
+    {
+        public void Dispose() => dispose();
     }
 
     private static async IAsyncEnumerable<TurnEvent> Single(TurnEvent evt)

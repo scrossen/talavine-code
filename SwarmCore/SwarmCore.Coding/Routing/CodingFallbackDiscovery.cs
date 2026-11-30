@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.LlmRouting.LocalRuntime;
 using Microsoft.Extensions.Logging;
 
 namespace SwarmCore.Coding.Routing;
@@ -90,7 +91,11 @@ public sealed class CatalogCodingFallbackDiscovery(ILlmProviderRegistry registry
         {
             var key = provider + "/" + model.Id;
             result.Add(new CodingLane(provider.ToLowerInvariant() + ":" + model.Id, provider, model.Id)
-            { Description = "Catalog candidate; willingness and task completion must be observed", HealthKey = "route:" + key });
+            {
+                Description = "Catalog candidate; willingness and task completion must be observed",
+                HealthKey = "route:" + key,
+                ReducedRefusal = LocalModelBehaviors.Classify(model.Id).ReducedRefusal,
+            });
         }
     }
 }

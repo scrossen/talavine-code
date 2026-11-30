@@ -28,7 +28,7 @@ public static class OllamaCodingLanes
         {
             if (!lane.Provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase)) return lane;
             var model = installed.FirstOrDefault(m => MatchesInstalledModel(lane, m) && m.IsOnDevice);
-            return lane with
+            return Annotate(lane, model) with
             {
                 ModelLocation = model is null ? CodingModelLocation.Unknown : Location(endpoint), SelectionGroup = "Ollama",
                 ArtifactBinding = model is null ? null : new(endpoint, model.Name, model.Digest),
@@ -61,12 +61,30 @@ public static class OllamaCodingLanes
                 SelectionGroup = "Ollama",
                 Description = $"Ollama · {classification.Behavior} · {classification.Evidence}",
                 PreferOnDecline = Preferred(model),
+                ReducedRefusal = classification.ReducedRefusal,
             });
         }
         return result;
 
+        CodingLane Annotate(CodingLane lane, OllamaInstalledModel? model)
+        {
+            if (!lane.Provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase)) return lane;
+
+            // An installed artifact's classification wins, including a person's correction to Standard.
+            // A configured name still counts when that artifact is not in this inventory.
+            var reduced = model is not null
+                ? IsReduced(model)
+                : lane.ReducedRefusal || LocalModelBehaviors.Classify(lane.Model).ReducedRefusal;
+            return lane with
+            {
+                ReducedRefusal = reduced,
+            };
+        }
+
+        bool IsReduced(OllamaInstalledModel model) => LocalModelBehaviors.Classify(endpoint, model, preferences).ReducedRefusal;
+
         bool Preferred(OllamaInstalledModel model) => preferOnDecline && model.SupportsTools && model.IsOnDevice
-            && LocalModelBehaviors.Classify(endpoint, model, preferences).ReducedRefusal
+            && IsReduced(model)
             && (LocalModelBehaviors.Preference(endpoint, model, preferences)?.UseOnDecline ?? true);
     }
 

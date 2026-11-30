@@ -238,7 +238,9 @@ public static class ModelSourcesRegistration
                     throw new InvalidOperationException($"Source name '{source.Name}' conflicts with an existing lane. Choose another source name.");
                 var lane = new CodingLane(source.Name, source.Provider, source.Model)
                 { ModelLocation = CodingModelLocations.ReviewedEndpoint(source.Provider, source.Endpoint), Description = $"{source.Name} ({source.Kind})", Priority = index >= 0 ? options.Lanes[index].Priority : options.Lanes.Count + 20,
-                    PreferOnDecline = index >= 0 && options.Lanes[index].PreferOnDecline };
+                    PreferOnDecline = index >= 0 && options.Lanes[index].PreferOnDecline,
+                    ReducedRefusal = (index >= 0 && options.Lanes[index].ReducedRefusal)
+                        || LocalModelBehaviors.Classify(source.Model).ReducedRefusal };
                 if (index >= 0) options.Lanes[index] = lane; else options.Lanes.Add(lane);
             }
         });

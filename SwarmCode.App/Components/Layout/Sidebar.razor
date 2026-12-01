@@ -8,7 +8,7 @@
     <RepositoryPicker />
 
     <button type="button" class="sc-btn sc-btn--block sc-sidebar__new" @onclick="NewSessionAsync" title="New chat">
-        New chat <span class="sc-kbd">@SwarmCode.App.Services.PlatformText.NewChatShortcut</span>
+        New chat <span class="sc-kbd" aria-hidden="true">@SwarmCode.App.Services.PlatformText.NewChatShortcut</span>
     </button>
 
     <a class="sc-sidebar__item @(_activePath.Length == 0 || _activePath.StartsWith("apps", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/apps">My Apps and Projects</a>

@@ -204,6 +204,88 @@ public sealed class SideBySideComparisonTests : IDisposable
         Assert.Null(results[1]);
     }
 
+    [Fact]
+    public void BuildContinuation_SupportsLeftRightAndCombine_AndGuardsEmptyPanes()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var left = new SideBySidePaneSnapshot(
+            Label: "claude (claude-opus-4-6)",
+            LaneName: "claude-tools",
+            ModelDisplay: "claude-tools (claude-opus-4-6)",
+            ContextEngineEnabled: true,
+            Status: SideBySidePaneStatus.Completed,
+            Elapsed: TimeSpan.FromSeconds(5.8),
+            Text: "Use UNIQUE(invoice_id) before calling the gateway.",
+            InputTokens: 1800,
+            OutputTokens: 610,
+            ContextSourceCount: 4,
+            ErrorMessage: null,
+            Notice: null,
+            Tools: [],
+            ModelOverride: "claude-opus-4-6");
+        var right = new SideBySidePaneSnapshot(
+            Label: "codex (gpt-5.4)",
+            LaneName: "codex-tools",
+            ModelDisplay: "codex-tools (gpt-5.4)",
+            ContextEngineEnabled: true,
+            Status: SideBySidePaneStatus.Completed,
+            Elapsed: TimeSpan.FromSeconds(6.4),
+            Text: "Also replace the 15-minute in-memory TTL with a durable key.",
+            InputTokens: 2100,
+            OutputTokens: 880,
+            ContextSourceCount: 4,
+            ErrorMessage: null,
+            Notice: null,
+            Tools: []); // intentionally null ModelOverride to test ModelDisplay extraction fallback
+
+        var record = new SideBySideComparisonRecord(
+            "cmp99",
+            SideBySideComparisonMode.ModelVersus,
+            "Fix webhook double-charge",
+            now.AddSeconds(-7),
+            now,
+            left,
+            right);
+
+        Assert.True(record.CanContinue(SideBySideContinueChoice.Left));
+        Assert.True(record.CanContinue(SideBySideContinueChoice.Right));
+        Assert.True(record.CanContinue(SideBySideContinueChoice.Combine));
+
+        var leftPlan = record.BuildContinuation(SideBySideContinueChoice.Left);
+        Assert.Equal("claude-tools", leftPlan.TargetLaneName);
+        Assert.Equal("claude-opus-4-6", leftPlan.TargetModelOverride);
+        Assert.Contains("Fix webhook double-charge", leftPlan.Prompt, StringComparison.Ordinal);
+        Assert.Contains("UNIQUE(invoice_id)", leftPlan.Prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("15-minute in-memory TTL", leftPlan.Prompt, StringComparison.Ordinal);
+
+        var rightPlan = record.BuildContinuation(SideBySideContinueChoice.Right);
+        Assert.Equal("codex-tools", rightPlan.TargetLaneName);
+        Assert.Equal("gpt-5.4", rightPlan.TargetModelOverride);
+        Assert.Contains("15-minute in-memory TTL", rightPlan.Prompt, StringComparison.Ordinal);
+
+        var combinePlan = record.BuildContinuation(SideBySideContinueChoice.Combine);
+        Assert.Null(combinePlan.TargetLaneName);
+        Assert.Null(combinePlan.TargetModelOverride);
+        Assert.Contains("UNIQUE(invoice_id)", combinePlan.Prompt, StringComparison.Ordinal);
+        Assert.Contains("15-minute in-memory TTL", combinePlan.Prompt, StringComparison.Ordinal);
+
+        var failedRightRecord = record with
+        {
+            Right = right with { Status = SideBySidePaneStatus.Failed, Text = "", ErrorMessage = "timeout" }
+        };
+        Assert.True(failedRightRecord.CanContinue(SideBySideContinueChoice.Left));
+        Assert.False(failedRightRecord.CanContinue(SideBySideContinueChoice.Right));
+        Assert.False(failedRightRecord.CanContinue(SideBySideContinueChoice.Combine));
+        Assert.Throws<InvalidOperationException>(() => failedRightRecord.BuildContinuation(SideBySideContinueChoice.Combine));
+
+        var hugeRecord = record with
+        {
+            Left = left with { Text = new string('x', SideBySideComparisonRecord.MaxContinuationAnswerChars + 250) }
+        };
+        var boundedPlan = hugeRecord.BuildContinuation(SideBySideContinueChoice.Left);
+        Assert.Contains("[truncated]", boundedPlan.Prompt, StringComparison.Ordinal);
+    }
+
     private sealed class ConcurrentFakeOrchestrator(
         CountdownEvent bothStarted,
         ConcurrentBag<CodingTurnRequest> captured) : ICodingTurnOrchestrator

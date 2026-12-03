@@ -94,15 +94,41 @@
                 @RenderPane("Left", rec.Left)
                 @RenderPane("Right", rec.Right)
             </div>
+
+            @if (OnContinue.HasDelegate && rec.CanContinueAny)
+            {
+                <footer class="sess-sbs-results__footer" aria-label="Continue session from saved comparison">
+                    <span class="sess-muted">Continue this session:</span>
+                    <div class="sess-split__continue" role="group" aria-label="Continue options">
+                        <button type="button" class="sess-btn" data-sbs-continue="left"
+                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Left))"
+                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Left)">Continue with Left</button>
+                        <button type="button" class="sess-btn" data-sbs-continue="right"
+                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Right))"
+                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Right)">Continue with Right</button>
+                        <button type="button" class="sess-btn sess-btn--accent-soft" data-sbs-continue="combine"
+                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Combine))"
+                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Combine)">Combine best of both</button>
+                    </div>
+                </footer>
+            }
         </div>
     </div>
 }
 
 @code {
     [Parameter] public SideBySideComparisonRecord? Record { get; set; }
+    [Parameter] public bool CanContinue { get; set; } = true;
+    [Parameter] public EventCallback<(SideBySideComparisonRecord Record, SideBySideContinueChoice Choice)> OnContinue { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
 
     private bool _copied;
+
+    private async Task ContinueAsync(SideBySideComparisonRecord record, SideBySideContinueChoice choice)
+    {
+        _copied = false;
+        await OnContinue.InvokeAsync((record, choice));
+    }
 
     private async Task CloseAsync()
     {

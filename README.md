@@ -4,17 +4,24 @@
 [![Release](https://img.shields.io/github/v/release/scrossen/talavine-code?include_prereleases)](https://github.com/scrossen/talavine-code/releases)
 [![Stars](https://img.shields.io/github/stars/scrossen/talavine-code?style=social)](https://github.com/scrossen/talavine-code/stargazers)
 
-Talavine Code runs several LLMs on the same coding task, has them compete and review each other, and if one refuses, continues the remaining work on another model you configured.
+**Run one prompt on two LLMs side by side in sync—watch both models read your repo, call tools, and stream answers at the same time.** Have models peer-review each other with a judge, automate repetitive repo steps at **0 tokens** with plain-English Actions, and if a model refuses, continue the remaining work on another model you configured.
 
-It is a desktop and terminal harness. It edits files, runs commands, and keeps the conversation. You bring the models: a signed-in coding CLI, your own API key, or a local model. The MIT-licensed source in this repository is the harness, not a hosted model.
+Talavine Code is a desktop and terminal coding harness. It edits files, runs commands, tracks live file changes, and keeps the conversation. You bring the models: a signed-in coding CLI, your own API key, or a local Ollama model. The MIT-licensed source in this repository is the harness, not a hosted model.
 
-<!-- TODO(show-hn): add a short demo GIF at docs/demo.gif before the Show HN.
-     Show two models answering one prompt, a review, and a refusal handing the rest of the task to another model.
-     Then replace this comment with:
-     ![Talavine Code: models compare a design, then a refusal hands the rest of the task off](docs/demo.gif)
--->
+![Talavine Code running one prompt on two LLMs side by side in sync](docs/demo.gif)
 
-**[Windows 1.0.3](#windows)** · **[macOS](#macos)** · **[Linux](#linux)** · [Source build](#build-from-source) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+**[Windows 1.0.3](#windows)** · **[macOS](#macos)** · **[Linux](#linux)** · [Why Talavine Code](#why-talavine-code) · [Side-by-side](#side-by-side-comparison) · [Actions](#actions-0-token-automation) · [Source build](#build-from-source) · [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+
+## Why Talavine Code
+
+| Capability | Typical single-vendor agent | Talavine Code |
+| --- | --- | --- |
+| **Models & CLIs** | Locked to one vendor or API | Mix **Claude Code, Codex, Gemini / Antigravity CLI, Grok Build**, API keys, and local **Ollama** in one session |
+| **Compare models live** | Copy-paste between separate tabs or terminals | **Side-by-side split** runs one prompt on 2 models in sync—or A/B tests Context Engine ON vs. OFF—with timing, tool, and token deltas |
+| **Audit diffs with another model** | Same model grades its own work | Built-in **Changes** panel lets you pick a *different* model to review local diffs, plus `/compare --judge` peer critique |
+| **Repeatable repo tasks** | Pay tokens every turn to re-run build, test, or merge steps | **Actions** turn plain-English requests into pinned shell/C# workflows that run at **0 tokens** |
+| **Secrets & credentials** | Env vars or pasted tokens exposed in prompts and logs | **Secret-blind vault (`{{secret:name}}`)**: raw values never enter the model context and are scrubbed from tool output |
+| **When a model refuses** | Turn stalls or aborts | **Automatic hand-off** continues on your next configured lane (and steps `auto` permissions up to `ask-risky` on reduced-refusal fallbacks) |
 
 ## Install
 
@@ -63,7 +70,7 @@ Open a repository you trust. In the desktop app, pick a configured model. In the
 dotnet run --project SwarmCode -- --repo /path/to/your/repository
 ```
 
-Inside the terminal, `/help` lists commands. `/key openai` asks for a key without putting it in shell history. `/lanes` lists routes after a restart, because API lanes are discovered at startup. `/lane <name>` selects one.
+Inside the terminal, `/help` lists commands. `/install` and `/login` help install or sign in to subscription CLIs. `/key openai` stores an API key without putting it in shell history. `/lanes` lists routes after a restart, because API lanes are discovered at startup. `/lane <name>` selects one.
 
 Try a reading task before you let it edit anything:
 
@@ -73,13 +80,77 @@ Read the README and tell me how this project says to run its tests. Point to the
 
 Check the files it names. A test command in an answer is not a test result.
 
-To make several API models answer the same question and review each other:
+## Side-by-side comparison
+
+The desktop app runs one prompt across **two live split panes at the same time** so you can compare models—or test your context settings—without switching tabs or guessing.
+
+- **Model vs. Model:** Sends the same prompt with identical settings to two configured routes concurrently. Both panes can inspect your workspace and stream answers, tool-call activity, elapsed timers, reported tokens, and context source counts in sync.
+- **Context Engine test (ON vs. OFF):** Runs the same model in both panes—Left with the Context Engine **ON**, Right with it **OFF**—so you can see whether workspace context saved tool calls, tokens, or time on your actual repo.
+- **Saved results & Markdown export:** Finished comparisons save an inline card in your session transcript. Click it to open the full **Side-by-side results & statistics** table (elapsed time, tools, reported tokens, context sources, word counts, and deltas) or copy a clean Markdown report.
+- **Continue with Left, Right, or Combine best of both:** Once both panes finish—or from any saved comparison card—click **Continue with Left**, **Continue with Right**, or **Combine best of both** to carry the winning analysis (or a synthesis of both) straight into your active coding session.
+
+Start one in three ways in the desktop app:
+
+1. Click **Side by side** in the session composer toolbar.
+2. Run a slash command:
+   ```text
+   /versus claude vs codex: Trace why retrying a failed webhook can double-charge an invoice, and propose the minimal fix.
+   /context-engine-test Explain how repository permissions are bound to a turn.
+   ```
+3. Ask in plain English directly in chat (for example, `side by side comparison between gemini-cli and codex on this prompt: ...` or `compare with and without the context engine: ...`).
+
+### Peer review with a judge
+
+To have multiple models answer a question, critique each other's proposals, and let a separate judge settle disagreements (available in desktop and terminal):
 
 ```text
 /compare --models openai,anthropic,gemini --judge openai Propose three ways to add offline sync. Compare failure recovery and implementation effort.
 ```
 
-`/review` is an alias. `--judge` makes the models review one another's proposals. A separate judge settles a remaining disagreement. Comparison does not apply several competing patches. You still run your tests. Provider calls are billed by those providers.
+`/review` is an alias. Neither side-by-side nor `/compare` applies competing file patches automatically. You still review changes and run your tests. Provider calls are billed by those providers.
+
+## Actions (0-token automation)
+
+**Actions** turn repeatable repo tasks—building, testing, launching an app, merging a branch, or running a custom C# script—into deterministic buttons and `/<id>` slash commands that run at **0 tokens** by default.
+
+![Build a Talavine Code Action in plain English and run it at 0 tokens](docs/actions-demo.gif)
+
+- **Build or edit in plain English:** Open **Actions** in the sidebar (or ask in chat) to generate or update an action. Steps can run shell pipelines or compiled C# scripts (`RoslynScriptHost`, with automatic secret redaction) and can optionally call a model via `ctx.AskAiAsync(...)` only when a step needs AI.
+- **Global and project scopes:** Global actions live in your profile across every repository. Project actions live in `<repo>/.swarmcode/actions/` so teammates can share them; repository actions require your SHA-256 content approval before running, while your personal UI pin choices stay local and never dirty Git.
+- **Pin where you work:** Pin actions to the left sidebar, the workspace rail, or the end-of-results bar (the built-in **Build / Run / Test** action appears automatically after turns with file changes).
+
+## Context, diff review, and secret-blind credentials
+
+- **Unified Context Engine:** Pulls live-refreshed workspace Markdown docs, installed skills, saved chats for the repo, and workspace files concurrently inside a bounded wire-token ceiling (default 2,000 tokens), revalidating file hashes against live disk bytes before sending. Toggle or tune it in **Settings → Memory**, and A/B test it on any prompt in your own repo with `/context-engine-test`.
+- **Pre-send Context Inspector:** Inspect, toggle, or omit exact files and context sources in the composer *before* sending a prompt.
+- **Cross-model diff review & conflict-aware undo:** Review working-tree changes in the **Changes** panel, ask another model route to audit the diff, or roll back a turn safely with `/undo`.
+- **Secret-blind credential vault (`{{secret:name}}`):** Store API keys, tokens, and logins in `<data>/secrets.db` (AES-GCM encrypted and wrapped by Windows DPAPI or macOS Keychain), or import a Chrome, Edge, Firefox, Bitwarden, 1Password, or LastPass CSV with `/import-passwords`. Accidental secrets pasted into chat are moved to the vault before any model sees them. Models only see credential names and write `{{secret:name}}`; raw values are injected at tool execution and scrubbed from stdout/stderr.
+
+### Context Engine: measured ON vs. OFF results
+
+To verify whether automatic context retrieval actually improves accuracy, freshness, and cost in a long session, we ran a live paired stress gauntlet (**Codex CLI `gpt-5.6-luna`**, 3 paired runs = **15 turns OFF vs. 15 turns ON**) on a **4,982-file CPython checkout** seeded with 50 Markdown decoys, a 10-turn (45 KB) resumed conversation, two same-size/same-timestamp file edits, a file deletion/relocation, and a strict `Lib/difflib.py` code trace:
+
+| Metric | Context Engine OFF | Context Engine ON |
+| --- | ---: | ---: |
+| Fully correct handoffs | 10/12 (83%) | **12/12 (100%)** |
+| Fresh revision after edits & relocation | 7/9 (78%) | **9/9 (100%)** |
+| Stale prior revision returned | 2/9 | **0/9 (0%)** |
+| Individual handoff checks | 55/60 (92%) | **60/60 (100%)** |
+| Fully correct `difflib` code traces | 1/3 | **3/3 (100%)** |
+| Total oracle checks (all 15 turns) | 69/78 (88%) | **78/78 (100%)** |
+| Median handoff wall time | 38.94 s | **27.63 s (−29%)** |
+| p95 handoff wall time | 77.91 s | **55.20 s (−29%)** |
+| Mean reported tokens / handoff | 217,757 | **117,177 (−46.2%)** |
+| Mean reported tokens / code trace | 208,760 | **143,893 (−31.1%)** |
+| Mean tool calls / handoff | 6.67 | **5.08 (−24%)** |
+
+**Why adding context up front cuts tokens by 46% instead of increasing them:**
+
+- **Fewer search round-trips:** Without the Context Engine, the model spends extra search and file-read turns rediscovering docs, skills, and prior chat decisions—and every extra round-trip resends the full conversation history as input tokens. Delivering a bounded, hash-revalidated context pack at turn start cut tool calls by 24%, median and p95 latency by 29%, and reported tokens by 46.2% on handoffs (and 31.1% on code traces).
+- **Zero stale answers after live edits (`0/9` vs. `2/9`):** Before each turn, the engine revalidates file-backed source hashes against live disk bytes—even when an edit preserves file size and timestamp—and emits turn-boundary update notices so changed or deleted files are never answered from stale chat memory.
+- **Cohesive retrieval under decoy pressure:** Relevant skills (with YAML frontmatter preserved) and prior session decisions stay intact even with 50 competing decoy documents in the repo.
+
+*Scope note:* These results come from a controlled CPython stress suite on one model route, not a universal coding benchmark. Run `/context-engine-test <prompt>` in Talavine Code to measure Context Engine ON vs. OFF side by side on your own repository and model.
 
 ## Providers and models
 
@@ -87,7 +158,7 @@ Routes are called lanes. A lane is a provider plus a model.
 
 | How you bring it | What works |
 | --- | --- |
-| Installed coding CLI | Claude Code, Codex, and Gemini CLI, when the executable is actually launchable. Each can run as a native agent with its own tools. Claude Code and Codex can also run through Talavine Code's tools. |
+| Installed coding CLI | **Claude Code**, **Codex**, **Gemini / Antigravity CLI**, and **Grok Build CLI**, when the executable is actually launchable. All four run as native agents with resumable sessions and read-only plan mode, and can also drive Talavine Code's own tools (`*-tools`). Use `/install` or `/login` in the terminal (or desktop Setup) to get started. |
 | Your API key | OpenAI, Anthropic, Gemini, OpenRouter, DeepSeek, Grok, and Venice. `/key <provider>` stores the key. Hugging Face is accepted as a key provider. Brave is the web-search key. |
 | Local | Ollama. Installed models that support tools join the same hand-off list. Inference stays on your machine. A cloud model or a connected tool can still send data off the machine. |
 
@@ -160,7 +231,7 @@ Windows installers are packaged outside this repository and attached to the GitH
 
 ## What else is in the box
 
-The product page has the longer tour and screenshots: [talavine.com/talavine-code](https://talavine.com/talavine-code). In short, the harness can also keep personal and repository memory, store credentials in the OS keystore, drive a connected Chrome or a native app, fork a conversation, run scheduled work, and (in a Debug source build) queue developer fixes in separate git worktrees. The public Release installer does not turn that repair loop on.
+The product page has the longer tour and screenshots: [talavine.com/talavine-code](https://talavine.com/talavine-code). In short, the harness can also track live file activity during turns, keep personal and repository memory, store credentials in the OS keystore, drive a connected Chrome or a native app, fork a conversation, run persistent `/goal` jobs and scheduled work, and (in a Debug source build) queue developer fixes in separate git worktrees. The public Release installer does not turn that repair loop on.
 
 Related products ([SwarmSpan](https://talavine.com/swarmspan), [Talavine](https://talavine.com), [Talavine CRM](https://talavine.com/products/crm)) are separate installs. They are not in this repository. The optional peer bridge needs a paired SwarmSpan host. Talavine Code works without it.
 

@@ -196,6 +196,73 @@ public sealed class SideBySidePanelTests : BunitContext
     }
 
     [Fact]
+    public async Task SideBySidePanel_ExposesContinueButtonsAfterCompletion_AndInvokesChoice()
+    {
+        var req = SideBySideComparisonParser.CreateContextEngineAbRequest(
+            "How does the context engine work?",
+            SampleLanes,
+            "codex-tools",
+            "codex-cli:gpt-5.6-terra");
+
+        using var session = new SideBySideComparisonSession(req);
+        session.Start(new FakeOrchestrator(), new CodingWorkspace { RepositoryRoot = Path.GetTempPath() }, permissions: null, localInferenceOnly: false);
+
+        var choices = new List<SideBySideContinueChoice>();
+        var cut = Render<SideBySidePanel>(p => p
+            .Add(c => c.Comparison, session)
+            .Add(c => c.CanContinue, true)
+            .Add(c => c.OnContinue, choice => { choices.Add(choice); }));
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find("button[data-sbs-continue='left']"));
+            Assert.NotNull(cut.Find("button[data-sbs-continue='right']"));
+            Assert.NotNull(cut.Find("button[data-sbs-continue='combine']"));
+        }, TimeSpan.FromSeconds(5));
+
+        cut.Find("button[data-sbs-continue='left']").Click();
+        cut.Find("button[data-sbs-continue='right']").Click();
+        cut.Find("button[data-sbs-continue='combine']").Click();
+
+        Assert.Equal([SideBySideContinueChoice.Left, SideBySideContinueChoice.Right, SideBySideContinueChoice.Combine], choices);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void SideBySideResultsDialog_DisablesUnavailableContinueChoices_AndInvokesSelectedChoice()
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        var now = DateTimeOffset.UtcNow;
+        var record = new SideBySideComparisonRecord(
+            "cmp-partial",
+            SideBySideComparisonMode.ModelVersus,
+            "Compare routes",
+            now.AddSeconds(-10),
+            now,
+            new SideBySidePaneSnapshot("claude", "claude-tools", "claude-tools (claude-opus-4-6)", true, SideBySidePaneStatus.Completed, TimeSpan.FromSeconds(5), "Left solution", 500, 200, 3, null, null, [], "claude-opus-4-6"),
+            new SideBySidePaneSnapshot("codex", "codex-tools", "codex-tools (gpt-5.4)", true, SideBySidePaneStatus.Failed, TimeSpan.FromSeconds(4), "", 0, 0, null, "Timed out", null, [], "gpt-5.4"));
+
+        (SideBySideComparisonRecord Record, SideBySideContinueChoice Choice)? chosen = null;
+        var cut = Render<SideBySideResultsDialog>(p => p
+            .Add(c => c.Record, record)
+            .Add(c => c.CanContinue, true)
+            .Add(c => c.OnContinue, args => { chosen = args; }));
+
+        var leftBtn = cut.Find("button[data-sbs-continue='left']");
+        var rightBtn = cut.Find("button[data-sbs-continue='right']");
+        var combineBtn = cut.Find("button[data-sbs-continue='combine']");
+
+        Assert.False(leftBtn.HasAttribute("disabled"));
+        Assert.True(rightBtn.HasAttribute("disabled"));
+        Assert.True(combineBtn.HasAttribute("disabled"));
+
+        leftBtn.Click();
+        Assert.NotNull(chosen);
+        Assert.Equal("cmp-partial", chosen!.Value.Record.Id);
+        Assert.Equal(SideBySideContinueChoice.Left, chosen.Value.Choice);
+    }
+
+    [Fact]
     public void SideBySideComparisonEntry_PersistsInTranscriptJournalAndUpsertsById()
     {
         var tempRoot = Path.Combine(Path.GetTempPath(), "swarmcode-sbs-journal-" + Guid.NewGuid().ToString("N"));

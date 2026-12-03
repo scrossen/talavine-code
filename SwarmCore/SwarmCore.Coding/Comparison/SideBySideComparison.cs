@@ -24,6 +24,22 @@ public enum SideBySidePaneStatus
     Failed = 4
 }
 
+/// <summary>User's choice for carrying a side-by-side comparison forward into the active coding session.</summary>
+public enum SideBySideContinueChoice
+{
+    Left = 0,
+    Right = 1,
+    Combine = 2
+}
+
+/// <summary>Host-neutral continuation prompt and optional route target derived from a comparison record.</summary>
+public sealed record SideBySideContinuationPlan(
+    SideBySideContinueChoice Choice,
+    string Prompt,
+    string? TargetLaneName,
+    string? TargetModelOverride,
+    string SummaryLabel);
+
 /// <summary>Configuration for one pane of a live side-by-side comparison.</summary>
 public sealed record SideBySidePaneSpec(
     string Label,
@@ -62,7 +78,8 @@ public sealed record SideBySidePaneSnapshot(
     int? ContextSourceCount,
     string? ErrorMessage,
     string? Notice,
-    IReadOnlyList<SideBySideToolItem> Tools)
+    IReadOnlyList<SideBySideToolItem> Tools,
+    string? ModelOverride = null)
 {
     public long TotalTokens => InputTokens + OutputTokens;
     public int CompletedToolCalls => Tools.Count(static t => !t.IsRunning);
@@ -101,6 +118,98 @@ public sealed record SideBySideComparisonRecord(
     public string ModeLabel => Mode == SideBySideComparisonMode.ContextEngineAb
         ? "Context Engine test · ON vs. OFF"
         : "Model vs. Model";
+
+    public const int MaxContinuationAnswerChars = 24_000;
+
+    public bool CanContinue(SideBySideContinueChoice choice) => choice switch
+    {
+        SideBySideContinueChoice.Left => !string.IsNullOrWhiteSpace(Left.Text),
+        SideBySideContinueChoice.Right => !string.IsNullOrWhiteSpace(Right.Text),
+        SideBySideContinueChoice.Combine => !string.IsNullOrWhiteSpace(Left.Text) && !string.IsNullOrWhiteSpace(Right.Text),
+        _ => false
+    };
+
+    public bool CanContinueAny => CanContinue(SideBySideContinueChoice.Left) || CanContinue(SideBySideContinueChoice.Right);
+
+    public SideBySideContinuationPlan BuildContinuation(SideBySideContinueChoice choice)
+    {
+        if (!CanContinue(choice))
+            throw new InvalidOperationException($"Cannot continue with {choice}: required pane answer is empty.");
+
+        var promptText = Prompt.Trim();
+        if (choice == SideBySideContinueChoice.Combine)
+        {
+            var leftLabel = DisplayRoute(Left);
+            var rightLabel = DisplayRoute(Right);
+            var combined = $"""
+                Combine the strongest findings from both answers in our side-by-side comparison and continue this session.
+
+                Original prompt:
+                {promptText}
+
+                Left answer ({leftLabel}):
+                {BoundAnswer(Left.Text)}
+
+                Right answer ({rightLabel}):
+                {BoundAnswer(Right.Text)}
+
+                Synthesize the best elements from both answers, verify any file references and resolve any conflicts against the actual workspace, and proceed with the unified approach (or present the merged plan if a decision is needed).
+                """;
+            return new SideBySideContinuationPlan(
+                SideBySideContinueChoice.Combine,
+                combined,
+                TargetLaneName: null,
+                TargetModelOverride: null,
+                SummaryLabel: "Combine best of both");
+        }
+
+        var isLeft = choice == SideBySideContinueChoice.Left;
+        var sideName = isLeft ? "Left" : "Right";
+        var chosen = isLeft ? Left : Right;
+        var chosenLabel = DisplayRoute(chosen);
+        var single = $"""
+            Continue this session using the {sideName} ({chosenLabel}) answer from our side-by-side comparison.
+
+            Original prompt:
+            {promptText}
+
+            Selected answer ({sideName} — {chosenLabel}):
+            {BoundAnswer(chosen.Text)}
+
+            Build directly on this analysis. Verify any file references against the current workspace before editing, and proceed with the next concrete step (or ask if a decision is needed).
+            """;
+        return new SideBySideContinuationPlan(
+            choice,
+            single,
+            TargetLaneName: string.IsNullOrWhiteSpace(chosen.LaneName) ? null : chosen.LaneName.Trim(),
+            TargetModelOverride: ResolveModelOverride(chosen),
+            SummaryLabel: $"Continue with {sideName} ({chosenLabel})");
+    }
+
+    private static string DisplayRoute(SideBySidePaneSnapshot pane)
+        => string.IsNullOrWhiteSpace(pane.ModelDisplay) ? pane.Label : pane.ModelDisplay.Trim();
+
+    private static string? ResolveModelOverride(SideBySidePaneSnapshot pane)
+    {
+        if (!string.IsNullOrWhiteSpace(pane.ModelOverride))
+            return pane.ModelOverride.Trim();
+        if (!string.IsNullOrWhiteSpace(pane.ModelDisplay))
+        {
+            var open = pane.ModelDisplay.IndexOf('(');
+            var close = pane.ModelDisplay.LastIndexOf(')');
+            if (open >= 0 && close > open + 1)
+                return pane.ModelDisplay[(open + 1)..close].Trim();
+        }
+        return null;
+    }
+
+    private static string BoundAnswer(string text)
+    {
+        var trimmed = text.Trim();
+        return trimmed.Length <= MaxContinuationAnswerChars
+            ? trimmed
+            : trimmed[..MaxContinuationAnswerChars].TrimEnd() + "\n\n[truncated]";
+    }
 
     public string ToMarkdownReport()
     {
@@ -603,6 +712,7 @@ public sealed class SideBySideComparisonSession : IDisposable
                     {
                         case CodingLaneSelected selected:
                             pane.ModelDisplay = $"{selected.Lane.Name} ({selected.Lane.Model})";
+                            pane.ExecutedModelId = selected.Lane.Model;
                             force = true;
                             break;
                         case TextChunk delta:
@@ -743,6 +853,7 @@ public sealed class SideBySideComparisonSession : IDisposable
     {
         public SideBySidePaneSpec Spec { get; } = spec;
         public string? ModelDisplay { get; set; } = spec.ModelOverride;
+        public string? ExecutedModelId { get; set; } = spec.ModelOverride;
         public SideBySidePaneStatus Status { get; set; } = SideBySidePaneStatus.Pending;
         public Stopwatch? Stopwatch { get; set; }
         public TimeSpan? FinalElapsed { get; set; }
@@ -767,6 +878,7 @@ public sealed class SideBySideComparisonSession : IDisposable
             ContextSourceCount,
             ErrorMessage,
             Notice,
-            Tools.ToArray());
+            Tools.ToArray(),
+            ExecutedModelId);
     }
 }

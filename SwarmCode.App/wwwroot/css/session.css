@@ -493,8 +493,10 @@
 .sess-split__waiting { display: inline-flex; align-items: center; gap: .45rem; color: var(--sc-muted); font-size: .88rem; }
 .sess-split__notice { font-size: .82rem; color: var(--sc-muted); margin: 0 0 .5rem; }
 .sess-split__error { padding: .5rem .7rem; border: 1px solid var(--sc-danger, #c62828); border-radius: var(--sc-radius); color: var(--sc-danger, #c62828); margin-bottom: .6rem; font-size: .85rem; }
-.sess-split__footer { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; padding: .45rem 1rem; border-top: 1px solid var(--sc-border); background: var(--sc-panel); font-size: .82rem; color: var(--sc-muted); }
+.sess-split__footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem 1rem; flex-wrap: wrap; padding: .5rem 1rem; border-top: 1px solid var(--sc-border); background: var(--sc-panel); font-size: .82rem; color: var(--sc-muted); }
 .sess-split__footer strong { color: var(--sc-text); }
+.sess-split__footer-stats { display: flex; align-items: center; gap: .5rem 1rem; flex-wrap: wrap; }
+.sess-split__continue { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; }
 .sess-split-dialog { width: min(38rem, 94vw); max-height: 90dvh; overflow: auto; display: flex; flex-direction: column; gap: .75rem; padding: 1rem 1.2rem; }
 .sess-split-dialog__header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .sess-split-dialog__header h2 { margin: 0; font-size: 1.05rem; }
@@ -532,6 +534,7 @@
 .sess-sbs-results__table tbody th { font-weight: 600; color: var(--sc-muted); white-space: nowrap; width: 10rem; }
 .sess-sbs-results__table tbody tr:last-child th, .sess-sbs-results__table tbody tr:last-child td { border-bottom: 0; }
 .sess-sbs-results__grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.sess-sbs-results__footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap; padding: .6rem 1rem; border-top: 1px solid var(--sc-border); background: var(--sc-panel); flex: none; }
 @media (max-width: 820px) {
   .sess-split-dialog__sides { grid-template-columns: 1fr; }
   .sess-split__grid, .sess-sbs-results__grid { display: block; overflow-y: auto; }

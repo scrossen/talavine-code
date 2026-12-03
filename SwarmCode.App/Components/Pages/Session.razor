@@ -209,7 +209,11 @@ else
             <div class="sess-body">
                 @if (_sideBySide is not null)
                 {
-                    <SideBySidePanel Comparison="_sideBySide" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" OnClose="CloseSideBySide" />
+                    <SideBySidePanel Comparison="_sideBySide"
+                                     DefaultContextEngineEnabled="@EffectiveContextEngineEnabled"
+                                     CanContinue="@(CanDeliverTo(_runner) && !_runner.IsRunning && !ComparisonInProgress)"
+                                     OnContinue="ContinueFromActiveSideBySideAsync"
+                                     OnClose="CloseSideBySide" />
                 }
                 else
                 {
@@ -457,7 +461,11 @@ else
         <ModelCompareDialog @key="SessionId" @ref="_compare" Lanes="Lanes" OnStart="start => RunComparisonAsync(comparisonRunner, start)"
             StartBlockedReason="@(DestinationDeliveryBlocked ? "Wait for the inference setting to be confirmed." : ComparisonInProgress ? "Wait for the current model comparison to finish." : null)" />
         <SideBySideDialog @key="(typeof(SideBySideDialog), SessionId)" @ref="_sideBySideDialog" Lanes="Lanes" CurrentLane="@_lane" CurrentModel="@_model" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" OnStartComparison="StartSideBySide" />
-        <SideBySideResultsDialog @key="(typeof(SideBySideResultsDialog), SessionId)" Record="_sideBySideResults" OnClose="CloseSideBySideResults" />
+        <SideBySideResultsDialog @key="(typeof(SideBySideResultsDialog), SessionId)"
+                                 Record="_sideBySideResults"
+                                 CanContinue="@(CanDeliverTo(_runner) && !_runner.IsRunning && !ComparisonInProgress)"
+                                 OnContinue="ContinueFromSavedSideBySideAsync"
+                                 OnClose="CloseSideBySideResults" />
 
         @if (_showChanges)
         {

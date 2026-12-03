@@ -1149,6 +1149,76 @@ public partial class Session
     private void CloseSideBySideResults()
         => _sideBySideResults = null;
 
+    private Task ContinueFromActiveSideBySideAsync(SwarmCore.Coding.Comparison.SideBySideContinueChoice choice)
+    {
+        if (_sideBySide is not { } split || split.IsRunning) return Task.CompletedTask;
+        return ContinueFromSideBySideAsync(split.ToRecord(), choice);
+    }
+
+    private Task ContinueFromSavedSideBySideAsync(
+        (SwarmCore.Coding.Comparison.SideBySideComparisonRecord Record, SwarmCore.Coding.Comparison.SideBySideContinueChoice Choice) args)
+        => ContinueFromSideBySideAsync(args.Record, args.Choice);
+
+    private async Task ContinueFromSideBySideAsync(
+        SwarmCore.Coding.Comparison.SideBySideComparisonRecord record,
+        SwarmCore.Coding.Comparison.SideBySideContinueChoice choice)
+    {
+        var runner = _runner;
+        if (runner is null || !CanDeliverTo(runner) || runner.IsRunning || ComparisonInProgress)
+        {
+            AddNote("warn", "Wait for the current run or settings change to finish before continuing from this comparison.");
+            return;
+        }
+        if (!record.CanContinue(choice))
+        {
+            AddNote("warn", "That comparison pane does not have an answer to continue from.");
+            return;
+        }
+
+        var plan = record.BuildContinuation(choice);
+        var sessionId = SessionId;
+        var generation = _composerGeneration;
+
+        CloseSideBySide();
+        _sideBySideResults = null;
+
+        var sendLane = string.IsNullOrEmpty(_lane) ? null : _lane;
+        var sendModel = _model.Length > 0 ? _model : null;
+
+        if (plan.TargetLaneName is { } targetLaneName
+            && Lanes.FirstOrDefault(l => string.Equals(l.Name, targetLaneName, StringComparison.OrdinalIgnoreCase)) is { } matchedLane)
+        {
+            var targetModel = string.IsNullOrWhiteSpace(plan.TargetModelOverride)
+                ? matchedLane.Model
+                : plan.TargetModelOverride;
+            if (!await SaveStartingChoiceAsync(sessionId, matchedLane.Name, targetModel))
+                return;
+            if (_disposed || generation != _composerGeneration || !ReferenceEquals(_runner, runner))
+                return;
+            _lane = matchedLane.Name;
+            _model = targetModel;
+            sendLane = matchedLane.Name;
+            sendModel = targetModel;
+        }
+
+        if (!CanDeliverTo(runner) || runner.IsRunning)
+        {
+            AddNote("warn", "The session became busy before the continuation could start. Reopen the saved comparison card to try again.");
+            return;
+        }
+
+        var prefs = App.Preferences.Current;
+        if (!runner.TrySend(plan.Prompt, sendLane, prefs.Mode, prefs.HandOffOnRefusal, sendModel))
+        {
+            AddNote("warn", "Could not start the continuation turn. Reopen the saved comparison card to try again.");
+            return;
+        }
+
+        _notes.Clear();
+        _forceScroll = true;
+        StateHasChanged();
+    }
+
     private void StartSideBySide(SwarmCore.Coding.Comparison.SideBySideComparisonRequest request)
     {
         if (!CanDeliverTo(_runner) || ComparisonInProgress || _runner?.IsRunning != false)

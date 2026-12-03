@@ -47,11 +47,33 @@
 
         @if (!running)
         {
+            var canLeft = !string.IsNullOrWhiteSpace(left.Text);
+            var canRight = !string.IsNullOrWhiteSpace(right.Text);
+            var canCombine = canLeft && canRight;
             <footer class="sess-split__footer" aria-label="Comparison summary">
-                <span><strong>Elapsed:</strong> Left @FormatSeconds(left.Elapsed) vs. Right @FormatSeconds(right.Elapsed)</span>
-                <span><strong>Tools:</strong> Left @left.CompletedToolCalls vs. Right @right.CompletedToolCalls</span>
-                <span><strong>Tokens:</strong> Left @FormatTokens(left.TotalTokens) vs. Right @FormatTokens(right.TotalTokens)
-                    @(left.Status == SideBySidePaneStatus.Completed && right.Status == SideBySidePaneStatus.Completed ? FormatTokenDelta(left.TotalTokens, right.TotalTokens) : "")</span>
+                <div class="sess-split__footer-stats">
+                    <span><strong>Elapsed:</strong> Left @FormatSeconds(left.Elapsed) vs. Right @FormatSeconds(right.Elapsed)</span>
+                    <span><strong>Tools:</strong> Left @left.CompletedToolCalls vs. Right @right.CompletedToolCalls</span>
+                    <span><strong>Tokens:</strong> Left @FormatTokens(left.TotalTokens) vs. Right @FormatTokens(right.TotalTokens)
+                        @(left.Status == SideBySidePaneStatus.Completed && right.Status == SideBySidePaneStatus.Completed ? FormatTokenDelta(left.TotalTokens, right.TotalTokens) : "")</span>
+                </div>
+                @if (OnContinue.HasDelegate && (canLeft || canRight))
+                {
+                    <div class="sess-split__continue" role="group" aria-label="Continue session from comparison">
+                        <button type="button" class="sess-btn" data-sbs-continue="left"
+                                disabled="@(!CanContinue || !canLeft)"
+                                title="Close split and continue the session using the Left answer"
+                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Left)">Continue with Left</button>
+                        <button type="button" class="sess-btn" data-sbs-continue="right"
+                                disabled="@(!CanContinue || !canRight)"
+                                title="Close split and continue the session using the Right answer"
+                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Right)">Continue with Right</button>
+                        <button type="button" class="sess-btn sess-btn--primary" data-sbs-continue="combine"
+                                disabled="@(!CanContinue || !canCombine)"
+                                title="Close split and ask the active model to combine the strongest parts of both answers"
+                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Combine)">Combine best of both</button>
+                    </div>
+                }
             </footer>
         }
     </section>
@@ -60,6 +82,8 @@
 @code {
     [Parameter, EditorRequired] public SideBySideComparisonSession? Comparison { get; set; }
     [Parameter] public bool? DefaultContextEngineEnabled { get; set; }
+    [Parameter] public bool CanContinue { get; set; } = true;
+    [Parameter] public EventCallback<SideBySideContinueChoice> OnContinue { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
 
     private SideBySideComparisonSession? _subscribed;

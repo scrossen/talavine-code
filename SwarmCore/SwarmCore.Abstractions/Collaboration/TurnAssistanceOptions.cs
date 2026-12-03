@@ -16,7 +16,12 @@ public sealed record TurnAssistanceOptions
     public bool Enabled => GetOpinionsFirst || ReviewBeforeFinishing;
     public string Summary => string.Join(" / ", new[] {
         GetOpinionsFirst ? $"{(RecommendOpinionModels ? OpinionCount : OpinionModels.Count)} opinion{((RecommendOpinionModels ? OpinionCount : OpinionModels.Count) == 1 ? "" : "s")}" : null,
-        ReviewBeforeFinishing ? "Independent review" : null }.Where(s => s is not null));
+        ReviewBeforeFinishing ? (!RecommendReviewer && Reviewer is { Model.Length: > 0 } r ? $"Review: {ShortModel(r.Model)}" : "Independent review") : null }.Where(s => s is not null));
+    private static string ShortModel(string model)
+    {
+        var slash = model.LastIndexOf('/');
+        return slash >= 0 && slash + 1 < model.Length ? model[(slash + 1)..] : model;
+    }
     public string? Validate()
     {
         if (GetOpinionsFirst && (RecommendOpinionModels ? OpinionCount : OpinionModels.Count) is < 1 or > 4) return "Choose one to four models for opinions.";

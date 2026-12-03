@@ -16,6 +16,13 @@ namespace SwarmCore.Agent.Runtime;
 /// </summary>
 public interface IToolInvocationGuard
 {
+    /// <summary>
+    /// Opt-in flag for loop/recovery guards that also inspect plain <see cref="ToolSideEffect.ReadOnly"/>
+    /// invocations. Defaults to <see langword="false"/> so content-safety and permission guards keep
+    /// running only on tools that require an invocation guard.
+    /// </summary>
+    bool InspectsReadOnlyCalls => false;
+
     Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct = default);
 }
 
@@ -36,7 +43,16 @@ public sealed record ToolInvocationRequest(
     object Input,
     string? ConversationId,
     IReadOnlyList<ChatMessage>? Transcript = null,
-    string? SystemPrompt = null);
+    string? SystemPrompt = null)
+{
+    /// <summary>
+    /// True when the engine is invoking opt-in read-only loop guards on a plain
+    /// <see cref="ToolSideEffect.ReadOnly"/> call that does not require full safety/taint checks.
+    /// Composite guards forward such requests only to inner guards with
+    /// <see cref="IToolInvocationGuard.InspectsReadOnlyCalls"/> enabled.
+    /// </summary>
+    public bool ReadOnlyLoopCheckOnly { get; init; }
+}
 
 /// <summary>
 /// The guard's verdict for a single tool invocation. Three outcomes:

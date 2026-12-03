@@ -42,6 +42,14 @@ public sealed class SubscriptionCliProviderOptions
         EnvironmentVariables = ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GeminiCli)
             .SubscriptionCli!.EnvironmentVariables.ToList()
     };
+
+    public SubscriptionCliExecutableOptions GrokCli { get; set; } = new()
+    {
+        DefaultModel = ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GrokCli)
+            .SubscriptionCli!.DefaultModel,
+        EnvironmentVariables = ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GrokCli)
+            .SubscriptionCli!.EnvironmentVariables.ToList()
+    };
 }
 
 public sealed class SubscriptionCliExecutableOptions
@@ -78,6 +86,7 @@ public static class SubscriptionCliProviders
     public const string ClaudeCode = SubscriptionCliCatalog.ClaudeCodeProvider;
     public const string CodexCli = SubscriptionCliCatalog.CodexCliProvider;
     public const string GeminiCli = SubscriptionCliCatalog.GeminiCliProvider;
+    public const string GrokCli = SubscriptionCliCatalog.GrokCliProvider;
 
     public static bool IsSubscriptionCliProvider(string providerName) =>
         SubscriptionCliCatalog.IsSubscriptionCliProvider(providerName);
@@ -95,4 +104,8 @@ public static class SubscriptionCliModels
     public const string GeminiCliDefault = SubscriptionCliCatalog.GeminiCliModelPrefix + ":default";
     public const string GeminiCliPro = SubscriptionCliCatalog.GeminiCliModelPrefix + ":pro";
     public const string GeminiCliFlash = SubscriptionCliCatalog.GeminiCliModelPrefix + ":flash";
+
+    public const string GrokCliDefault = SubscriptionCliCatalog.GrokCliModelPrefix + ":default";
+    public const string GrokCliFrontier = SubscriptionCliCatalog.GrokCliModelPrefix + ":grok-4.7";
+    public const string GrokCliFast = SubscriptionCliCatalog.GrokCliModelPrefix + ":grok-code-fast-1";
 }

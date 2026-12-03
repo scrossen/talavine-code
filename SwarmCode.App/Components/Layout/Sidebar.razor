@@ -1,9 +1,10 @@
 @implements IDisposable
 @inject AppState State
 @inject NavigationManager Nav
+@using SwarmCore.Coding.History
 
 <aside class="sc-sidebar">
-    <div class="sc-sidebar__brand"><img class="sc-mark" src="brand/swarmcode-mark.svg" alt="" width="22" height="22" /><span>Talavine Code</span></div>
+    <div class="sc-sidebar__brand"><img class="sc-mark" src="brand/swarmcode-mark.svg" alt="" width="20" height="20" /><span>Talavine Code</span></div>
 
     <RepositoryPicker />
 
@@ -11,76 +12,216 @@
         New chat <span class="sc-kbd" aria-hidden="true">@SwarmCode.App.Services.PlatformText.NewChatShortcut</span>
     </button>
 
-    <a class="sc-sidebar__item @(_activePath.Length == 0 || _activePath.StartsWith("apps", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/apps">My Apps and Projects</a>
-    <a class="sc-sidebar__item @(_activePath.StartsWith("goals", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/goals">Agent inbox</a>
+    <nav class="sc-sidebar__nav" aria-label="Primary">
+        <a class="sc-sidebar__item @(_activePath.Length == 0 || _activePath.StartsWith("apps", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/apps">My Apps and Projects</a>
+        <a class="sc-sidebar__item @(_activePath.StartsWith("goals", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/goals">Agent inbox</a>
+        <a class="sc-sidebar__item @(_activePath.StartsWith("actions", StringComparison.Ordinal) ? "sc-sidebar__item--active" : "")" href="/actions">
+            Actions @if (_runningActionCount > 0) { <span class="sc-chip sc-chip--accent">@_runningActionCount running</span> }
+        </a>
+    </nav>
 
+    @if (_sidebarActions.Count > 0)
+    {
+        <div class="sc-sidebar__section sc-sidebar__actions-section">
+            <div class="sc-sidebar__section-head">
+                <span class="sc-sidebar__label">Pinned actions</span>
+                <a class="sc-sidebar__manage" href="/actions" title="Manage actions">Manage</a>
+            </div>
+            <div class="sc-sidebar__actions-list" role="list" aria-label="Pinned actions">
+                @foreach (var action in _sidebarActions)
+                {
+                    var a = action;
+                    var running = State.ActionRunner.IsActionRunning(a.Id, a.Scope);
+                    var last = State.ActionRunner.LatestForAction(a.Id, a.Scope);
+                    var failed = !running && last?.Status == SwarmCore.Coding.Actions.CodingActionRunStatus.Failed;
+                    <div role="listitem" class="sc-sidebar__item sc-sidebar__action-row @(running ? "sc-sidebar__item--running" : "")" @key="@($"{a.Scope}:{a.Id}")">
+                        <button type="button" class="sc-sidebar__text sc-sidebar__action-btn"
+                                title="@(string.IsNullOrWhiteSpace(a.Description) ? $"Run {a.Name} ({a.Scope})" : $"{a.Description} ({a.Scope})")"
+                                @onclick="() => RunSidebarActionAsync(a)">
+                            <span class="sc-sidebar__action-glyph" aria-hidden="true">@(running ? "●" : (a.Definition.Icon ?? "▷"))</span>
+                            <span class="sc-sidebar__title">@a.Name</span>
+                            @if (failed)
+                            {
+                                <span class="sc-chip sc-chip--err" title="@last?.Error">Failed</span>
+                            }
+                            else if (a.Scope == SwarmCore.Coding.Actions.CodingActionScope.Project)
+                            {
+                                <span class="sc-chip sc-sidebar__proj">Project</span>
+                            }
+                        </button>
+                        @if (running)
+                        {
+                            <button type="button" class="sc-sidebar__action sc-sidebar__stop" title="Stop @a.Name" aria-label="Stop @a.Name"
+                                    @onclick="() => StopSidebarActionAsync(a)" @onclick:stopPropagation="true">■</button>
+                        }
+                    </div>
+                }
+            </div>
+        </div>
+    }
 
     <div class="sc-sidebar__section sc-sidebar__section--grow">
-        <div class="sc-sidebar__label">Sessions</div>
-        @if (State.Workspace is null && _rows.Count == 0)
+        <div class="sc-sidebar__section-head">
+            <span class="sc-sidebar__label">Sessions</span>
+        </div>
+        <div class="sc-sidebar__search">
+            <input type="search" class="sc-input sc-sidebar__search-input"
+                   aria-label="Search chats"
+                   placeholder="Search chats…"
+                   value="@_searchQuery"
+                   @oninput="OnSearchInput"
+                   @onkeydown="OnSearchKeyDown"
+                   maxlength="200" />
+            @if (!string.IsNullOrEmpty(_searchQuery))
+            {
+                <button type="button" class="sc-sidebar__search-clear" title="Clear search" aria-label="Clear search" @onclick="ClearSearch">✕</button>
+            }
+        </div>
+        <div class="sc-sidebar__list">
+        @if (!string.IsNullOrWhiteSpace(_searchQuery))
         {
-            <div class="sc-muted sc-sidebar__item">Start a chat or open a project.</div>
-        }
-        else if (_rows.Count == 0)
-        {
-            <div class="sc-muted sc-sidebar__item">No sessions yet.</div>
-        }
-        <div role="tree" aria-label="Sessions" class="sc-tree">
-        @foreach (var r in _rows)
-        {
-            var row = r;
-            var session = row.Session;
-            var running = IsWorking(session.Id);
-            var hiddenWorking = row.Collapsed ? row.Descendants.Count(IsWorking) : 0;
-            var hiddenWaiting = row.Collapsed ? row.Descendants.Count(id => _waiting.Contains(id)) : 0;
-            var active = session.Id == _activeId;
-            var confirming = _confirmDeleteId == session.Id;
-            var independent = State.Agents.Get(session.Id)?.Independent == true;
-            <div role="treeitem" aria-level="@(row.Depth + 1)" aria-expanded="@(row.HasChildren ? (!row.Collapsed).ToString().ToLowerInvariant() : null)"
-                 aria-selected="@(active ? "true" : "false")"
-                 class="sc-sidebar__item sc-tree__row @(row.Depth > 0 ? "sc-tree__row--child" : "") @(active ? "sc-sidebar__item--active" : "") @(running || hiddenWorking > 0 ? "sc-sidebar__item--running" : "") @(confirming ? "sc-sidebar__item--confirm" : "")"
-                 style="--sc-tree-depth:@row.Depth">
-                @if (row.HasChildren)
+            var query = _searchQuery.Trim();
+            @if (_searching && _searchResults.Count == 0 && FilteredRows(query).Count == 0)
+            {
+                <div class="sc-muted sc-sidebar__empty" role="status">Searching chats…</div>
+            }
+            else if (_searchResults.Count > 0)
+            {
+                <div role="list" aria-label="Matching chats" class="sc-tree">
+                @foreach (var hit in _searchResults)
                 {
-                    <button type="button" class="sc-tree__toggle @(row.Collapsed ? "sc-tree__toggle--collapsed" : "")"
-                            title="@(row.Collapsed ? "Show" : "Hide") @row.ChildCount agent session@(row.ChildCount == 1 ? "" : "s")"
-                            aria-label="@(row.Collapsed ? "Expand" : "Collapse") @session.Title"
-                            @onclick="() => ToggleCollapsed(session.Id)" @onclick:stopPropagation="true"><span class="sc-tree__chevron" aria-hidden="true"></span></button>
+                    var session = hit.Session;
+                    var active = session.Id == _activeId;
+                    var otherProject = !string.IsNullOrWhiteSpace(State.RepositoryRoot)
+                        && !string.Equals(session.Project, State.RepositoryRoot, StringComparison.OrdinalIgnoreCase);
+                    <div role="listitem" class="sc-sidebar__item sc-tree__row sc-sidebar__hit @(active ? "sc-sidebar__item--active" : "")" @key="session.Id">
+                        <a class="sc-sidebar__text sc-sidebar__link" href="@AppNavigation.SessionUrl(session.Id)" aria-current="@(active ? "page" : null)">
+                            <span class="sc-sidebar__row-main">
+                                <span class="sc-sidebar__title" title="@session.Title">@session.Title</span>
+                                <span class="sc-sidebar__time" title="@AppNavigation.FullTime(session.LastActivityUtc)">@AppNavigation.CompactRelativeTime(session.LastActivityUtc)</span>
+                            </span>
+                            @if (otherProject || !string.IsNullOrWhiteSpace(hit.Preview))
+                            {
+                                <span class="sc-sidebar__meta">
+                                    @if (otherProject)
+                                    {
+                                        <span class="sc-chip sc-sidebar__proj">@State.ProjectName(session.Project)</span>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(hit.Preview))
+                                    {
+                                        <span class="sc-sidebar__snippet" title="@hit.Preview">@hit.Preview</span>
+                                    }
+                                </span>
+                            }
+                        </a>
+                    </div>
+                }
+                </div>
+            }
+            else
+            {
+                var quickMatches = FilteredRows(query);
+                if (quickMatches.Count > 0)
+                {
+                    <div role="list" aria-label="Matching chats" class="sc-tree">
+                    @foreach (var row in quickMatches)
+                    {
+                        var session = row.Session;
+                        var active = session.Id == _activeId;
+                        <div role="listitem" class="sc-sidebar__item sc-tree__row @(active ? "sc-sidebar__item--active" : "")" @key="session.Id">
+                            <a class="sc-sidebar__text sc-sidebar__link" href="@AppNavigation.SessionUrl(session.Id)" aria-current="@(active ? "page" : null)">
+                                <span class="sc-sidebar__row-main">
+                                    <span class="sc-sidebar__title" title="@session.Title">@session.Title</span>
+                                    <span class="sc-sidebar__time" title="@AppNavigation.FullTime(session.LastActivityUtc)">@AppNavigation.CompactRelativeTime(session.LastActivityUtc)</span>
+                                </span>
+                            </a>
+                        </div>
+                    }
+                    </div>
                 }
                 else
                 {
-                    <span class="sc-tree__spacer" aria-hidden="true"></span>
+                    <div class="sc-muted sc-sidebar__empty">No matching chats.</div>
                 }
-                @* A real link: reachable with Tab and opened with Enter, like Home and Agents. *@
-                <a class="sc-sidebar__text sc-sidebar__link" href="@AppNavigation.SessionUrl(session.Id)" aria-current="@(active ? "page" : null)">
-                    <span class="sc-sidebar__title" title="@session.Title">@session.Title</span>
-                    <span class="sc-sidebar__meta">
-                        <span>@AppNavigation.RelativeTime(session.LastActivityUtc)</span>
-                        @if (independent)
+            }
+            <a class="sc-sidebar__search-footer" href="@AppNavigation.HistoryUrl(_searchQuery)">Open full history search →</a>
+        }
+        else
+        {
+            @if (State.Workspace is null && _rows.Count == 0)
+            {
+                <div class="sc-muted sc-sidebar__empty">Start a chat or open a project.</div>
+            }
+            else if (_rows.Count == 0)
+            {
+                <div class="sc-muted sc-sidebar__empty">No sessions yet.</div>
+            }
+            var hasHierarchy = _rows.Any(r => r.HasChildren || r.Depth > 0);
+            <div role="tree" aria-label="Sessions" class="sc-tree">
+            @foreach (var r in _rows)
+            {
+                var row = r;
+                var session = row.Session;
+                var running = IsWorking(session.Id);
+                var hiddenWorking = row.Collapsed ? row.Descendants.Count(IsWorking) : 0;
+                var hiddenWaiting = row.Collapsed ? row.Descendants.Count(id => _waiting.Contains(id)) : 0;
+                var active = session.Id == _activeId;
+                var confirming = _confirmDeleteId == session.Id;
+                var independent = State.Agents.Get(session.Id)?.Independent == true;
+                var needsAttention = _attention.Contains(session.Id);
+                var showExtraMeta = independent || row.Collapsed || needsAttention;
+                <div role="treeitem" aria-level="@(row.Depth + 1)" aria-expanded="@(row.HasChildren ? (!row.Collapsed).ToString().ToLowerInvariant() : null)"
+                     aria-selected="@(active ? "true" : "false")"
+                     class="sc-sidebar__item sc-tree__row @(row.Depth > 0 ? "sc-tree__row--child" : "") @(active ? "sc-sidebar__item--active" : "") @(running || hiddenWorking > 0 ? "sc-sidebar__item--running" : "") @(confirming ? "sc-sidebar__item--confirm" : "")"
+                     style="--sc-tree-depth:@row.Depth">
+                    @if (row.HasChildren)
+                    {
+                        <button type="button" class="sc-tree__toggle @(row.Collapsed ? "sc-tree__toggle--collapsed" : "")"
+                                title="@(row.Collapsed ? "Show" : "Hide") @row.ChildCount agent session@(row.ChildCount == 1 ? "" : "s")"
+                                aria-label="@(row.Collapsed ? "Expand" : "Collapse") @session.Title"
+                                @onclick="() => ToggleCollapsed(session.Id)" @onclick:stopPropagation="true"><span class="sc-tree__chevron" aria-hidden="true"></span></button>
+                    }
+                    else if (hasHierarchy)
+                    {
+                        <span class="sc-tree__spacer" aria-hidden="true"></span>
+                    }
+                    @* A real link: reachable with Tab and opened with Enter, like Home and Agents. *@
+                    <a class="sc-sidebar__text sc-sidebar__link" href="@AppNavigation.SessionUrl(session.Id)" aria-current="@(active ? "page" : null)">
+                        <span class="sc-sidebar__row-main">
+                            <span class="sc-sidebar__title" title="@session.Title">@session.Title</span>
+                            <span class="sc-sidebar__time" title="@AppNavigation.FullTime(session.LastActivityUtc)">@AppNavigation.CompactRelativeTime(session.LastActivityUtc)</span>
+                        </span>
+                        @if (showExtraMeta)
                         {
-                            <span class="sc-chip" title="Independent follow-up work an agent started on its own">follow-up</span>
-                        }
-                        @if (row.Collapsed)
-                        {
-                            <span class="sc-chip sc-tree__summary @(hiddenWorking > 0 ? "sc-chip--accent" : "")" title="Folded agent sessions">
-                                @($"{row.Descendants.Count} agents")@if (hiddenWorking > 0) { <span> · @hiddenWorking working</span> }@if (hiddenWaiting > 0) { <span> · @hiddenWaiting waiting</span> }
+                            <span class="sc-sidebar__meta">
+                                @if (independent)
+                                {
+                                    <span class="sc-chip" title="Independent follow-up work an agent started on its own">follow-up</span>
+                                }
+                                @if (row.Collapsed)
+                                {
+                                    <span class="sc-chip sc-tree__summary @(hiddenWorking > 0 ? "sc-chip--accent" : "")" title="Folded agent sessions">
+                                        @($"{row.Descendants.Count} agents")@if (hiddenWorking > 0) { <span> · @hiddenWorking working</span> }@if (hiddenWaiting > 0) { <span> · @hiddenWaiting waiting</span> }
+                                    </span>
+                                }
+                                @if (needsAttention) { <span class="sc-sidebar__attention">Needs attention</span> }
                             </span>
                         }
-                        @if (_attention.Contains(session.Id)) { <span>Needs attention</span> }
-                    </span>
-                </a>
-                @if (confirming)
-                {
-                    <span class="sc-sidebar__confirm" @onclick:stopPropagation="true">
-                        <button type="button" class="sc-btn sc-btn--danger sc-btn--sm" @onclick="() => DeleteAsync(session.Id)">Delete</button>
-                        <button type="button" class="sc-btn sc-btn--sm" @onclick="() => _confirmDeleteId = null">Keep</button>
-                    </span>
-                }
-                else
-                {
-                    <button type="button" class="sc-sidebar__action" title="@(row.HasChildren ? "Delete session and its agent sessions" : "Delete session")" aria-label="Delete session"
-                            @onclick="() => _confirmDeleteId = session.Id" @onclick:stopPropagation="true">✕</button>
-                }
+                    </a>
+                    @if (confirming)
+                    {
+                        <span class="sc-sidebar__confirm" @onclick:stopPropagation="true">
+                            <button type="button" class="sc-btn sc-btn--danger sc-btn--sm" @onclick="() => DeleteAsync(session.Id)">Delete</button>
+                            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => _confirmDeleteId = null">Keep</button>
+                        </span>
+                    }
+                    else
+                    {
+                        <button type="button" class="sc-sidebar__action" title="@(row.HasChildren ? "Delete session and its agent sessions" : "Delete session")" aria-label="Delete session"
+                                @onclick="() => _confirmDeleteId = session.Id" @onclick:stopPropagation="true">✕</button>
+                    }
+                </div>
+            }
             </div>
         }
         </div>
@@ -115,6 +256,8 @@
 
 @code {
     private IReadOnlyList<SessionTreeRow> _rows = [];
+    private IReadOnlyList<SwarmCore.Coding.Actions.CodingActionResolved> _sidebarActions = [];
+    private int _runningActionCount;
     private HashSet<string> _working = new(StringComparer.Ordinal);
     private HashSet<string> _waiting = new(StringComparer.Ordinal);
     private HashSet<string> _attention = new(StringComparer.Ordinal);
@@ -124,6 +267,12 @@
     private string _activePath = "";
     private string? _confirmDeleteId;
     private int _refreshState; // 0 idle, 1 running, 2 running + rerun requested
+    private string _searchQuery = "";
+    private bool _searching;
+    private IReadOnlyList<HistorySessionDocument>? _historyCache;
+    private IReadOnlyList<HistorySearchResult> _searchResults = [];
+    private CancellationTokenSource? _searchDebounce;
+    private bool _disposed;
     private bool MoreIsActive => _activePath is "history" or "repository/search" or "peers" or "overview" or "agents" or "supervisor" or "schedules" or "self-improvement";
 
     private string Theme => State.Preferences.Current.Theme is "light" or "dark" ? State.Preferences.Current.Theme : "system";
@@ -132,6 +281,7 @@
     protected override async Task OnInitializedAsync()
     {
         State.Changed += OnChanged;
+        State.ActionsChanged += OnChanged;
         State.Preferences.Changed += OnChanged;
         State.Agents.Changed += OnAgentsChanged;
         Nav.LocationChanged += OnLocationChanged;
@@ -152,7 +302,78 @@
     }
 
     // Events arrive on background threads and can be frequent (streaming), so refreshes are coalesced.
-    private void OnChanged() => _ = InvokeAsync(RefreshAsync);
+    private void OnChanged()
+    {
+        _historyCache = null;
+        _ = InvokeAsync(RefreshAsync);
+    }
+
+    private IReadOnlyList<SessionTreeRow> FilteredRows(string query) => _rows
+        .Where(r => r.Session.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+        .ToList();
+
+    private void OnSearchInput(ChangeEventArgs e)
+    {
+        _searchQuery = e.Value?.ToString() ?? "";
+        _searchDebounce?.Cancel();
+        var query = _searchQuery.Trim();
+        if (query.Length == 0)
+        {
+            _searching = false;
+            _searchResults = [];
+            return;
+        }
+        if (_historyCache is { } cached)
+        {
+            _searchResults = ConversationSearch.Search(cached, new HistorySearchOptions(query) { IncludeResponses = true }, take: 30);
+            _searching = false;
+            return;
+        }
+        _searching = true;
+        var cts = _searchDebounce = new CancellationTokenSource();
+        _ = RunHistorySearchAsync(query, cts.Token);
+    }
+
+    private async Task RunHistorySearchAsync(string query, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(180, ct).ConfigureAwait(false);
+            var docs = _historyCache ?? await Task.Run(() => State.History.LoadAsync(HistoryScope.Everything, ct), ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || _disposed) return;
+            _historyCache = docs;
+            var results = ConversationSearch.Search(docs, new HistorySearchOptions(query) { IncludeResponses = true }, take: 30);
+            await InvokeAsync(() =>
+            {
+                if (_disposed || ct.IsCancellationRequested || !string.Equals(_searchQuery.Trim(), query, StringComparison.Ordinal)) return;
+                _searchResults = results;
+                _searching = false;
+                StateHasChanged();
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            DesktopHost.LogToFile($"Sidebar chat search failed: {ex.Message}");
+            if (!_disposed)
+            {
+                try { await InvokeAsync(() => { _searching = false; StateHasChanged(); }); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private void OnSearchKeyDown(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape" && _searchQuery.Length > 0) ClearSearch();
+    }
+
+    private void ClearSearch()
+    {
+        _searchDebounce?.Cancel();
+        _searchQuery = "";
+        _searching = false;
+        _searchResults = [];
+    }
 
     // State can change without changing the running count (including queued and attention states).
     private void OnAgentsChanged() => _ = InvokeAsync(RefreshAsync);
@@ -184,6 +405,14 @@
                     else if (agent is null ? state.Busy : agent.RuntimeStatus?.Activity == SwarmCore.Coding.Agents.AgentActivity.Working) _working.Add(session.Id);
                 }
                 _runningAgents = State.Agents.Snapshot().Count(a => a.State == SwarmCore.Coding.Agents.AgentState.Running && a.RuntimeStatus is { Activity: SwarmCore.Coding.Agents.AgentActivity.Working, NeedsInputCount: 0 });
+                var allActions = await Task.Run(() => State.ListActionsAsync(State.RepositoryRoot));
+                _sidebarActions = allActions
+                    .Where(a => !a.Hidden && a.FindPlacement(SwarmCore.Coding.Actions.CodingActionPlacementSurface.Sidebar) is not null)
+                    .OrderBy(a => a.Scope == SwarmCore.Coding.Actions.CodingActionScope.Project ? 0 : 1)
+                    .ThenBy(a => a.FindPlacement(SwarmCore.Coding.Actions.CodingActionPlacementSurface.Sidebar)?.Order ?? 0)
+                    .ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                _runningActionCount = State.ActionRunner.ActiveRuns.Count(r => r.IsActive);
                 StateHasChanged();
                 if (State.AnyTurnRunning) await Task.Delay(300);
             }
@@ -227,9 +456,26 @@
         State.Preferences.Update(p => p.Theme = next);
     }
 
+    private async Task RunSidebarActionAsync(SwarmCore.Coding.Actions.CodingActionResolved action)
+    {
+        var result = await State.RunActionAsync(action, sessionId: _activeId);
+        if (result.Status is SwarmCore.Coding.Actions.CodingActionRunStatus.NeedsInput or SwarmCore.Coding.Actions.CodingActionRunStatus.NeedsApproval or SwarmCore.Coding.Actions.CodingActionRunStatus.Failed
+            && _activeId is null)
+        {
+            Nav.NavigateTo("/actions");
+        }
+    }
+
+    private Task StopSidebarActionAsync(SwarmCore.Coding.Actions.CodingActionResolved action)
+        => State.ActionRunner.StopByActionAsync(action.Id, action.Scope);
+
     public void Dispose()
     {
+        _disposed = true;
+        _searchDebounce?.Cancel();
+        _searchDebounce?.Dispose();
         State.Changed -= OnChanged;
+        State.ActionsChanged -= OnChanged;
         State.Preferences.Changed -= OnChanged;
         State.Agents.Changed -= OnAgentsChanged;
         Nav.LocationChanged -= OnLocationChanged;

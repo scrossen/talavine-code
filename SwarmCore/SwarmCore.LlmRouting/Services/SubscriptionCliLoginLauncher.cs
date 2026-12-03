@@ -15,7 +15,8 @@ internal static class SubscriptionCliLoginLauncher
         => (providerName.Equals(SubscriptionCliProviders.ClaudeCode, StringComparison.OrdinalIgnoreCase)
             && !supportsBrowserLogin)
            || providerName.Equals(SubscriptionCliProviders.CodexCli, StringComparison.OrdinalIgnoreCase)
-           || providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase);
+           || providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+           || providerName.Equals(SubscriptionCliProviders.GrokCli, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Claude added <c>auth login</c> in 2.1.41. Older versions need the documented

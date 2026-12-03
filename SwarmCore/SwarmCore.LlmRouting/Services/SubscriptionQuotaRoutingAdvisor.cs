@@ -251,12 +251,13 @@ public sealed class SubscriptionQuotaRoutingAdvisor : ILlmRoutePolicyAdvisor
 
     private async Task<(string Provider, string Model)?> TryPickSameFamilyCloudAsync(string subscriptionName, CancellationToken ct)
     {
-        // Subscription → paid-API family map. ClaudeCode → Claude/Anthropic, CodexCli → OpenAI, GeminiCli → Gemini.
+        // Subscription → paid-API family map. ClaudeCode → Claude/Anthropic, CodexCli → OpenAI, GeminiCli → Gemini, GrokCli → Grok.
         string? apiFamily = subscriptionName switch
         {
             var n when n.Equals("ClaudeCode", StringComparison.OrdinalIgnoreCase) => "Claude",
             var n when n.Equals("CodexCli", StringComparison.OrdinalIgnoreCase) => "OpenAI",
             var n when n.Equals("GeminiCli", StringComparison.OrdinalIgnoreCase) => "Gemini",
+            var n when n.Equals("GrokCli", StringComparison.OrdinalIgnoreCase) => "Grok",
             _ => null
         };
         if (apiFamily is null) return null;

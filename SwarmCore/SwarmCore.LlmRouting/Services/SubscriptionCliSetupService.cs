@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.Diagnostics;
+using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Abstractions.Processes;
 using SwarmCore.LlmRouting.Configuration;
 using SwarmCore.LlmRouting.ProviderPacks;
@@ -45,6 +46,13 @@ public interface ISubscriptionCliSetupService
     /// their own pace; callers must re-probe before granting route authority.
     /// </summary>
     Task<bool> StartLoginAsync(string providerName, CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns the most recently observed non-blocked probe status for
+    /// <paramref name="providerName"/> if it was captured within
+    /// <paramref name="maxAge"/>, without spawning a child process.
+    /// </summary>
+    SubscriptionCliStatus? TryGetCachedStatus(string providerName, TimeSpan maxAge) => null;
 }
 
 /// <summary>Stage in the install→login→ready ladder for a subscription CLI.</summary>
@@ -174,13 +182,18 @@ public static class SubscriptionCliDiscovery
             }
         }
 
+        var envVars = options is not null
+            ? options.EnvironmentVariables
+            : ProviderPackCatalog.TryGet(providerName, out var pack) && pack!.SubscriptionCli is { } cliPack
+                ? cliPack.EnvironmentVariables
+                : [];
+        foreach (var env in envVars)
+        {
+            AddCandidate(Environment.GetEnvironmentVariable(env));
+        }
+
         if (options is not null)
         {
-            foreach (var env in options.EnvironmentVariables)
-            {
-                AddCandidate(Environment.GetEnvironmentVariable(env));
-            }
-
             AddCandidate(options.ExecutablePath);
         }
 
@@ -418,7 +431,17 @@ public static class SubscriptionCliDiscovery
             : storedFileName.Equals("claude", StringComparison.OrdinalIgnoreCase)
               || storedFileName.Equals("claude.exe", StringComparison.OrdinalIgnoreCase)
                 ? SubscriptionCliProviders.ClaudeCode
-                : null;
+                : storedFileName.Equals("gemini", StringComparison.OrdinalIgnoreCase)
+                  || storedFileName.Equals("gemini.exe", StringComparison.OrdinalIgnoreCase)
+                  || storedFileName.Equals("gemini.cmd", StringComparison.OrdinalIgnoreCase)
+                  || storedFileName.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase)
+                  || storedFileName.Equals($"{Providers.AntigravityCliProtocol.CommandName}.exe", StringComparison.OrdinalIgnoreCase)
+                    ? SubscriptionCliProviders.GeminiCli
+                    : storedFileName.Equals("grok", StringComparison.OrdinalIgnoreCase)
+                      || storedFileName.Equals("grok.exe", StringComparison.OrdinalIgnoreCase)
+                      || storedFileName.Equals("grok.cmd", StringComparison.OrdinalIgnoreCase)
+                        ? SubscriptionCliProviders.GrokCli
+                        : null;
         if (providerName is not null)
         {
             var resolved = FindExecutableForProvider(providerName);
@@ -558,9 +581,20 @@ public static class SubscriptionCliDiscovery
                 }
                 if (!string.IsNullOrWhiteSpace(userProfile))
                 {
+                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".antigravity", "bin", command))
+                        yield return candidate;
                     foreach (var candidate in WindowsCommandCandidates(userProfile, ".agy", "bin", command))
                         yield return candidate;
                 }
+            }
+
+            if (command.Equals("grok", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(userProfile))
+            {
+                foreach (var candidate in WindowsCommandCandidates(userProfile, ".grok", "bin", command))
+                    yield return candidate;
+                foreach (var candidate in WindowsCommandCandidates(userProfile, ".local", "bin", command))
+                    yield return candidate;
             }
 
             if (command.Equals("claude", StringComparison.OrdinalIgnoreCase)
@@ -629,7 +663,12 @@ public static class SubscriptionCliDiscovery
         }
         if (command.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase))
         {
+            yield return Path.Combine(home, ".antigravity", "bin", command);
             yield return Path.Combine(home, ".agy", "bin", command);
+        }
+        if (command.Equals("grok", StringComparison.OrdinalIgnoreCase))
+        {
+            yield return Path.Combine(home, ".grok", "bin", command);
         }
 
         foreach (var candidate in homeRelativeCandidates) yield return candidate;
@@ -1100,29 +1139,142 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
     private readonly IOptions<SubscriptionCliProviderOptions> _options;
     private readonly ICrashBreadcrumbSink _crashBreadcrumbs;
     private readonly Func<(bool IsAuthenticated, string Detail)> _claudeSubscriptionSessionProbe;
+    private readonly IProviderReadinessStore? _readinessStore;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (SubscriptionCliStatus Status, DateTime ObservedAtUtc)> _statusCache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     public SubscriptionCliSetupService(
         ILogger<SubscriptionCliSetupService> logger,
         IOptions<SubscriptionCliProviderOptions> options,
         ICrashBreadcrumbSink? crashBreadcrumbs = null,
-        Func<(bool IsAuthenticated, string Detail)>? claudeSubscriptionSessionProbe = null)
+        Func<(bool IsAuthenticated, string Detail)>? claudeSubscriptionSessionProbe = null,
+        IProviderReadinessStore? readinessStore = null)
     {
         _logger = logger;
         _options = options;
         _crashBreadcrumbs = crashBreadcrumbs ?? NullCrashBreadcrumbSink.Instance;
         _claudeSubscriptionSessionProbe = claudeSubscriptionSessionProbe
             ?? (() => Providers.ClaudeCodeAuthProbe.Probe());
+        _readinessStore = readinessStore;
+    }
+
+    public SubscriptionCliStatus? TryGetCachedStatus(string providerName, TimeSpan maxAge)
+    {
+        if (string.IsNullOrWhiteSpace(providerName) || maxAge <= TimeSpan.Zero)
+        {
+            return null;
+        }
+
+        if (_statusCache.TryGetValue(providerName, out var cached)
+            && DateTime.UtcNow - cached.ObservedAtUtc <= maxAge)
+        {
+            if (cached.Status.Stage == SubscriptionCliStage.Ready
+                && !string.IsNullOrWhiteSpace(cached.Status.ExecutablePath)
+                && !File.Exists(cached.Status.ExecutablePath))
+            {
+                _statusCache.TryRemove(providerName, out _);
+                _readinessStore?.Invalidate(providerName);
+                return null;
+            }
+
+            return cached.Status;
+        }
+
+        if (_readinessStore?.TryGet(providerName, maxAge) is { } shared
+            && shared.State == ProviderReadinessState.Ready
+            && !string.IsNullOrWhiteSpace(shared.ExecutablePath)
+            && !string.IsNullOrWhiteSpace(shared.Version)
+            && File.Exists(shared.ExecutablePath))
+        {
+            return new SubscriptionCliStatus(
+                providerName,
+                SubscriptionCliStage.Ready,
+                shared.ExecutablePath,
+                shared.Version,
+                null)
+            {
+                ProbeStartedAtUtc = shared.ObservedAtUtc,
+            };
+        }
+
+        return null;
     }
 
     public async Task<SubscriptionCliStatus> DetectAsync(string providerName, CancellationToken ct = default)
     {
         var startedAt = DateTime.UtcNow;
         var status = await DetectCoreAsync(providerName, ct).ConfigureAwait(false);
-        return status with { ProbeStartedAtUtc = startedAt };
+        var stamped = status with { ProbeStartedAtUtc = startedAt };
+        if (stamped.Stage != SubscriptionCliStage.ProbeUnavailable)
+        {
+            _statusCache[providerName] = (stamped, DateTime.UtcNow);
+        }
+
+        PublishReadiness(providerName, stamped);
+        return stamped;
+    }
+
+    private void PublishReadiness(string providerName, SubscriptionCliStatus status)
+    {
+        if (_readinessStore is null)
+        {
+            return;
+        }
+
+        var state = status.Stage switch
+        {
+            SubscriptionCliStage.Ready => ProviderReadinessState.Ready,
+            SubscriptionCliStage.NotInstalled => ProviderReadinessState.NotInstalled,
+            SubscriptionCliStage.NotAuthenticated => ProviderReadinessState.NotAuthenticated,
+            SubscriptionCliStage.ProbeUnavailable => ProviderReadinessState.TemporarilyBlocked,
+            _ => ProviderReadinessState.Unavailable,
+        };
+
+        var availableModels = state == ProviderReadinessState.Ready
+            ? ResolveKnownModelsForReadiness(providerName)
+            : [];
+
+        _readinessStore.Record(new ProviderReadinessRecord(
+            ProviderName: providerName,
+            State: state,
+            AvailableModels: availableModels,
+            ObservedAtUtc: DateTime.UtcNow,
+            ExecutablePath: status.ExecutablePath,
+            Version: status.Version,
+            Detail: status.DetectionDetail,
+            Source: "cli-setup"));
+    }
+
+    private IReadOnlyList<string> ResolveKnownModelsForReadiness(string providerName)
+    {
+        var models = new List<string>();
+        var executableOptions = GetExecutableOptions(providerName);
+        if (!string.IsNullOrWhiteSpace(executableOptions.DefaultModel))
+        {
+            models.Add(executableOptions.DefaultModel);
+        }
+
+        if (ProviderPackCatalog.TryGet(providerName, out var pack)
+            && pack?.SubscriptionCli?.BuiltInModels is { Count: > 0 } builtInModels)
+        {
+            models.AddRange(builtInModels.Where(static m => !string.IsNullOrWhiteSpace(m)));
+        }
+
+        models.AddRange(executableOptions.AdditionalModels.Where(static m => !string.IsNullOrWhiteSpace(m)));
+
+        if (_readinessStore?.TryGet(providerName) is { AvailableModels.Count: > 0 } existing)
+        {
+            models.AddRange(existing.AvailableModels.Where(static m => !string.IsNullOrWhiteSpace(m)));
+        }
+
+        return models
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
     private async Task<SubscriptionCliStatus> DetectCoreAsync(string providerName, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var candidatePaths = SubscriptionCliDiscovery.ResolveExecutableCandidates(
             providerName,
             GetExecutableOptions(providerName));
@@ -1144,6 +1296,7 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
         // Keep probing until a runnable binary wins.
         foreach (var path in candidatePaths)
         {
+            ct.ThrowIfCancellationRequested();
             var status = await ProbeExecutableAsync(providerName, path, ct);
             if (status.Stage == SubscriptionCliStage.Ready)
             {
@@ -1239,7 +1392,7 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                 // Standalone Gemini CLI has no status command; its auth state is on disk.
                 if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase))
                 {
-                    var geminiProbe = Providers.GeminiCliAuthProbe.Probe();
+                    var geminiProbe = await Task.Run(() => Providers.GeminiCliAuthProbe.Probe(), ct).ConfigureAwait(false);
                     return new SubscriptionCliStatus(
                         providerName,
                         geminiProbe.IsAuthenticated
@@ -1248,6 +1401,20 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                         path,
                         version,
                         geminiProbe.IsAuthenticated ? null : geminiProbe.Detail);
+                }
+
+                // Grok Build CLI has no non-interactive status command; its auth state lives in ~/.grok/auth.json.
+                if (providerName.Equals(SubscriptionCliProviders.GrokCli, StringComparison.OrdinalIgnoreCase))
+                {
+                    var grokProbe = await Task.Run(() => Providers.GrokCliAuthProbe.Probe(), ct).ConfigureAwait(false);
+                    return new SubscriptionCliStatus(
+                        providerName,
+                        grokProbe.IsAuthenticated
+                            ? SubscriptionCliStage.Ready
+                            : SubscriptionCliStage.NotAuthenticated,
+                        path,
+                        version,
+                        grokProbe.IsAuthenticated ? null : grokProbe.Detail);
                 }
 
                 return new SubscriptionCliStatus(
@@ -1388,12 +1555,14 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
+        _statusCache.TryRemove(providerName, out _);
+        _readinessStore?.Invalidate(providerName);
         var spec = SubscriptionCliDiscovery.ResolveProviderSpec(providerName);
 
-        // npm is the canonical install path for both Anthropic's claude-code
-        // and OpenAI's codex CLIs. If npm isn't on PATH, we can't proceed
-        // automatically — surface a clear "install Node.js first" message so
-        // the user knows exactly what's blocking them.
+        // npm is the canonical install path for Claude Code, Codex, Gemini CLI,
+        // and Grok Build CLI (@xai-official/grok). If npm isn't on PATH, we can't
+        // proceed automatically — surface a clear "install Node.js first" message
+        // so the user knows exactly what's blocking them.
         var npm = await FindRunnableExecutableAsync("npm", ct, providerName);
         if (npm is null)
         {
@@ -1436,6 +1605,8 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
 
     public async Task<bool> StartLoginAsync(string providerName, CancellationToken ct = default)
     {
+        _statusCache.TryRemove(providerName, out _);
+        _readinessStore?.Invalidate(providerName);
         var spec = SubscriptionCliDiscovery.ResolveProviderSpec(providerName);
         var path = await FindRunnableExecutableAsync(
             SubscriptionCliDiscovery.ResolveExecutableCandidates(
@@ -1534,7 +1705,9 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                || text.Contains("authentication required", StringComparison.OrdinalIgnoreCase)
                || text.Contains("run `claude /login`", StringComparison.OrdinalIgnoreCase)
                || text.Contains("run /auth", StringComparison.OrdinalIgnoreCase)
-               || text.Contains("login with google", StringComparison.OrdinalIgnoreCase);
+               || text.Contains("login with google", StringComparison.OrdinalIgnoreCase)
+               || text.Contains("not signed in", StringComparison.OrdinalIgnoreCase)
+               || text.Contains("grok login", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string? Truncate(string? text, int max)
@@ -1587,6 +1760,8 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
             return _options.Value.CodexCli;
         if (providerName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase))
             return _options.Value.GeminiCli;
+        if (providerName.Equals(SubscriptionCliProviders.GrokCli, StringComparison.OrdinalIgnoreCase))
+            return _options.Value.GrokCli;
         throw new ArgumentException($"Unknown subscription CLI provider: {providerName}", nameof(providerName));
     }
 
@@ -1645,11 +1820,14 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
 
         try
         {
+            using var combined = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            combined.CancelAfter(timeout);
+
             if (serialized)
             {
                 WriteBreadcrumb(providerName, operation, "gate-wait");
                 executionLease = await SubscriptionCliProcessExecutionPolicy.SharedGate
-                    .AcquireAsync(foreground, ct)
+                    .AcquireAsync(foreground, combined.Token)
                     .ConfigureAwait(false);
                 WriteBreadcrumb(providerName, operation, "gate-acquired");
             }
@@ -1669,7 +1847,7 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                     workloadKey,
                     SubscriptionCliProcessExecutionPolicy.LegacyLifetimeWorkloadKey,
                     _logger,
-                    ct)
+                    combined.Token)
                 .ConfigureAwait(false);
             if (!sweep.Succeeded
                 || (serialized && sweep.LiveOwnerMarkers > 0))
@@ -1712,9 +1890,6 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
-            using var combined = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            combined.CancelAfter(timeout);
-
             await proc.WaitForExitAsync(combined.Token);
             WriteBreadcrumb(
                 providerName,
@@ -1752,6 +1927,11 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                         : "process-cancelled-before-start",
                     outcome: "cancelled",
                     failureType: ex.GetType().Name);
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                throw;
             }
 
             return new ProcessResult(

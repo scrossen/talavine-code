@@ -92,6 +92,10 @@ public sealed class CodingLaneOptions
 
     public List<CodingLane> Lanes { get; set; } = [];
 
+    /// <summary>True when <see cref="Lanes"/> was auto-seeded from installed tools rather than pinned in user config.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool AutoSeeded { get; set; }
+
     /// <summary>Lane used when a request names none. Null means the first configured lane.</summary>
     public string? DefaultLane { get; set; }
 

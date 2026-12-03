@@ -7,6 +7,7 @@ using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Agent.ToolUseEngine;
 using SwarmCore.Coding.Prompting;
+using SwarmCore.Coding.Native;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Tools;
 using SwarmCore.Missions;
@@ -145,7 +146,11 @@ public sealed class HarnessCompositionTests
         Assert.NotNull(sp.GetRequiredService<ActiveCodingWorkspaces>());
         Assert.NotNull(sp.GetRequiredService<CodingModelCatalog>());
         Assert.NotNull(sp.GetRequiredService<ICodingAcceptanceVerifier>());
-        Assert.Equal(3, sp.GetServices<INativeLaneRunner>().Count());
+        Assert.Collection(sp.GetServices<INativeLaneRunner>(),
+            runner => Assert.IsType<ClaudeCodeNativeLaneRunner>(runner),
+            runner => Assert.IsType<CodexNativeLaneRunner>(runner),
+            runner => Assert.IsType<GeminiCliNativeLaneRunner>(runner),
+            runner => Assert.IsType<GrokBuildNativeLaneRunner>(runner));
         Assert.Single(sp.GetServices<IContextInjector>(), i => i is RepoInstructionsInjector);
         Assert.Single(provider.GetServices<IHostedService>(), h => h is CodingToolRegistrar);
         Assert.Single(provider.GetServices<IHostedService>(), h => h is MissionPrimitiveToolRegistrationService);

@@ -93,14 +93,14 @@ else
     var routeSwitchTurnId = routePickerRunner.ActiveRouteSwitchTurnId;
     var routePreferenceBusy = _routePreferenceSaves.Contains(SessionId);
     var useGoalState = _runner.IsGoalJob || _runner.HasUnfinishedGoal;
-    var activity = SessionActivityView.Create(_runner.IsRunning, _runner.JobState, _runner.Goal, _runner.Entries, _localRuntimeStatus, _runner.Phase, useGoalState, plan: _runner.Plan, jobStartedUtc: _runner.JobStartedUtc);
+    var activity = SessionActivityView.Create(_runner.IsRunning, _runner.JobState, _runner.Goal, _runner.Entries, _localRuntimeStatus, _runner.Phase, useGoalState, plan: _runner.Plan, jobStartedUtc: _runner.JobStartedUtc, focus: _runner.LiveFocus);
     <div class="sess-page @(_showChanges ? "sess-page--changes" : "")" tabindex="-1" @onkeydown="OnPageKeyDown">
         <div class="sess-main">
             <SessionHeader Title="@_session.Title"
                            RepositoryName="@App.ProjectName(_session.RepositoryRoot)"
                            RepositoryPath="@(App.Paths.IsChatWorkspace(_session.RepositoryRoot) ? null : _workingRoot)"
                            Lane="@(_runner.ActiveLane ?? _lane)"
-                           Model="@(_runner.ActiveModel ?? _model)"
+                           Model="@(_runner.LiveModelDisplay ?? _model)"
                            ArtifactsOpen="_showArtifacts"
                            OnToggleArtifacts="ToggleArtifacts"
                            IsRunning="_runner.IsRunning"
@@ -118,13 +118,29 @@ else
                            CreatedUtc="_session.CreatedUtc"
                            LastActivityUtc="_session.LastActivityUtc"
                            ActiveAgents="@App.Agents.Children(_session.Id).Count(a => a.State == SwarmCore.Coding.Agents.AgentState.Running && a.RuntimeStatus is { Activity: SwarmCore.Coding.Agents.AgentActivity.Working, NeedsInputCount: 0 })"
-                           WaitingAgents="@App.Agents.Children(_session.Id).Count(a => a.State == SwarmCore.Coding.Agents.AgentState.Queued || a.RuntimeStatus?.NeedsInputCount > 0)" />
+                           WaitingAgents="@App.Agents.Children(_session.Id).Count(a => a.State == SwarmCore.Coding.Agents.AgentState.Queued || a.RuntimeStatus?.NeedsInputCount > 0)"
+                           ShowTemporaryControl="true"
+                           Temporary="_session.Temporary"
+                           MemoryGloballyOff="MemoryGloballyOff"
+                           OnToggleTemporary="ToggleTemporaryAsync"
+                           ShowWorkspaceRailToggle="true"
+                           WorkspaceRailOpen="ShowWorkspaceRail"
+                           OnToggleWorkspaceRail="ToggleWorkspaceRail"
+                           CanShowProjectCommands="CanShowProjectCommands"
+                           CanShowPreview="CanShowPreview"
+                           CanShowCommands="CanShowCommands"
+                           CanShowTerminal="CanShowTerminal"
+                           OnOpenProjectCommands="ToggleProjectCommandsFromHost"
+                           OnOpenPreview="TogglePreviewFromHostAsync"
+                           OnOpenCommands="ToggleCommandsFromHost"
+                           OnOpenTerminal="ToggleTerminalFromHost" />
             @if (DisplayedTaskSession is { } previewSession && !App.Paths.IsChatWorkspace(previewSession.RepositoryRoot)
                 && _workingRoot is { } previewRoot && TaskPreviewService is { } previewService)
             {
                 var previewScope = new TaskPreviewPanel.Scope(previewSession.Id, previewRoot, _attachGeneration);
                 var previewRunner = _runner;
-                <TaskPreviewPanel @key="(typeof(TaskPreviewPanel), previewSession.Id)" Binding="previewScope" Preview="previewService" Control="TaskPreviewControl"
+                <TaskPreviewPanel @ref="_previewPanel" @key="(typeof(TaskPreviewPanel), previewSession.Id)" Binding="previewScope" Preview="previewService" Control="TaskPreviewControl"
+                                  HideEntryWhenClosed="true" OpenChanged="OnPreviewOpenChanged"
                                   IsCurrent="@(() => CanUsePreview(previewScope, previewRunner))" ReadPermission="ReadPreviewPermission"
                                   PrepareSetup="@(() => PreparePreviewSetupAsync(previewScope, previewRunner))"
                                   Attach="@((frame, element, ct) => AddPreviewAttachmentAsync(previewScope, previewRunner, previewService, frame, element, ct))"
@@ -146,30 +162,19 @@ else
             {
                 var commandRunner = _runner;
                 var commandGeneration = _attachGeneration;
-                <BackgroundShellStrip Control="commandControl" SessionId="@commandSession.Id"
+                <BackgroundShellStrip @ref="_commandStrip" Control="commandControl" SessionId="@commandSession.Id"
                     AttachmentGeneration="commandGeneration" CheckoutRevision="_refreshToken"
+                    HideEntryWhenClosed="true" StateChanged="OnCommandStripStateChanged"
                     IsCurrent="@(() => !_disposed && commandGeneration == _attachGeneration && SessionId == commandSession.Id
                         && ReferenceEquals(_runner, commandRunner) && ReferenceEquals(App.TryGetRunner(commandSession.Id), commandRunner))" />
             }
-            <div class="sess-memory-bar">
-                <label class="sc-toggle" title="@($"A temporary session neither uses nor adds to what {DesktopHost.ApplicationTitle} remembers about you.")">
-                    <input type="checkbox" checked="@_session.Temporary" @onchange="ToggleTemporaryAsync" aria-label="Temporary session (memory off)" />
-                    <span class="sc-toggle__track"></span><span>Temporary (memory off)</span>
-                </label>
-                @if (!App.Preferences.Current.PersonalMemoryEnabled || !App.MemoryOptions.Enabled)
-                {
-                    <span class="sc-muted">Memory is off. <a href="/settings/memory">Settings &gt; Memory</a></span>
-                }
-            </div>
 
             <RepoHooksPrompt Workspace="App.Workspace" />
             <RepoSettingsPrompt Workspace="App.Workspace" />
-            @if (_runner.IsRunning || _runner.Entries.Count > 0 || useGoalState && _runner.Goal is not null)
-            {
-            <SessionActivity Activity="activity"
-                             ReviewUrl="@(useGoalState && _runner.Goal is { } reviewGoal ? $"/goals/{reviewGoal.Id:D}/progress" : null)"
-                             InboxUrl="@(useGoalState && _runner.Goal is { } activityGoal ? $"/goals/{activityGoal.Id:D}" : null)">
-                <Controls>
+            @{
+                var showActivity = _runner.IsRunning || _runner.Entries.Count > 0 || (useGoalState && _runner.Goal is not null);
+                var pinActivity = showActivity && (activity.NeedsInspection || useGoalState);
+                RenderFragment activityControls = @<text>
                 @if (useGoalState && _runner.Goal is { } goal)
                 {
                     <div class="sess-current__controls">
@@ -184,10 +189,30 @@ else
                         @if (_runner.HasUnfinishedGoal) { <button type="button" class="sess-btn" @onclick='() => RunGoalCommandAsync("cancel", [], null)'>Cancel goal</button> }<p>@goal.ObjectiveText</p></details>
                     </div>
                 }
-                </Controls>
-            </SessionActivity>
+                </text>;
+            }
+            @if (pinActivity)
+            {
+            <SessionActivity Activity="activity"
+                             Plan="_runner.Plan"
+                             LiveFiles="_runner.LiveFiles"
+                             CompletedTools="_runner.CompletedToolCalls"
+                             ModelName="@(_runner.ActivePhaseModel ?? _runner.LiveModelDisplay ?? _model)"
+                             ReportedCostUsd="_runner.ReportedCostUsd"
+                             Elapsed="_runner.Elapsed"
+                             OnOpenFile="OpenArtifact"
+                             OnOpenChanges="ToggleChanges"
+                             ReviewUrl="@(useGoalState && _runner.Goal is { } reviewGoal ? $"/goals/{reviewGoal.Id:D}/progress" : null)"
+                             InboxUrl="@(useGoalState && _runner.Goal is { } activityGoal ? $"/goals/{activityGoal.Id:D}" : null)"
+                             Controls="activityControls" />
             }
             <div class="sess-body">
+                @if (_sideBySide is not null)
+                {
+                    <SideBySidePanel Comparison="_sideBySide" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" OnClose="CloseSideBySide" />
+                }
+                else
+                {
                 <ChatScrollRegion @ref="_scroll" AutoFollow="true">
                     @{
                         var entries = _runner.Entries;
@@ -200,7 +225,24 @@ else
                         _recoveryNoticeId = FindRecoveryNotice(entries, _runner.IsRunning);
                     }
                     <SessionTranscript @key="_session.Id" Entries="entries" EntryContent="RenderEntry" />
-                    @if (activity.Busy && ShowWorkingIndicator(entries))
+                    @if (showActivity && !pinActivity)
+                    {
+                        <SessionActivity Inline="true"
+                                         ShowUpdatePreview="useGoalState"
+                                         Activity="activity"
+                                         Plan="_runner.Plan"
+                                         LiveFiles="_runner.LiveFiles"
+                                         CompletedTools="_runner.CompletedToolCalls"
+                                         ModelName="@(_runner.ActivePhaseModel ?? _runner.LiveModelDisplay ?? _model)"
+                                         ReportedCostUsd="_runner.ReportedCostUsd"
+                                         Elapsed="_runner.Elapsed"
+                                         OnOpenFile="OpenArtifact"
+                                         OnOpenChanges="ToggleChanges"
+                                         ReviewUrl="@(useGoalState && _runner.Goal is { } reviewGoal ? $"/goals/{reviewGoal.Id:D}/progress" : null)"
+                                         InboxUrl="@(useGoalState && _runner.Goal is { } activityGoal ? $"/goals/{activityGoal.Id:D}" : null)"
+                                         Controls="activityControls" />
+                    }
+                    else if (activity.Busy && ShowWorkingIndicator(entries))
                     {
                         <div class="sess-working"><span class="sc-spinner"></span> @(_localRuntimeStatus ?? "Working…")</div>
                     }
@@ -209,33 +251,65 @@ else
                         <ChatNotice @key="note.Id" Kind="@note.Kind" Text="@note.Text" Details="@note.Details" />
                     }
                 </ChatScrollRegion>
+                }
             </div>
 
             <div class="sess-footer">
                 <div class="sess-footer-activity">
-                @if (_runner.JobState != "Idle")
+                @{
+                    var afterResultActions = AfterResultActions.ToArray();
+                    var showJobStatusBar = _runner.JobState != "Idle" || (_runner.Entries.Count > 0 && afterResultActions.Length > 0);
+                }
+                @if (showJobStatusBar)
                 {
                     <div class="sess-job-status">
-                        <details class="sess-job-details sess-run-details">
-                            <summary>Run details · @_runner.CompletedToolCalls tools</summary>
-                            <div class="sess-job-details__body">
-                                <span>@ToolCallSummary.FormatElapsed(_runner.Elapsed) elapsed</span>
-                                @if (_runner.ActiveLane is { } activeLane) { <span>@activeLane</span> }
-                                @if (_runner.Phase is { } phase) { <span>Phase: @phase</span> }
-                                <span>@(_runner.ReportedTokens is { } tokens ? $"{tokens:N0} reported tokens" : "Token usage unavailable")</span>
-                                @if (_runner.ReportedCostUsd is { } cost) { <span>$@cost.ToString("0.0000") reported cost</span> }
-                            </div>
-                        </details>
-                        @if (_runner.HasInterruptedWork && (_runner.Goal is null || _runner.HasUnfinishedGoal))
+                        @if (_runner.JobState != "Idle")
                         {
-                            <button type="button" class="sess-btn" disabled="@DestinationDeliveryBlocked" @onclick="ContinueInterruptedWork">Continue interrupted work</button>
+                            <details class="sess-job-details sess-run-details">
+                                <summary>Run details · @_runner.CompletedToolCalls tools</summary>
+                                <div class="sess-job-details__body">
+                                    <span>@ToolCallSummary.FormatElapsed(_runner.Elapsed) elapsed</span>
+                                    @if (_runner.ActiveLane is { } activeLane) { <span>@activeLane</span> }
+                                    @if (_runner.Phase is { } phase) { <span>Phase: @phase</span> }
+                                    <span>@(_runner.ReportedTokens is { } tokens ? $"{tokens:N0} reported tokens" : "Token usage unavailable")</span>
+                                    @if (_runner.ReportedCostUsd is { } cost) { <span>$@cost.ToString("0.0000") reported cost</span> }
+                                </div>
+                            </details>
+                            @if (_runner.HasInterruptedWork && (_runner.Goal is null || _runner.HasUnfinishedGoal))
+                            {
+                                <button type="button" class="sess-btn" disabled="@DestinationDeliveryBlocked" @onclick="ContinueInterruptedWork">Continue interrupted work</button>
+                            }
+                            @if (!_runner.IsRunning && _runner.QueuePaused && _runner.QueuedMessages.Count > 0)
+                            {
+                                <span class="sess-muted">· @_runner.QueuedMessages.Count queued, paused</span>
+                                <button type="button" class="sess-btn" disabled="@DestinationDeliveryBlocked" @onclick="ResumeQueueAsync">Run queued follow-ups</button>
+                            }
                         }
-                        @if (!_runner.IsRunning && _runner.QueuePaused && _runner.QueuedMessages.Count > 0)
+                        @foreach (var action in afterResultActions)
                         {
-                            <span class="sess-muted">· @_runner.QueuedMessages.Count queued, paused</span>
-                            <button type="button" class="sess-btn" disabled="@DestinationDeliveryBlocked" @onclick="ResumeQueueAsync">Run queued follow-ups</button>
+                            var a = action;
+                            var actionRunning = App.ActionRunner.IsActionRunning(a.Id, a.Scope);
+                            <button type="button"
+                                    class="sess-btn @(actionRunning ? "sess-btn--active" : "sess-btn--accent-soft")"
+                                    title="@(string.IsNullOrWhiteSpace(a.Description) ? a.Name : a.Description)"
+                                    @onclick="() => InvokeSessionActionAsync(a)">
+                                @(actionRunning ? $"Running {a.Name}…" : a.Name)
+                            </button>
+                        }
+                        @if (HasPostWorkChanges && CanShowPreview && _previewPanel?.IsOpen != true)
+                        {
+                            <button type="button" class="sess-btn" title="Open the live app preview" @onclick="TogglePreviewFromHostAsync">Preview</button>
                         }
                     </div>
+                }
+                @if (_sessionActionRun is not null)
+                {
+                    <ActionRunCard Run="_sessionActionRun"
+                                   OnStop="StopSessionActionAsync"
+                                   OnFixWithAgent="FixSessionActionWithAgentAsync"
+                                   OnApproveAndRun="ApproveAndRunSessionActionAsync"
+                                   OnSubmitInputs="SubmitSessionActionInputsAsync"
+                                   OnDismiss="DismissSessionActionRun" />
                 }
                 @if (!_runner.IsGoalJob && _runner.Acceptance is { } acceptance)
                 {
@@ -252,7 +326,7 @@ else
                         ReadReport="_runner.ReadTestReportAsync" ReadCommandOutput="_runner.ReadTestCommandOutputAsync"
                         RefreshToken="_refreshToken" />
                 }
-                <PlanChecklist Plan="_runner.Plan" AwaitingApproval="@(proposalId is not null)" ApprovalDisabled="DestinationDeliveryBlocked" OnApprove="() => ApprovePlanAsync(proposalId)" />
+                <PlanChecklist Plan="@(showActivity && proposalId is null ? SwarmCore.Coding.Planning.ConversationPlan.Empty : _runner.Plan)" AwaitingApproval="@(proposalId is not null)" ApprovalDisabled="DestinationDeliveryBlocked" OnApprove="() => ApprovePlanAsync(proposalId)" />
                 <LocalRuntimeQueue @key="SessionId" OwnerId="@SessionId" IsRunning="_runner.IsRunning"
                     ReadQueue="_runner.ReadLocalRuntimeQueueAsync" OnStop="StopAsync" OnChooseModel="OpenRuntimeModelChoicesAsync"
                     OnStatusChanged="status => _localRuntimeStatus = status" />
@@ -262,13 +336,6 @@ else
                     <div class="sess-job-status" role="status"><span>Message delivery not confirmed. Your draft is kept.</span>
                     <button type="button" class="sess-btn" disabled="@DestinationDeliveryBlocked" @onclick="RetryGoalMessageAsync">Retry same message</button></div>
                 }
-                <TaskModelBudgetControl @key="(typeof(TaskModelBudgetControl), SessionId)" Store="App.Sessions" TaskId="@SessionId" Running="@_runner.IsRunning" RefreshToken="_reviewBudgetRefresh" />
-                <CodingRouteStatus @key="(typeof(CodingRouteStatus), SessionId)" Status="taskRoutes"
-                    ManualStart="@(_session?.Selection?.UserSelected == true)" OnChooseModel="OpenRuntimeModelChoicesAsync"
-                    TaskSession="DisplayedTaskSession" SessionCatalog="App.Sessions" BeginDestinationSave="BeginDestinationSave"
-                    ComparisonInProgress="ComparisonInProgress" RouteSwitches="@ReadRouteSwitches(routePickerRunner)"
-                    LatestRouteSwitchTurnId="@routePickerRunner.LastRouteSwitchTurnId"
-                    SubmittingRouteSwitch="@(routeSwitchTurnId is not null && _routeSwitchSubmissions.Contains(routeSwitchTurnId))" />
                 @if (_destinationDeliveryBlocks.TryGetValue(SessionId, out var savingDestination))
                 {
                     <div class="sess-job-status" role="status">@(savingDestination ? "Saving inference setting…" : "Reopen this task to confirm its inference setting before sending.")</div>
@@ -279,20 +346,30 @@ else
                 {
                     <div class="sess-job-status" role="status">Checking source choices and submitting message…</div>
                 }
-                @if ((ContextSourceFor(_runner) ?? contextChoice?.Source as TaskContextSource) is { } contextSource)
-                {
-                    var contextGeneration = _attachGeneration;
-                    <ContextInspectorPanel @key="(typeof(ContextInspectorPanel), SessionId)"
-                        Source="contextSource" IsCurrent="@(() => IsCurrentContextSource(contextSource))"
-                        Attempts="_runner.ContextAttempts" DraftText="@_draft" CanChoose="@CanChooseContext(_draft)"
-                        SelectedModel="@routePickerModel"
-                        Selection="contextChoice" SelectionChanged="selection => ChooseContext(contextSource, contextGeneration, contextChoice, selection)"
-                        ButtonClass="sess-btn" />
-                }
-                <AttachmentIntake @ref="_attachmentIntake" Compact="true" PickerId="@("session-attachments-" + SessionId)" @key="SessionId" SessionId="@SessionId" Files="_attachments" FilesChanged="OnAttachmentsChanged" FilesRevision="ComposerFilesRevision" ApplyFiles="ComposerFileEdit" BusyChanged="value => _attachmentsBusy = value" OnOpen="OpenArtifact">
+                <div class="sess-composer-meta">
+                    @if ((ContextSourceFor(_runner) ?? contextChoice?.Source as TaskContextSource) is { } contextSource)
+                    {
+                        var contextGeneration = _attachGeneration;
+                        <ContextInspectorPanel @key="(typeof(ContextInspectorPanel), SessionId)"
+                            Source="contextSource" IsCurrent="@(() => IsCurrentContextSource(contextSource))"
+                            Attempts="_runner.ContextAttempts" DraftText="@_draft" CanChoose="@CanChooseContext(_draft)"
+                            SelectedModel="@routePickerModel"
+                            Selection="contextChoice" SelectionChanged="selection => ChooseContext(contextSource, contextGeneration, contextChoice, selection)"
+                            ButtonClass="sess-meta-btn" />
+                    }
+                    <CodingRouteStatus @key="(typeof(CodingRouteStatus), SessionId)" Status="taskRoutes"
+                        ManualStart="@(_session?.Selection?.UserSelected == true)" OnChooseModel="OpenRuntimeModelChoicesAsync"
+                        TaskSession="DisplayedTaskSession" SessionCatalog="App.Sessions" BeginDestinationSave="BeginDestinationSave"
+                        ComparisonInProgress="ComparisonInProgress" RouteSwitches="@ReadRouteSwitches(routePickerRunner)"
+                        LatestRouteSwitchTurnId="@routePickerRunner.LastRouteSwitchTurnId"
+                        SubmittingRouteSwitch="@(routeSwitchTurnId is not null && _routeSwitchSubmissions.Contains(routeSwitchTurnId))" />
+                    <TaskModelBudgetControl @key="(typeof(TaskModelBudgetControl), SessionId)" Store="App.Sessions" TaskId="@SessionId" Running="@_runner.IsRunning" RefreshToken="_reviewBudgetRefresh" />
+                </div>
+                <AttachmentIntake @ref="_attachmentIntake" Compact="true" PickerId="@("session-attachments-" + SessionId)" @key="SessionId" SessionId="@SessionId" Files="_attachments" FilesChanged="OnAttachmentsChanged" FilesRevision="ComposerFilesRevision" ApplyFiles="ComposerFileEdit" BusyChanged="OnAttachmentsBusyChanged" OnOpen="OpenArtifact">
                 <ChatComposer Compact="true" @ref="_composer"
                               HasAttachments="@(_attachments.Count > 0)"
-                              Disabled="@(_attachmentsBusy || DestinationDeliveryBlocked)"
+                              Disabled="@DestinationDeliveryBlocked"
+                              SendDisabled="@(_attachmentsBusy || _sideBySide?.IsRunning == true)"
                               Value="@_draft"
                               ValueChanged="OnDraftChanged"
                               Placeholder="@(WaitingForGoalInput ? "Reply to answer and continue this goal…" : UsesGoalInbox ? "Send an idea or question to this agent…" : _runner.IsRunning ? (_sendMode == "steer" ? "Correct the current task…" : "Queue a follow-up…") : (App.HasProject ? $"Ask {DesktopHost.ApplicationTitle} to work on this project" : $"Ask {DesktopHost.ApplicationTitle} anything"))"
@@ -310,6 +387,9 @@ else
                                 title="@(Settings.ModeNote(permissionMode)) Click to change; allow and deny rules are in Settings.">
                             @(permissionMode switch { CodingPermissionMode.AskRisky => "Ask risky", CodingPermissionMode.Ask => "Ask", _ => "Auto" })
                         </button>
+                        <button type="button" class="sess-btn @(_sideBySide is not null ? "sess-btn--active" : "")"
+                                title="Compare the same prompt in two live panes" disabled="@(!CanDeliverTo(_runner) || _runner.IsRunning || ComparisonInProgress)"
+                                @onclick="OpenSideBySide">Side by side</button>
                         <ComposerModelPicker @ref="_runtimeModelPicker" Model="@routePickerModel"
                             ModelChanged="model => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SaveModelAsync(routePickerLaneName, model, routePreferenceRevision))"
                             Lane="routePickerLane" Workspace="@App.Workspace" Disabled="@(_modelsLoading || _favoriteBusy || DestinationDeliveryBlocked)"
@@ -363,7 +443,7 @@ else
                                 IsAvailable="FavoriteAvailable" Disabled="@(_modelsLoading || _favoriteBusy || routePreferenceBusy)" Error="@_favoriteError" />
                         </FavoriteControls>
                         <AssistanceControls>
-                            <ChatAssistanceControl @key="SessionId" Revision="@(_session?.AssistanceRevision ?? 0)" OnEditing="BeginAssistanceEdit" Value="@(_session?.Assistance ?? new())" ValueChanged="SaveAssistanceAsync" Choices="AssistanceChoices" OnOpening="LoadAssistanceChoicesAsync" Disabled="_runner.IsRunning" />
+                            <ChatAssistanceControl @key="SessionId" Revision="@(_session?.AssistanceRevision ?? 0)" OnEditing="BeginAssistanceEdit" Value="@(_session?.Assistance ?? new())" ValueChanged="SaveAssistanceAsync" Choices="AssistanceChoices" ReviewChoices="ReviewAssistanceChoices" OnOpening="LoadAssistanceChoicesAsync" Disabled="_runner.IsRunning" />
                         </AssistanceControls>
                         </ComposerModelPicker>
                         <SwarmCore.Chat.Components.DictateButton TargetSelector=".chat-composer__input" Class="sess-dictate" />
@@ -376,12 +456,21 @@ else
         @{ var comparisonRunner = _runner; }
         <ModelCompareDialog @key="SessionId" @ref="_compare" Lanes="Lanes" OnStart="start => RunComparisonAsync(comparisonRunner, start)"
             StartBlockedReason="@(DestinationDeliveryBlocked ? "Wait for the inference setting to be confirmed." : ComparisonInProgress ? "Wait for the current model comparison to finish." : null)" />
+        <SideBySideDialog @key="(typeof(SideBySideDialog), SessionId)" @ref="_sideBySideDialog" Lanes="Lanes" CurrentLane="@_lane" CurrentModel="@_model" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" OnStartComparison="StartSideBySide" />
+        <SideBySideResultsDialog @key="(typeof(SideBySideResultsDialog), SessionId)" Record="_sideBySideResults" OnClose="CloseSideBySideResults" />
 
         @if (_showChanges)
         {
             var reviewTask = SessionId;
             var reviewRunner = _runner;
             var reviewPicks = App.Reviewers.Read(reviewTask);
+            <div class="sc-splitter sc-splitter--changes"
+                 role="separator"
+                 aria-orientation="vertical"
+                 aria-label="Resize changes panel"
+                 title="Drag to resize changes panel (double-click to reset)"
+                 tabindex="0"
+                 data-sc-splitter="changes"></div>
             <ChangesPanel Source="_changesSource" RefreshToken="_refreshToken" Class="sess-changes" ButtonClass="sess-btn"
                           OnClose="ToggleChanges" OnCountChanged="OnChangeCount">
                 <FileActions Context="file">
@@ -400,7 +489,137 @@ else
         }
         @if (_showArtifacts)
         {
+            <div class="sc-splitter sc-splitter--artifacts"
+                 role="separator"
+                 aria-orientation="vertical"
+                 aria-label="Resize artifacts panel"
+                 title="Drag to resize artifacts panel (double-click to reset)"
+                 tabindex="0"
+                 data-sc-splitter="artifacts"></div>
             <ArtifactPanel @key="(SessionId, _workingRoot)" RepositoryRoot="@_workingRoot" FilePath="@_artifactPath" ValidateWorkspace="_validateWorkingRoot" OnClose="ToggleArtifacts" />
+        }
+        @if (ShowWorkspaceRail && _session is { } railSession)
+        {
+            <div class="sc-splitter sc-splitter--rail"
+                 role="separator"
+                 aria-orientation="vertical"
+                 aria-label="Resize workspace tools panel"
+                 title="Drag to resize workspace tools (double-click to reset)"
+                 tabindex="0"
+                 data-sc-splitter="rail"></div>
+            <aside class="sess-rail" aria-label="Workspace tools">
+                <div class="sess-rail__head">
+                    <span class="sess-rail__heading" title="@(_workingRoot ?? railSession.RepositoryRoot)">On @App.ProjectName(railSession.RepositoryRoot)</span>
+                    <button type="button" class="sess-rail__close" title="Hide workspace tools" aria-label="Hide workspace tools" @onclick="HideWorkspaceRail">×</button>
+                </div>
+                <nav class="sess-rail__actions" aria-label="Quick tools">
+                    <button type="button" class="sess-rail__item" @onclick="ToggleArtifacts">
+                        <span class="sess-rail__glyph" aria-hidden="true">▤</span>
+                        <span class="sess-rail__label">Files</span>
+                    </button>
+                    <button type="button" class="sess-rail__item" @onclick="ToggleChanges">
+                        <span class="sess-rail__glyph" aria-hidden="true">±</span>
+                        <span class="sess-rail__label">Changes</span>
+                        @if (_changeCount > 0) { <span class="sess-rail__badge">@_changeCount</span> }
+                    </button>
+                    @foreach (var action in RailActions)
+                    {
+                        var a = action;
+                        var isBuiltInBuild = IsBuiltInProjectCommands(a);
+                        var isActive = isBuiltInBuild ? _commandStrip?.IsProjectOpen == true : App.ActionRunner.IsActionRunning(a.Id, a.Scope);
+                        <button type="button" class="sess-rail__item @(isActive ? "sess-rail__item--active" : "")"
+                                aria-pressed="@(isActive ? "true" : "false")"
+                                title="@(string.IsNullOrWhiteSpace(a.Description) ? a.Name : a.Description)"
+                                @onclick="() => InvokeRailActionAsync(a)">
+                            <span class="sess-rail__glyph" aria-hidden="true">@(a.Definition.Icon ?? "▷")</span>
+                            <span class="sess-rail__label">@a.Name</span>
+                        </button>
+                    }
+                    @if (CanShowPreview)
+                    {
+                        <button type="button" class="sess-rail__item @(_previewPanel?.IsOpen == true ? "sess-rail__item--active" : "")"
+                                aria-pressed="@(_previewPanel?.IsOpen == true ? "true" : "false")"
+                                @onclick="TogglePreviewFromHostAsync">
+                            <span class="sess-rail__glyph" aria-hidden="true">◻</span>
+                            <span class="sess-rail__label">Preview</span>
+                        </button>
+                    }
+                    @if (CanShowCommands)
+                    {
+                        <button type="button" class="sess-rail__item @(_commandStrip?.IsCommandOpen == true ? "sess-rail__item--active" : "")"
+                                aria-pressed="@(_commandStrip?.IsCommandOpen == true ? "true" : "false")"
+                                @onclick="ToggleCommandsFromHost">
+                            <span class="sess-rail__glyph" aria-hidden="true">&gt;_</span>
+                            <span class="sess-rail__label">Run command</span>
+                            @if (_commandStrip is { RunCount: > 0 } strip)
+                            {
+                                <span class="sess-rail__badge @(strip.RunningCount > 0 ? "sess-rail__badge--accent" : "")">@strip.RunCount</span>
+                            }
+                        </button>
+                    }
+                    @if (CanShowTerminal)
+                    {
+                        <button type="button" class="sess-rail__item @(_commandStrip?.IsTerminalOpen == true ? "sess-rail__item--active" : "")"
+                                aria-pressed="@(_commandStrip?.IsTerminalOpen == true ? "true" : "false")"
+                                @onclick="ToggleTerminalFromHost">
+                            <span class="sess-rail__glyph" aria-hidden="true">⌘</span>
+                            <span class="sess-rail__label">Terminal</span>
+                        </button>
+                    }
+                    @if (App.HasProject)
+                    {
+                        <a class="sess-rail__item" href="@AppNavigation.RepositorySearchUrl(SessionId)">
+                            <span class="sess-rail__glyph" aria-hidden="true">⌕</span>
+                            <span class="sess-rail__label">Search files</span>
+                        </a>
+                    }
+                </nav>
+                <div class="sess-rail__card">
+                    <div class="sess-rail__meta-row">
+                        <span class="sess-rail__meta-label">Started</span>
+                        <span class="sess-rail__meta-value" title="@AppNavigation.FullTime(railSession.CreatedUtc)">@AppNavigation.DateAndTime(railSession.CreatedUtc)</span>
+                    </div>
+                    <div class="sess-rail__meta-row">
+                        <span class="sess-rail__meta-label">Route</span>
+                        <span class="sess-rail__meta-value" title="@(_runner.LiveModelDisplay ?? _model)">@(_runner.ActiveLane ?? _lane)</span>
+                    </div>
+                    <div class="sess-rail__meta-row">
+                        <span class="sess-rail__meta-label">Memory</span>
+                        @if (MemoryGloballyOff)
+                        {
+                            <a class="sess-rail__meta-link" href="/settings/memory" title="Personal memory is turned off in Settings">Off in Settings</a>
+                        }
+                        else
+                        {
+                            <button type="button" class="sess-rail__meta-btn @(railSession.Temporary ? "sess-rail__meta-btn--warn" : "")"
+                                    title="@(railSession.Temporary ? "Temporary chat: won’t read or save personal memory. Click to turn memory back on." : "Personal memory is active for this chat. Click to make this chat temporary (memory off).")"
+                                    @onclick="() => SetTemporaryAsync(!railSession.Temporary)">
+                                @(railSession.Temporary ? "Temporary (off)" : "On")
+                            </button>
+                        }
+                    </div>
+                </div>
+                @if (_runner.LiveFiles.Count > 0)
+                {
+                    <div class="sess-rail__section">
+                        <div class="sess-rail__subhead">Recent files (@_runner.LiveFiles.Count)</div>
+                        <div class="sess-rail__files">
+                            @foreach (var file in _runner.LiveFiles.Take(6))
+                            {
+                                var path = file.Path;
+                                @if (file.Kind == SwarmCore.Coding.Files.LiveFileChangeKind.Deleted)
+                                {
+                                    <span class="sess-rail__file sess-rail__file--deleted" title="@path">@ShortFileName(path)</span>
+                                }
+                                else
+                                {
+                                    <button type="button" class="sess-rail__file" title="@path" @onclick="() => OpenArtifact(path)">@ShortFileName(path)</button>
+                                }
+                            }
+                        </div>
+                    </div>
+                }
+            </aside>
         }
     </div>
 }
@@ -493,9 +712,20 @@ else
                     {
                         <span class="sess-muted">· undone</span>
                     }
-                    else if (_undoPrompt?.EntryId != changes.Id)
+                    else
                     {
-                        <button type="button" class="sess-btn" disabled="@(_runner?.IsRunning == true || _undoBusy)" title="Restore the files this turn changed" @onclick="() => PrepareUndoAsync(changes)">Undo</button>
+                        @if (_undoPrompt?.EntryId != changes.Id)
+                        {
+                            <button type="button" class="sess-btn" disabled="@(_runner?.IsRunning == true || _undoBusy)" title="Restore the files this turn changed" @onclick="() => PrepareUndoAsync(changes)">Undo</button>
+                        }
+                        @if (_runner?.IsRunning != true && CanShowProjectCommands)
+                        {
+                            <button type="button" class="sess-btn sess-btn--accent-soft" title="Build, run or test these changes" @onclick="OpenProjectCommandsFromHost">Build / Run / Test</button>
+                        }
+                        @if (_runner?.IsRunning != true && CanShowPreview)
+                        {
+                            <button type="button" class="sess-btn" title="Open the live app preview" @onclick="TogglePreviewFromHostAsync">Preview</button>
+                        }
                     }
                 </div>
                 @if (_undoPrompt is { } prompt && prompt.EntryId == changes.Id)
@@ -547,6 +777,22 @@ else
                               Entry="question"
                               OnAnswer="answer => AnswerQuestion(question, answer.Text, answer.Selected)"
                               OnSkip="() => SkipQuestion(question)" />
+                break;
+            case SideBySideComparisonEntry comparison:
+                var cmp = comparison.Comparison;
+                <article class="sess-sbs-card" @key="comparison.Id" aria-label="Side-by-side comparison result">
+                    <div class="sess-sbs-card__header">
+                        <span class="sess-split__mode-badge">@cmp.ModeLabel</span>
+                        <span class="sess-muted" title="@AppNavigation.FullTime(comparison.AtUtc)">@AppNavigation.ClockTime(comparison.AtUtc)</span>
+                    </div>
+                    <p class="sess-sbs-card__prompt">@cmp.Prompt</p>
+                    <p class="sess-sbs-card__stats">@FormatSideBySideCardSummary(cmp)</p>
+                    <div class="sess-sbs-card__actions">
+                        <button type="button" class="sess-sbs-card__link" @onclick="() => OpenSideBySideResults(cmp)">
+                            Open side-by-side results &amp; statistics
+                        </button>
+                    </div>
+                </article>
                 break;
         }
     };

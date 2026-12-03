@@ -29,6 +29,159 @@ public sealed class WorkingContextState(WorkingContextIdentity identity, Working
     public WorkingContextCheckpoint? Restored { get; set; }
     public string? ReconstructionReason { get; set; }
     public bool LastPublicationWasTurnOnly { get; set; }
+    public IReadOnlyList<string> InvalidatedSources { get; set; } = [];
+    public string? EphemeralTurnContextBlock { get; set; }
+
+    /// <summary>
+    /// Merges incoming context packs into <see cref="SourcePacks"/> while bounding
+    /// <c>coding-turn</c> workspace packs to a single deduplicated pack (newest source wins per
+    /// normalized <c>(Kind, Uri/RecordId)</c>) so multi-turn sessions do not accumulate duplicate
+    /// snapshots or re-hash the same files N times. Non-coding packs are preserved verbatim.
+    /// </summary>
+    public void MergeSourcePacks(IEnumerable<ContextPack> incoming, bool incomingIsOlder = false)
+    {
+        ArgumentNullException.ThrowIfNull(incoming);
+        var incomingList = incoming as IReadOnlyList<ContextPack> ?? incoming.ToArray();
+        if (incomingList.Count == 0)
+            return;
+
+        static bool IsCodingTurnPack(ContextPack pack)
+            => string.Equals(pack.Purpose, "coding-turn", StringComparison.OrdinalIgnoreCase);
+
+        var hasCoding = SourcePacks.Any(IsCodingTurnPack) || incomingList.Any(IsCodingTurnPack);
+        if (!hasCoding)
+        {
+            SourcePacks.AddRange(incomingList);
+            return;
+        }
+
+        var existingNonCoding = new List<ContextPack>();
+        var existingCoding = new List<ContextPack>();
+        foreach (var pack in SourcePacks)
+        {
+            if (IsCodingTurnPack(pack)) existingCoding.Add(pack);
+            else existingNonCoding.Add(pack);
+        }
+
+        var incomingNonCoding = new List<ContextPack>();
+        var incomingCoding = new List<ContextPack>();
+        foreach (var pack in incomingList)
+        {
+            if (IsCodingTurnPack(pack)) incomingCoding.Add(pack);
+            else incomingNonCoding.Add(pack);
+        }
+
+        SourcePacks.Clear();
+        SourcePacks.AddRange(existingNonCoding);
+        SourcePacks.AddRange(incomingNonCoding);
+
+        // Order newest first so newer SourceVersion entries take precedence while retaining
+        // unique older sources still referenced by durable history.
+        var newestFirst = new List<ContextPack>(existingCoding.Count + incomingCoding.Count);
+        if (incomingIsOlder)
+        {
+            for (var i = existingCoding.Count - 1; i >= 0; i--) newestFirst.Add(existingCoding[i]);
+            for (var i = incomingCoding.Count - 1; i >= 0; i--) newestFirst.Add(incomingCoding[i]);
+        }
+        else
+        {
+            for (var i = incomingCoding.Count - 1; i >= 0; i--) newestFirst.Add(incomingCoding[i]);
+            for (var i = existingCoding.Count - 1; i >= 0; i--) newestFirst.Add(existingCoding[i]);
+        }
+
+        if (newestFirst.Count > 0)
+            SourcePacks.Add(MergeCodingTurnPacks(newestFirst));
+    }
+
+    private static ContextPack MergeCodingTurnPacks(IReadOnlyList<ContextPack> newestFirst)
+    {
+        if (newestFirst.Count == 1)
+            return newestFirst[0];
+
+        var primary = newestFirst[0];
+        var blockingAuditPack = newestFirst.FirstOrDefault(static p => p.HasBlockingAuditFailure);
+        var keptSources = new List<ContextSource>();
+        var keptItems = new List<ContextItem>();
+        var sourceKeyToId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var keptSourceIds = new HashSet<string>(StringComparer.Ordinal);
+        var seenItemIds = new HashSet<string>(StringComparer.Ordinal);
+
+        static string SourceKey(ContextSource s)
+        {
+            var location = !string.IsNullOrWhiteSpace(s.Uri)
+                ? s.Uri
+                : !string.IsNullOrWhiteSpace(s.RecordId)
+                    ? s.RecordId
+                    : s.Id;
+            location = location.Trim();
+            if (location.Contains('\\'))
+                location = location.Replace('\\', '/');
+            return $"{s.Kind}|{location}";
+        }
+
+        foreach (var pack in newestFirst)
+        {
+            var localIdRemap = new Dictionary<string, string>(StringComparer.Ordinal);
+            var newlyAddedIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var source in pack.Sources)
+            {
+                var key = SourceKey(source);
+                if (sourceKeyToId.TryGetValue(key, out var existingId))
+                {
+                    localIdRemap[source.Id] = existingId;
+                    continue;
+                }
+
+                var candidateId = source.Id;
+                var candidateSource = source;
+                if (!keptSourceIds.Add(candidateId))
+                {
+                    candidateId = $"{source.Id}#{keptSources.Count}";
+                    keptSourceIds.Add(candidateId);
+                    candidateSource = source with { Id = candidateId };
+                }
+
+                sourceKeyToId[key] = candidateId;
+                localIdRemap[source.Id] = candidateId;
+                newlyAddedIds.Add(candidateId);
+                keptSources.Add(candidateSource);
+            }
+
+            foreach (var item in pack.Items)
+            {
+                var remappedSourceIds = item.SourceIds
+                    .Select(id => localIdRemap.TryGetValue(id, out var mapped) ? mapped : id)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                if (remappedSourceIds.Length > 0 && !remappedSourceIds.All(keptSourceIds.Contains))
+                    continue;
+
+                var referencesNewSource = remappedSourceIds.Any(newlyAddedIds.Contains);
+                var itemId = item.Id;
+                if (!seenItemIds.Add(itemId))
+                {
+                    if (!referencesNewSource)
+                        continue;
+                    itemId = $"{item.Id}#{keptItems.Count}";
+                    seenItemIds.Add(itemId);
+                }
+
+                var updated = item;
+                if (!string.Equals(itemId, item.Id, StringComparison.Ordinal))
+                    updated = updated with { Id = itemId };
+                if (!remappedSourceIds.SequenceEqual(item.SourceIds, StringComparer.Ordinal))
+                    updated = updated with { SourceIds = remappedSourceIds };
+                keptItems.Add(updated);
+            }
+        }
+
+        return primary with
+        {
+            Items = keptItems,
+            Sources = keptSources,
+            Audit = blockingAuditPack?.Audit ?? primary.Audit
+        };
+    }
 }
 
 public static class WorkingContextCodec
@@ -86,6 +239,7 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
             await store.DeleteAsync(state.Identity, ct).ConfigureAwait(false);
             state.Generation = (await store.LoadAsync(state.Identity, ct).ConfigureAwait(false)).Generation;
             state.ReconstructionReason = loaded.Reason;
+            state.InvalidatedSources = loaded.InvalidatedSources ?? [];
             return loaded with { Generation = state.Generation };
         }
         if (loaded.Status != WorkingContextLoadStatus.Available || loaded.Checkpoint is not { } checkpoint) return loaded;
@@ -95,6 +249,7 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
             : checkpoint.Authority.Digest != state.Authority.Digest ? "checkpoint-authority-changed"
             : checkpoint.DurableMessageCount > durable.Count || checkpoint.DurableMessageCount < 0
                 || checkpoint.DurablePrefixDigest != WorkingContextCodec.Digest(durable.Take(checkpoint.DurableMessageCount).ToArray()) ? "checkpoint-transcript-prefix-changed" : null;
+        IReadOnlyList<string>? invalidatedSources = null;
         if (reason is null)
         {
             try
@@ -102,7 +257,11 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
                 _ = WorkingContextCodec.Deserialize(checkpoint.ProjectionJson);
                 if (checkpoint.NeutralProjectionJson is { } neutral) _ = WorkingContextCodec.Deserialize(neutral);
                 var validation = await validator.ValidateAsync(checkpoint, state.Authority, ct).ConfigureAwait(false);
-                if (!validation.Valid) reason = validation.Reason ?? "checkpoint-source-revalidation-failed";
+                if (!validation.Valid)
+                {
+                    reason = validation.Reason ?? "checkpoint-source-revalidation-failed";
+                    invalidatedSources = validation.InvalidatedSources;
+                }
             }
             catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException)
             { reason = "checkpoint-corrupt"; }
@@ -110,9 +269,11 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
         if (reason is not null)
         {
             state.ReconstructionReason = reason;
+            state.InvalidatedSources = invalidatedSources ?? [];
             await store.DeleteAsync(state.Identity, ct).ConfigureAwait(false);
             state.Generation = (await store.LoadAsync(state.Identity, ct).ConfigureAwait(false)).Generation;
-            return new(WorkingContextLoadStatus.ReconstructionRequired, Reason: reason, Generation: state.Generation);
+            return new(WorkingContextLoadStatus.ReconstructionRequired, Reason: reason, Generation: state.Generation,
+                InvalidatedSources: invalidatedSources);
         }
         state.ResumeAfterMessageCount = checkpoint.DurableMessageCount;
         if (checkpoint.CoveredMessageCount > checkpoint.DurableMessageCount)
@@ -148,7 +309,7 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
             var canonicalIndex = projection.FindIndex(m => m.Parts.Any(p => p is ResponsesCompactionPart));
             state.NeutralProjection = canonicalIndex < 0 ? neutral : neutral.Take(Math.Max(0, neutral.Count - (projection.Count - canonicalIndex - 1))).ToArray();
         }
-        state.SourcePacks.AddRange(checkpoint.SourcePacks);
+        state.MergeSourcePacks(checkpoint.SourcePacks, incomingIsOlder: true);
         return loaded;
     }
 
@@ -216,11 +377,19 @@ public sealed class WorkingContextCheckpointManager(IWorkingContextCheckpointSto
             if (!sourceProofComplete)
             {
                 var knownSources = await validator.ValidateAsync(checkpoint with { SourceProofComplete = true }, authority, ct).ConfigureAwait(false);
-                if (knownSources.Valid)
+                if (knownSources.Valid || (isCompaction && knownSources.AllowTurnOnlyCompaction))
                 {
                     var currentAuthority = state.RefreshAuthorityAsync is { } refresh ? await refresh(ct).ConfigureAwait(false) : authority;
                     state.LastPublicationWasTurnOnly = currentAuthority.Digest == authority.Digest;
                 }
+            }
+            else if (isCompaction && valid.AllowTurnOnlyCompaction)
+            {
+                // A coding workspace file cited on turn 1 may have been edited mid-turn;
+                // never persist that stale checkpoint across turns, but allow the active
+                // turn to reduce its in-memory working context while authority holds.
+                var currentAuthority = state.RefreshAuthorityAsync is { } refresh ? await refresh(ct).ConfigureAwait(false) : authority;
+                state.LastPublicationWasTurnOnly = currentAuthority.Digest == authority.Digest;
             }
             return false;
         }

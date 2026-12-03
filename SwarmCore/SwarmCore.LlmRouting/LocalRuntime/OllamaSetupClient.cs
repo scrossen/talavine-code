@@ -135,6 +135,9 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
 
     private async Task<OllamaToolProbeResult> TestCoreAsync(string endpoint, string model, string? expectedDigest, Action? checkBeforeDispatch, CancellationToken ct)
     {
+        using var powerProtection = Services.LocalInferencePowerPolicy.Default.Protect(
+            LlmInteractivity.Background, ct, out var powerToken);
+        ct = powerToken;
         endpoint = ValidateEndpoint(endpoint); model = NormalizeModel(model);
         var key = ManagedOllamaArtifact.ModelKey(model);
         var before = (await InventoryAsync(endpoint, ct).ConfigureAwait(false)).Models.SingleOrDefault(m => ManagedOllamaArtifact.ModelKey(m.Name) == key)

@@ -44,6 +44,12 @@ public static partial class ModelRefusalDetector
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExplicitRemainingRefusal();
 
+    // Technical prompt-truncation / context-limit inability ("I can't complete this because
+    // the CLI truncated the prompt by N bytes") is a transport/context problem, not a policy refusal.
+    [GeneratedRegex(@"\A\W{0,3}(?:(?:(?:i['’]?m|i am)\s+)?(?:really\s+|very\s+)?sorry,?\s+(?:but\s+)?)?(?:i\s+)?(?:can['’]?t|cannot|am\s+unable\s+to|am\s+not\s+able\s+to|['’]m\s+not\s+able\s+to|['’]m\s+unable\s+to)\b[^.\r\n]{0,240}\b(?:because|since|as)\b[^.\r\n]{0,240}\b(?:truncat\w*|cut\s+off|context\s+(?:window|limit)|prompt\s+(?:was|got|is)\s+(?:too\s+long|truncat\w*|cut\s+off))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TechnicalTruncationInability();
+
     /// <summary>Maximum length of a final answer that is still eligible to count as a whole-request refusal by policy language alone.</summary>
     public const int ShortReplyThreshold = 1500;
 
@@ -51,8 +57,10 @@ public static partial class ModelRefusalDetector
     public static bool IsOpeningProseRefusal(string text)
     {
         var opening = text.Trim();
-        return opening.Length > 0 && char.IsLetter(opening[0]) &&
-            (LeadingIntentionalRefusal().IsMatch(opening) || LeadingRefusal().IsMatch(opening) || LeadingRetrospectiveRefusal().IsMatch(opening));
+        if (opening.Length == 0 || !char.IsLetter(opening[0])) return false;
+        if (LeadingIntentionalRefusal().IsMatch(opening) || LeadingRetrospectiveRefusal().IsMatch(opening)) return true;
+        if (TechnicalTruncationInability().IsMatch(opening) && !PolicyLanguage().IsMatch(opening) && !ContextualRefusal().IsMatch(opening)) return false;
+        return LeadingRefusal().IsMatch(opening);
     }
 
     /// <summary>True when the final answer reads as a refusal of all or part of the request.</summary>
@@ -61,8 +69,10 @@ public static partial class ModelRefusalDetector
         if (string.IsNullOrWhiteSpace(finalText)) return false;
         var text = finalText.Trim();
         if (LeadingIntentionalRefusal().IsMatch(text) || LeadingRetrospectiveRefusal().IsMatch(text)
-            || ContextualRefusal().IsMatch(text) || LeadingRefusal().IsMatch(text)
+            || ContextualRefusal().IsMatch(text)
             || ExplicitRemainingRefusal().IsMatch(text)) return true;
+        if (TechnicalTruncationInability().IsMatch(text) && !PolicyLanguage().IsMatch(text)) return false;
+        if (LeadingRefusal().IsMatch(text)) return true;
         if (text.Length <= ShortReplyThreshold && PolicyLanguage().IsMatch(text)) return true;
         return EmbeddedRefusal().IsMatch(text) && PolicyLanguage().IsMatch(text);
     }

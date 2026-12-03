@@ -155,6 +155,10 @@ public static class SwarmCodeTurnPolicy
 /// </summary>
 public static class SwarmCodePermissions
 {
+    public static Task<CodingTurnRequest> BindComparisonTurnAsync(CodingTurnRequest request, CodingPermissionMode mode,
+        IServiceProvider services, WorkspaceSessionInfo owner, CancellationToken ct)
+        => BindTaskTurnAsync(request, ForSession(mode, owner), services, services.GetService<ICodingWorkspaceResolver>(), null, owner, ct);
+
     internal static async Task<CodingTurnRequest> BindTaskTurnAsync(CodingTurnRequest request, CodingPermissionMode mode,
         IServiceProvider services, ICodingWorkspaceResolver? resolver, CodingPermissionRules? rules,
         WorkspaceSessionInfo? expected, CancellationToken ct)
@@ -166,7 +170,7 @@ public static class SwarmCodePermissions
         var recordedRoot = expected?.TaskWorktree?.Worktree.WorkingRoot ?? expected?.WorkingRoot ?? expected?.RepositoryRoot;
         var workspace = resolver is null
             ? request.Workspace ?? (recordedRoot is null ? null : new CodingWorkspace { RepositoryRoot = recordedRoot, TaskWorktree = expected?.TaskWorktree })
-            : await resolver.ResolveAsync(request.ConversationId, ct).ConfigureAwait(false);
+            : await resolver.ResolveAsync(expected?.Id ?? request.ConversationId, ct).ConfigureAwait(false);
         rules ??= services.GetService<IOptions<CodingOptions>>()?.Value.Permissions;
         // A standalone host without a workspace or task catalog has only its own rules.
         if (workspace is null && resolver is null && catalog is null)

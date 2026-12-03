@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Abstractions.Processes;
 
@@ -10,8 +12,9 @@ namespace SwarmCore.LlmRouting.Services;
 /// Each live request owns one ephemeral scheduling heartbeat. The physical lease holder alone updates service history.
 /// Prompt text, credentials, executable work and control authority never flow through this journal.
 /// </summary>
-internal sealed class LocalLlmRuntimeQueueJournal
+internal sealed partial class LocalLlmRuntimeQueueJournal
 {
+    private static JsonSerializerOptions QueueJson => QueueJsonContext.Default.Options;
     internal static readonly TimeSpan Freshness = TimeSpan.FromSeconds(15);
     private const int MaximumOwnerKeyLength = 4096;
     private const long MaximumHistoryBytes = 16 * 1024 * 1024;
@@ -63,7 +66,7 @@ internal sealed class LocalLlmRuntimeQueueJournal
                 try
                 {
                     if (new FileInfo(file).Length > 16384) { partial = true; continue; }
-                    var row = AtomicJsonFile.Read<LocalLlmRuntimeQueueItem>(file);
+                    var row = AtomicJsonFile.Read<LocalLlmRuntimeQueueItem>(file, QueueJson);
                     if (row is null || row.SchemaVersion is not (1 or 2) || !Enum.IsDefined(row.Phase)
                         || !Enum.IsDefined(row.SchedulingClass)
                         || LocalLlmFairScheduler.OwnerKey(row).Length > MaximumOwnerKeyLength
@@ -95,7 +98,7 @@ internal sealed class LocalLlmRuntimeQueueJournal
         if (!File.Exists(HistoryPath)) return new(StringComparer.Ordinal);
         if (new FileInfo(HistoryPath).Length > MaximumHistoryBytes)
             throw new InvalidDataException("Local AI scheduling history exceeds its bounded size.");
-        var state = AtomicJsonFile.Read<ServiceHistory>(HistoryPath)
+        var state = AtomicJsonFile.Read<ServiceHistory>(HistoryPath, QueueJson)
             ?? throw new InvalidDataException("Local AI scheduling history is unreadable.");
         if (state.Schema != 1 || state.Sequence < 0 || state.LastServed is null || state.LastServed.Count > 512
             || state.LastServed.Any(x => x.Key.Length > MaximumOwnerKeyLength || x.Value < 0 || x.Value > state.Sequence))
@@ -122,10 +125,16 @@ internal sealed class LocalLlmRuntimeQueueJournal
         history[owner] = sequence + 1;
         var state = new ServiceHistory(1, sequence + 1,
             history.OrderByDescending(x => x.Value).Take(512).ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal));
-        AtomicJsonFile.Write(HistoryPath, state);
+        AtomicJsonFile.Write(HistoryPath, state, QueueJson);
     }
 
     private sealed record ServiceHistory(int Schema, long Sequence, Dictionary<string, long> LastServed);
+
+    // Preserve the journal's default JSON wire format while avoiding
+    // reflection-built accessors on the no-JIT Catalyst host.
+    [JsonSerializable(typeof(ServiceHistory))]
+    [JsonSerializable(typeof(LocalLlmRuntimeQueueItem))]
+    private sealed partial class QueueJsonContext : JsonSerializerContext;
 
     internal sealed class Entry : IDisposable
     {
@@ -196,9 +205,9 @@ internal sealed class LocalLlmRuntimeQueueJournal
                     lock (_gate) row = _row with { UpdatedUtc = _journal._now() };
                     try
                     {
-                        if (System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(row).Length > 16384)
+                        if (JsonSerializer.SerializeToUtf8Bytes(row, QueueJsonContext.Default.LocalLlmRuntimeQueueItem).Length > 16384)
                             throw new IOException("Local AI queue metadata exceeds its bounded row size.");
-                        AtomicJsonFile.Write(path, row);
+                        AtomicJsonFile.Write(path, row, QueueJson);
                         _published.TrySetResult(true);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _published.TrySetResult(false); }

@@ -70,6 +70,7 @@ public static class ModelDefaults
             "CLAUDE CODE" => "CLAUDECODE",
             "CODEX CLI" => "CODEXCLI",
             "GEMINI CLI" => "GEMINICLI",
+            "GROK CLI" or "GROK BUILD" or "GROK BUILD CLI" => "GROKCLI",
             { Length: > 0 } value => value,
             _ => null,
         };

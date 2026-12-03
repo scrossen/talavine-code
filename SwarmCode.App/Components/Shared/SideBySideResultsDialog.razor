@@ -1,0 +1,283 @@
+@inject IJSRuntime JS
+@using System.Globalization
+@using Microsoft.AspNetCore.Components.Web
+@using SwarmCore.Coding.Comparison
+
+@if (Record is { } rec)
+{
+    <div class="sc-modal-backdrop" @onclick="CloseAsync" @onkeydown="OnKeyDownAsync" tabindex="-1">
+        <div class="sc-modal sess-sbs-results" role="dialog" aria-modal="true" aria-labelledby="sbs-results-title" @onclick:stopPropagation="true">
+            <header class="sess-sbs-results__header">
+                <div class="sess-sbs-results__title-group">
+                    <span class="sess-split__mode-badge">@rec.ModeLabel</span>
+                    <h2 id="sbs-results-title">Side-by-side results &amp; statistics</h2>
+                    <span class="sess-muted">@rec.StartedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)</span>
+                </div>
+                <div class="sess-sbs-results__actions">
+                    <button type="button" class="sess-btn" @onclick="CopyMarkdownAsync">@(_copied ? "Copied!" : "Copy Markdown")</button>
+                    <button type="button" class="sess-btn sess-btn--primary" @onclick="CloseAsync">Close</button>
+                </div>
+            </header>
+
+            <div class="sess-sbs-results__prompt">
+                <span class="sess-sbs-results__prompt-label">Prompt</span>
+                <p>@rec.Prompt</p>
+            </div>
+
+            <section class="sess-sbs-results__stats" aria-label="Run statistics">
+                <table class="sess-sbs-results__table">
+                    <thead>
+                        <tr>
+                            <th scope="col">Metric</th>
+                            <th scope="col">Left · @rec.Left.Label</th>
+                            <th scope="col">Right · @rec.Right.Label</th>
+                            <th scope="col">Delta (Left vs. Right)</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <th scope="row">Route</th>
+                            <td class="sc-mono">@RouteLabel(rec.Left)</td>
+                            <td class="sc-mono">@RouteLabel(rec.Right)</td>
+                            <td class="sess-muted">—</td>
+                        </tr>
+                        <tr>
+                            <th scope="row">Context Engine</th>
+                            <td>@ContextEngineLabel(rec.Left.ContextEngineEnabled)</td>
+                            <td>@ContextEngineLabel(rec.Right.ContextEngineEnabled)</td>
+                            <td class="sess-muted">@ContextEngineDelta(rec.Left.ContextEngineEnabled, rec.Right.ContextEngineEnabled)</td>
+                        </tr>
+                        <tr>
+                            <th scope="row">Status</th>
+                            <td>@StatusText(rec.Left.Status)</td>
+                            <td>@StatusText(rec.Right.Status)</td>
+                            <td class="sess-muted">—</td>
+                        </tr>
+                        <tr>
+                            <th scope="row">Elapsed time</th>
+                            <td>@FormatSeconds(rec.Left.Elapsed)</td>
+                            <td>@FormatSeconds(rec.Right.Elapsed)</td>
+                            <td>@FormatElapsedDelta(rec.Left.Elapsed, rec.Right.Elapsed)</td>
+                        </tr>
+                        <tr>
+                            <th scope="row">Tool calls</th>
+                            <td>@FormatTools(rec.Left)</td>
+                            <td>@FormatTools(rec.Right)</td>
+                            <td>@FormatCountDelta(rec.Left.CompletedToolCalls, rec.Right.CompletedToolCalls)</td>
+                        </tr>
+                        <tr>
+                            <th scope="row">Reported tokens</th>
+                            <td>@FormatTokens(rec.Left)</td>
+                            <td>@FormatTokens(rec.Right)</td>
+                            <td>@FormatTokenDelta(rec.Left.TotalTokens, rec.Right.TotalTokens)</td>
+                        </tr>
+                        @if (rec.Left.ContextSourceCount.HasValue || rec.Right.ContextSourceCount.HasValue)
+                        {
+                            <tr>
+                                <th scope="row">Context sources</th>
+                                <td>@(rec.Left.ContextSourceCount?.ToString("N0", CultureInfo.CurrentCulture) ?? "—")</td>
+                                <td>@(rec.Right.ContextSourceCount?.ToString("N0", CultureInfo.CurrentCulture) ?? "—")</td>
+                                <td>@FormatOptionalCountDelta(rec.Left.ContextSourceCount, rec.Right.ContextSourceCount)</td>
+                            </tr>
+                        }
+                        <tr>
+                            <th scope="row">Answer length</th>
+                            <td>@FormatLength(rec.Left)</td>
+                            <td>@FormatLength(rec.Right)</td>
+                            <td>@FormatCountDelta(rec.Left.WordCount, rec.Right.WordCount, "words")</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </section>
+
+            <div class="sess-sbs-results__grid">
+                @RenderPane("Left", rec.Left)
+                @RenderPane("Right", rec.Right)
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public SideBySideComparisonRecord? Record { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private bool _copied;
+
+    private async Task CloseAsync()
+    {
+        _copied = false;
+        await OnClose.InvokeAsync();
+    }
+
+    private async Task OnKeyDownAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+            await CloseAsync();
+    }
+
+    private async Task CopyMarkdownAsync()
+    {
+        if (Record is null) return;
+        try
+        {
+            await JS.InvokeVoidAsync("navigator.clipboard.writeText", Record.ToMarkdownReport());
+            _copied = true;
+            StateHasChanged();
+            await Task.Delay(1800);
+            _copied = false;
+        }
+        catch { }
+    }
+
+    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant()">
+        <header class="sess-split__pane-header">
+            <div class="sess-split__pane-heading">
+                <strong class="sess-split__pane-label">@pane.Label</strong>
+                <div class="sess-split__pane-badges">
+                    <span class="sess-split__badge">@sideLabel</span>
+                    @if (pane.ContextEngineEnabled is true)
+                    {
+                        <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
+                    }
+                    else if (pane.ContextEngineEnabled is false)
+                    {
+                        <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
+                    }
+                    <span class="sess-split__badge sess-split__badge--status">@StatusText(pane.Status)</span>
+                </div>
+            </div>
+            <div class="sess-split__pane-metrics">
+                <span>@FormatSeconds(pane.Elapsed)</span>
+                <span>· @FormatTools(pane)</span>
+                @if (pane.TotalTokens > 0)
+                {
+                    <span>· @pane.TotalTokens.ToString("N0", CultureInfo.CurrentCulture) tok</span>
+                }
+                <span>· @pane.WordCount.ToString("N0", CultureInfo.CurrentCulture) words</span>
+            </div>
+        </header>
+
+        <div class="sess-split__pane-body" tabindex="0">
+            @if (pane.Tools.Count > 0)
+            {
+                <details class="sess-split__tools">
+                    <summary>Tool activity · @pane.CompletedToolCalls of @pane.Tools.Count done</summary>
+                    <ul class="sess-split__tool-list">
+                        @foreach (var tool in pane.Tools)
+                        {
+                            <li>
+                                <span class="sess-split__tool-state">@(tool.IsRunning ? "Interrupted" : tool.Succeeded ? "Done" : "Failed")</span>
+                                <span class="sc-mono">@tool.ToolName</span>
+                                @if (!string.IsNullOrWhiteSpace(tool.Summary))
+                                {
+                                    <span class="sess-split__tool-args">@tool.Summary</span>
+                                }
+                            </li>
+                        }
+                    </ul>
+                </details>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.Notice))
+            {
+                <p class="sess-split__notice">@pane.Notice</p>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.ErrorMessage))
+            {
+                <div class="sess-split__error" role="alert">@pane.ErrorMessage</div>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.Text))
+            {
+                <div class="sess-split__answer">
+                    <MarkdownView Markdown="@pane.Text" />
+                </div>
+            }
+            else if (pane.Status == SideBySidePaneStatus.Stopped)
+            {
+                <p class="sess-muted">Stopped before producing a reply.</p>
+            }
+            else if (string.IsNullOrWhiteSpace(pane.ErrorMessage))
+            {
+                <p class="sess-muted">No reply recorded.</p>
+            }
+        </div>
+    </article>;
+
+    private static string RouteLabel(SideBySidePaneSnapshot pane)
+        => pane.ModelDisplay ?? pane.LaneName ?? pane.Label;
+
+    private static string ContextEngineLabel(bool? enabled) => enabled switch
+    {
+        true => "ON",
+        false => "OFF",
+        null => "Default"
+    };
+
+    private static string ContextEngineDelta(bool? left, bool? right)
+        => left == right
+            ? $"Same ({ContextEngineLabel(left)})"
+            : $"{ContextEngineLabel(left)} vs. {ContextEngineLabel(right)}";
+
+    private static string StatusText(SideBySidePaneStatus status) => status switch
+    {
+        SideBySidePaneStatus.Pending => "Not started",
+        SideBySidePaneStatus.Running => "Interrupted",
+        SideBySidePaneStatus.Completed => "Done",
+        SideBySidePaneStatus.Stopped => "Stopped",
+        SideBySidePaneStatus.Failed => "Error",
+        _ => status.ToString()
+    };
+
+    private static string FormatSeconds(TimeSpan elapsed)
+        => elapsed.TotalSeconds < 60
+            ? $"{elapsed.TotalSeconds:0.0}s"
+            : $"{(int)elapsed.TotalMinutes}m {elapsed.Seconds:00}s";
+
+    private static string FormatElapsedDelta(TimeSpan left, TimeSpan right)
+    {
+        var diff = left - right;
+        if (Math.Abs(diff.TotalSeconds) < 0.05) return "0.0s";
+        var sign = diff.TotalSeconds >= 0 ? "+" : "-";
+        var abs = TimeSpan.FromSeconds(Math.Abs(diff.TotalSeconds));
+        var pct = right.TotalSeconds > 0.01 ? $" ({(left.TotalSeconds - right.TotalSeconds) / right.TotalSeconds:+0.0%;-0.0%;0.0%})" : "";
+        return $"{sign}{FormatSeconds(abs)}{pct}";
+    }
+
+    private static string FormatTools(SideBySidePaneSnapshot pane)
+    {
+        var baseText = $"{pane.CompletedToolCalls} tool{(pane.CompletedToolCalls == 1 ? "" : "s")}";
+        return pane.FailedToolCalls > 0 ? $"{baseText} ({pane.FailedToolCalls} failed)" : baseText;
+    }
+
+    private static string FormatTokens(SideBySidePaneSnapshot pane)
+    {
+        if (pane.TotalTokens <= 0) return "Not reported";
+        return $"{pane.TotalTokens.ToString("N0", CultureInfo.CurrentCulture)} ({pane.InputTokens.ToString("N0", CultureInfo.CurrentCulture)} in · {pane.OutputTokens.ToString("N0", CultureInfo.CurrentCulture)} out)";
+    }
+
+    private static string FormatTokenDelta(long leftTokens, long rightTokens)
+    {
+        if (leftTokens <= 0 || rightTokens <= 0) return "—";
+        var diff = leftTokens - rightTokens;
+        var pct = diff / (double)rightTokens;
+        return $"{diff:+#,0;-#,0;0} ({pct:+0.0%;-0.0%;0.0%})";
+    }
+
+    private static string FormatCountDelta(int left, int right, string? unit = null)
+    {
+        var diff = left - right;
+        var suffix = string.IsNullOrEmpty(unit) ? "" : " " + unit;
+        if (right <= 0) return $"{diff:+#,0;-#,0;0}{suffix}";
+        var pct = diff / (double)right;
+        return $"{diff:+#,0;-#,0;0}{suffix} ({pct:+0.0%;-0.0%;0.0%})";
+    }
+
+    private static string FormatOptionalCountDelta(int? left, int? right)
+        => left.HasValue && right.HasValue ? FormatCountDelta(left.Value, right.Value) : "—";
+
+    private static string FormatLength(SideBySidePaneSnapshot pane)
+        => $"{pane.WordCount.ToString("N0", CultureInfo.CurrentCulture)} words · {pane.CharacterCount.ToString("N0", CultureInfo.CurrentCulture)} chars";
+}

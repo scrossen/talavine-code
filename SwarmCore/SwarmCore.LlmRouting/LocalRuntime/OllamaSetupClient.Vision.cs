@@ -17,6 +17,9 @@ public sealed partial class OllamaSetupClient
     public async Task<LocalVisionProbe> TestVisionAsync(string endpoint, string model, ILocalLlmRuntimeManager runtime,
         CancellationToken ct = default)
     {
+        using var powerProtection = Services.LocalInferencePowerPolicy.Default.Protect(
+            LlmInteractivity.Background, ct, out var powerToken);
+        ct = powerToken;
         endpoint = ValidateEndpoint(endpoint); model = NormalizeModel(model);
         if (!new Uri(endpoint).IsLoopback) throw new InvalidOperationException("This synthetic model probe requires the local Ollama server.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);

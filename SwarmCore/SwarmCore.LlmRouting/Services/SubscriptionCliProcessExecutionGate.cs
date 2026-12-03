@@ -38,8 +38,10 @@ internal static class SubscriptionCliProcessExecutionPolicy
     internal static ChildProcessExecutionGate SharedGate
         => ChildProcessExecutionPolicy.SharedGate;
 
+    internal static bool? ForceSerializationForTests { get; set; }
+
     internal static bool RequiresSerialization()
-        => ChildProcessExecutionPolicy.RequiresSerialization();
+        => ForceSerializationForTests ?? ChildProcessExecutionPolicy.RequiresSerialization();
 
     /// <summary>
     /// Provider-scoped containment key. Canonicalized through
@@ -64,6 +66,8 @@ internal static class SubscriptionCliProcessExecutionPolicy
                 ? SubscriptionCliCatalog.CodexCliProvider
             : trimmed.Equals(SubscriptionCliCatalog.GeminiCliProvider, StringComparison.OrdinalIgnoreCase)
                 ? SubscriptionCliCatalog.GeminiCliProvider
+            : trimmed.Equals(SubscriptionCliCatalog.GrokCliProvider, StringComparison.OrdinalIgnoreCase)
+                ? SubscriptionCliCatalog.GrokCliProvider
             : trimmed;
         return $"{LegacyLifetimeWorkloadKey}-{canonical.ToLowerInvariant()}";
     }

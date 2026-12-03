@@ -73,6 +73,87 @@
 <ModelSourcesPanel OnSaved="SourcesChangedAsync" StartWithCustomEndpoint="@(string.Equals(ProviderSource, "custom", StringComparison.OrdinalIgnoreCase))" />
 
     <section class="sc-card">
+        <div class="sc-row sc-row--between">
+            <div>
+                <h2 class="sc-card__title">Subscription CLIs</h2>
+                <p class="sc-card__copy">Install and sign in to subscription coding CLIs directly. They use your existing subscription and need no API key.</p>
+            </div>
+            <button type="button" class="sc-btn sc-btn--sm" disabled="@(_busy || _cliBusy)" @onclick="CheckCliStatusesAsync">
+                @(_cliChecking ? "Checking…" : "Check status")
+            </button>
+        </div>
+        <div class="sc-list">
+            @foreach (var cli in CodingLaneDiscovery.SubscriptionCliLanes)
+            {
+                var target = cli;
+                _cliEntries.TryGetValue(target.ProviderName, out var entry);
+                var installed = entry?.IsInstalled ?? CodingLaneDiscovery.IsCliInstalled(target.ProviderName);
+                var ready = entry?.IsReady == true;
+                var needsLogin = entry?.NeedsLogin == true;
+                var installingThis = _installingCliProvider == target.ProviderName;
+                <div class="sc-list__row sc-key-row">
+                    <span class="sc-list__label"><strong>@target.DisplayName</strong> <span class="sc-muted sc-mono">@target.NativeLaneName</span></span>
+                    @if (ready)
+                    {
+                        <span class="sc-chip sc-chip--ok">Ready</span>
+                    }
+                    else if (needsLogin)
+                    {
+                        <span class="sc-chip sc-chip--warn">Sign in needed</span>
+                    }
+                    else if (installed)
+                    {
+                        <span class="sc-chip sc-chip--ok">Installed</span>
+                    }
+                    else
+                    {
+                        <span class="sc-chip">Not installed</span>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(entry?.Status.Version))
+                    {
+                        <span class="sc-muted sc-mono">@entry!.Status.Version</span>
+                    }
+                    @if (!installed || entry?.Status.Stage is SwarmCore.LlmRouting.Services.SubscriptionCliStage.WrongArchitecture or SwarmCore.LlmRouting.Services.SubscriptionCliStage.DesktopAppDetected)
+                    {
+                        <button type="button" class="sc-btn sc-btn--primary sc-btn--sm" disabled="@(_busy || _cliBusy)" @onclick="() => InstallSubscriptionCliAsync(target)">
+                            @(installingThis ? "Installing…" : "Install")
+                        </button>
+                    }
+                    else if (!ready)
+                    {
+                        <button type="button" class="sc-btn sc-btn--sm" disabled="@(_busy || _cliBusy)" @onclick="() => StartSubscriptionCliLoginAsync(target)">
+                            Sign in
+                        </button>
+                    }
+                </div>
+            }
+        </div>
+        @if (!string.IsNullOrWhiteSpace(_cliProgress))
+        {
+            <p class="sc-muted" role="status">@_cliProgress</p>
+        }
+        <p class="sc-muted">
+            @if (State.Workspace is not null)
+            {
+                var cli = State.Workspace.Lanes.Where(l => l.IsNative || SwarmCore.Abstractions.LlmRouting.SubscriptionCliCatalog.IsSubscriptionCliProvider(l.Provider)).ToList();
+                @if (cli.Count > 0)
+                {
+                    <span>Active CLI lanes: </span>
+                    @foreach (var l in cli)
+                    {
+                        var off = NativeOff && l.IsNative;
+                        <span class="sc-chip @(off ? "sc-chip--off" : "sc-chip--ok")" title="@(off ? NativeApprovalNote : null)">@l.Name</span> <text> </text>
+                    }
+                }
+                else
+                {
+                    <span>No CLI lanes active yet. Install a CLI above to add its lane automatically.</span>
+                }
+            }
+        </p>
+    </section>
+
+    <section class="sc-card">
         <h2 class="sc-card__title">Cloud API keys</h2>
         <p class="sc-card__copy">Paste an API key for each cloud provider you want to use. Keys are stored in the protected vault on this computer and never shown again.</p>
         <div class="sc-list">
@@ -100,24 +181,7 @@
             }
         </div>
         <p class="sc-muted">
-            Subscription tools (Claude Code, Codex, Gemini CLI) sign in through their own command line and need no key here.
-            @if (State.Workspace is not null)
-            {
-                var cli = State.Workspace.Lanes.Where(l => l.IsNative || l.Provider is "ClaudeCode" or "CodexCli").ToList();
-                @if (cli.Count > 0)
-                {
-                    <span>Detected: </span>
-                    @foreach (var l in cli)
-                    {
-                        var off = NativeOff && l.IsNative;
-                        <span class="sc-chip @(off ? "sc-chip--off" : "sc-chip--ok")" title="@(off ? NativeApprovalNote : null)">@l.Name</span> <text> </text>
-                    }
-                }
-                else
-                {
-                    <span>None detected on this computer.</span>
-                }
-            }
+            Subscription tools (Claude Code, Codex, Gemini CLI, Grok Build CLI) sign in through their own command line and need no key here.
         </p>
     </section>
     </SettingsDialog>
@@ -614,7 +678,7 @@ pytest
                 <div class="sc-field"><label class="sc-field__label" for="sc-si-lane">Lane (empty: your default)</label><input id="sc-si-lane" class="sc-input" @bind="_selfImprovement.Lane" /></div>
             </div>
             <div class="sc-list__row">
-                <label class="sc-toggle"><input type="checkbox" @bind="_selfImprovement.AllowNativeLanes" /><span class="sc-toggle__track"></span><span>Let native CLI lanes (Claude Code, Codex) run cycles unattended</span></label>
+                <label class="sc-toggle"><input type="checkbox" @bind="_selfImprovement.AllowNativeLanes" /><span class="sc-toggle__track"></span><span>Let native CLI lanes (Claude Code, Codex, Gemini CLI, Grok Build) run cycles unattended</span></label>
             </div>
             <div class="sc-list__row">
                 <label class="sc-toggle"><input type="checkbox" @bind="_selfImprovement.StopWhenUserReturns" /><span class="sc-toggle__track"></span><span>Stop a running cycle when you come back (it waits for the next quiet moment)</span></label>
@@ -730,11 +794,11 @@ pytest
     // One settings file instance per app, shared with the rest of the shell.
     private UserSettingsFile SettingsFile => State.UserSettings;
     private string _settingsSearch = "";
-    private static readonly string[] KnownProviders = ["ClaudeCodeNative", "CodexNative", "GeminiCliNative", "ClaudeCode", "CodexCli", "GeminiCli", "OpenAI", "Claude", "Gemini", "OpenRouter", "DeepSeek", "Grok", "HuggingFace", "Venice", "Ollama", "LMStudio"];
+    private static readonly string[] KnownProviders = ["ClaudeCodeNative", "CodexNative", "GeminiCliNative", "GrokBuildNative", "ClaudeCode", "CodexCli", "GeminiCli", "GrokCli", "OpenAI", "Claude", "Gemini", "OpenRouter", "DeepSeek", "Grok", "HuggingFace", "Venice", "Ollama", "LMStudio"];
 
     /// <summary>Why native lanes are dimmed while a mode asks or deny rules exist (the orchestrator skips them and says so in the chat).</summary>
     private static string NativeApprovalNote =>
-        $"Native lanes (Claude Code, Codex, Gemini CLI agents) run their own tools without {DesktopHost.ApplicationTitle}'s prompts and rules, so while the mode asks or deny rules exist they are skipped and the next non-native lane runs instead.";
+        $"Native lanes (Claude Code, Codex, Gemini CLI, Grok Build CLI agents) run their own tools without {DesktopHost.ApplicationTitle}'s prompts and rules, so while the mode asks or deny rules exist they are skipped and the next non-native lane runs instead.";
 
     private CodingPermissionRules _permissionRules = new();
     private RepositoryPermissionInspection? _repositoryRules;
@@ -808,6 +872,11 @@ pytest
 
     private readonly Dictionary<string, string> _keyInputs = new();
     private readonly Dictionary<string, bool> _keyStatus = new();
+    private readonly Dictionary<string, SubscriptionCliEntry> _cliEntries = new(StringComparer.OrdinalIgnoreCase);
+    private bool _cliBusy;
+    private bool _cliChecking;
+    private string? _installingCliProvider;
+    private string? _cliProgress;
     private bool _braveConfigured;
     private string _braveKeyInput = "";
     private List<LaneRow> _lanes = [];
@@ -924,6 +993,70 @@ pytest
 
     private IReadOnlyList<CodingLane> _sourceLanes = [];
     private IReadOnlyList<CodingLane> _catalogLanes = [];
+    private async Task CheckCliStatusesAsync()
+    {
+        if (_cliBusy) return;
+        _cliBusy = true;
+        _cliChecking = true;
+        _cliProgress = "Checking installed subscription CLIs…";
+        StateHasChanged();
+        try
+        {
+            var entries = await State.GetSubscriptionCliStatusesAsync();
+            _cliEntries.Clear();
+            foreach (var entry in entries) _cliEntries[entry.Descriptor.ProviderName] = entry;
+            _cliProgress = null;
+        }
+        catch (Exception ex) { Show($"Could not check subscription CLIs: {ex.Message}", true); }
+        finally { _cliChecking = false; _cliBusy = false; StateHasChanged(); }
+    }
+
+    private async Task InstallSubscriptionCliAsync(SubscriptionCliLaneDescriptor cli)
+    {
+        if (_cliBusy) return;
+        _cliBusy = true;
+        _installingCliProvider = cli.ProviderName;
+        _cliProgress = $"Installing {cli.DisplayName} ({cli.NpmPackage})…";
+        StateHasChanged();
+        try
+        {
+            var progress = new Progress<string>(line =>
+            {
+                if (string.IsNullOrWhiteSpace(line)) return;
+                _ = InvokeAsync(() => { _cliProgress = line; StateHasChanged(); });
+            });
+            var outcome = await State.InstallSubscriptionCliAsync(cli.ProviderName, progress);
+            _cliEntries[cli.ProviderName] = new SubscriptionCliEntry(cli, outcome.Status);
+            _cliProgress = null;
+            if (!outcome.Succeeded)
+            {
+                Show(outcome.ErrorSummary ?? $"Could not install {cli.DisplayName}.", true);
+                return;
+            }
+            await SourcesChangedAsync();
+            Show(outcome.NeedsLogin
+                ? $"Installed {cli.DisplayName}. Click Sign in or run `{cli.LoginCommandHint}` to authenticate."
+                : $"{cli.DisplayName} is installed and ready ({cli.NativeLaneName}).", false);
+        }
+        catch (Exception ex) { Show($"Could not install {cli.DisplayName}: {ex.Message}", true); }
+        finally { _installingCliProvider = null; _cliBusy = false; StateHasChanged(); }
+    }
+
+    private async Task StartSubscriptionCliLoginAsync(SubscriptionCliLaneDescriptor cli)
+    {
+        if (_cliBusy) return;
+        _cliBusy = true;
+        try
+        {
+            var started = await State.StartSubscriptionCliLoginAsync(cli.ProviderName);
+            Show(started
+                ? $"Started sign-in for {cli.DisplayName}. Finish in your browser or terminal, then click Check status."
+                : $"Could not launch sign-in automatically. Run `{cli.LoginCommandHint}` in a terminal.", !started);
+        }
+        catch (Exception ex) { Show($"Could not launch sign-in for {cli.DisplayName}: {ex.Message}", true); }
+        finally { _cliBusy = false; StateHasChanged(); }
+    }
+
     private async Task SourcesChangedAsync()
     {
         _sourceLanes = await Task.Run(() => new ModelSourcesStore(State.Paths).ReadOrEmpty(out _).Sources.Where(s => s.Enabled)

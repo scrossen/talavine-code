@@ -234,6 +234,10 @@ public sealed record ChatToolUseResponse
 /// </summary>
 public abstract record ToolUseStreamEvent;
 
+/// <summary>Live inference status with no response content or tool effects.</summary>
+public sealed record ModelInferenceProgressEvent(string Message) : ToolUseStreamEvent;
+
+
 /// <summary>A complete, correlated native async call; partial arguments never reach this event.</summary>
 public sealed record NativeAsyncToolReadyEvent(ToolUsePart Call) : ToolUseStreamEvent;
 

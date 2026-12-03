@@ -1,9 +1,51 @@
 @namespace SwarmCode.App.Components.Chat
+@using SwarmCore.Coding.Files
+@using SwarmCore.Coding.Planning
 
-<section class="sess-current" aria-label="Current activity">
-    <div class="sess-current__heading" role="status">
-        @if (Activity.Busy) { <span class="sc-spinner" aria-hidden="true"></span> }
-        <strong>@Activity.State</strong><span>@Activity.Action</span>
+<section class="sess-current @(Inline ? "sess-current--inline" : "") @(Activity.Busy ? "sess-current--busy" : "") @(Collapsed ? "sess-current--collapsed" : "")" aria-label="Current activity">
+    <div class="sess-current__top">
+        <div class="sess-current__heading" role="status">
+            @if (Activity.Busy) { <span class="sc-spinner" aria-hidden="true"></span> }
+            <strong>@Activity.State</strong>
+            @if (!string.IsNullOrWhiteSpace(Activity.Action) && (!Collapsed || Activity.Busy))
+            {
+                <span class="sess-current__action">@Activity.Action</span>
+            }
+        </div>
+        @if (!Activity.NeedsInspection && HasLiveProgress)
+        {
+            <div class="sess-current__telemetry">
+                @if (HasPlan)
+                {
+                    var stepsLabel = Activity.State is "Reviewing" or "Addressing review" && Plan!.CompletedCount == Plan.Total
+                        ? $"{Plan.CompletedCount} of {Plan.Total} work steps done"
+                        : $"{Plan!.CompletedCount} of {Plan.Total} steps done";
+                    <span class="sess-current__steps-summary"><strong>@stepsLabel</strong></span>
+                    <span class="sess-current__bar" role="progressbar" aria-label="Plan progress"
+                          aria-valuenow="@Plan.CompletedCount" aria-valuemin="0" aria-valuemax="@Plan.Total">
+                        <span class="sess-current__bar-fill" style="width: @ProgressPercent%"></span>
+                    </span>
+                }
+                @if (HasFiles && Collapsed)
+                {
+                    <span>@LiveFiles!.Count @(LiveFiles.Count == 1 ? "file" : "files") changed</span>
+                    @if (OnOpenChanges.HasDelegate)
+                    {
+                        <button type="button" class="sess-current__link-btn" @onclick="() => OnOpenChanges.InvokeAsync()">View diffs</button>
+                    }
+                }
+                @if (CompletedTools > 0) { <span>Step @CompletedTools</span> }
+                @if (!string.IsNullOrWhiteSpace(ModelName)) { <span class="sess-current__model">@ModelName</span> }
+                @if (ReportedCostUsd is { } cost) { <span>$@cost.ToString("0.00")</span> }
+                @if (Elapsed is { TotalSeconds: >= 1 } elapsed) { <span>@FormatElapsed(elapsed)</span> }
+            </div>
+        }
+        @if (CanCollapse)
+        {
+            <button type="button" class="sess-current__collapse" aria-expanded="@(!Collapsed ? "true" : "false")" @onclick="ToggleCard">
+                @(Collapsed ? "Show details ▸" : "Hide details ▾")
+            </button>
+        }
     </div>
     @if (Activity.Reason is { } reason) { <p class="sess-current__reason">@reason</p> }
     @if (Activity.NeedsInspection)
@@ -14,19 +56,106 @@
             <div class="sess-current__update"><span class="sess-current__update-label">@Activity.UpdateLabel</span><MarkdownView Markdown="@Activity.Update" /></div>
         </details>
     }
-    else
+    else if (!Collapsed)
     {
-        @if (Activity.PlanStep is { } planStep) { <p class="sess-current__plan">@planStep</p> }
-        <div class="sess-current__update"><span class="sess-current__update-label">@Activity.UpdateLabel</span><MarkdownView Markdown="@Activity.Update" /></div>
-        @if (Activity.FullUpdate is { } full) { <details class="sess-current__recorded"><summary>Full progress update</summary><MarkdownView Class="sess-current__update" Markdown="@full" /></details> }
+        @if (HasPlan)
+        {
+            <div class="sess-current__live-section">
+                <button type="button" class="sess-current__toggle" aria-expanded="@(_stepsExpanded ? "true" : "false")" @onclick="ToggleSteps">
+                    <span>@(_stepsExpanded ? "▾" : "▸") Steps (@Plan!.CompletedCount/@Plan.Total)</span>
+                </button>
+                @if (_stepsExpanded)
+                {
+                    <ol class="sess-current__steps">
+                        @foreach (var item in Plan.Items)
+                        {
+                            var statusKey = ConversationPlanRules.Format(item.Status);
+                            <li class="sess-current__step sess-current__step--@statusKey"
+                                aria-current="@(item.Status == PlanItemStatus.InProgress ? "step" : null)">
+                                <span class="sess-current__step-mark" aria-hidden="true">@StepMark(item.Status)</span>
+                                <span class="sess-current__step-text">@item.Content</span>
+                                <span class="sess-current__step-status">@StepLabel(item.Status)</span>
+                            </li>
+                        }
+                    </ol>
+                }
+            </div>
+        }
+        else if (Activity.PlanStep is { } planStep)
+        {
+            <p class="sess-current__plan">@planStep</p>
+        }
+        @if (HasFiles)
+        {
+            <div class="sess-current__live-section">
+                <div class="sess-current__files-head">
+                    <button type="button" class="sess-current__toggle" aria-expanded="@(_filesExpanded ? "true" : "false")" @onclick="ToggleFiles">
+                        <span>@(_filesExpanded ? "▾" : "▸") Files changed (@LiveFiles!.Count)</span>
+                    </button>
+                    @if (OnOpenChanges.HasDelegate)
+                    {
+                        <button type="button" class="sess-current__link-btn" @onclick="() => OnOpenChanges.InvokeAsync()">View diffs</button>
+                    }
+                </div>
+                @if (_filesExpanded)
+                {
+                    <div class="sess-current__files">
+                        @if (CreatedFiles.Count > 0)
+                        {
+                            <div class="sess-current__file-group">
+                                <span class="sess-current__file-kind sess-current__file-kind--new">New (@CreatedFiles.Count):</span>
+                                <div class="sess-current__file-list">
+                                    @foreach (var file in CreatedFiles)
+                                    {
+                                        @RenderFileChip(file)
+                                    }
+                                </div>
+                            </div>
+                        }
+                        @if (UpdatedFiles.Count > 0)
+                        {
+                            <div class="sess-current__file-group">
+                                <span class="sess-current__file-kind sess-current__file-kind--updated">Updated (@UpdatedFiles.Count):</span>
+                                <div class="sess-current__file-list">
+                                    @foreach (var file in UpdatedFiles)
+                                    {
+                                        @RenderFileChip(file)
+                                    }
+                                </div>
+                            </div>
+                        }
+                        @if (DeletedFiles.Count > 0)
+                        {
+                            <div class="sess-current__file-group">
+                                <span class="sess-current__file-kind sess-current__file-kind--deleted">Deleted (@DeletedFiles.Count):</span>
+                                <div class="sess-current__file-list">
+                                    @foreach (var file in DeletedFiles)
+                                    {
+                                        <span class="sess-current__file sess-current__file--static" title="@file.Path">@ShortName(file.Path)</span>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    </div>
+                }
+            </div>
+        }
+        @if (ShowUpdatePreview && (!HasLiveProgress || !string.Equals(Activity.Update, "No progress update recorded yet.", StringComparison.Ordinal)))
+        {
+            <div class="sess-current__update"><span class="sess-current__update-label">@Activity.UpdateLabel</span><MarkdownView Markdown="@Activity.Update" /></div>
+            @if (Activity.FullUpdate is { } full) { <details class="sess-current__recorded"><summary>Full progress update</summary><MarkdownView Class="sess-current__update" Markdown="@full" /></details> }
+        }
     }
-    <div class="sess-current__meta">
-        @if (Activity.ActionStartedAt is { } actionAt) { <span>Action started <time datetime="@actionAt.ToString("O")">@actionAt.ToLocalTime().ToString("g")</time></span> }
-        @if (Activity.RecordedAt is { } at) { <span>@Activity.RecordedAtLabel <time datetime="@at.ToString("O")">@at.ToLocalTime().ToString("g")</time></span> }
-        @if (Activity.PlanRecordedAt is { } planAt) { <span>Plan recorded <time datetime="@planAt.ToString("O")">@planAt.ToLocalTime().ToString("g")</time></span> }
-        @if (Activity.RetryAt is { } retry) { <span>Retry scheduled <time datetime="@retry.ToString("O")">@retry.ToLocalTime().ToString("g")</time></span> }
-        @if (InboxUrl is not null) { <a href="@InboxUrl">Agent inbox and replies</a> }
-    </div>
+    @if (Activity.NeedsInspection || !Collapsed)
+    {
+        <div class="sess-current__meta">
+            @if (Activity.ActionStartedAt is { } actionAt) { <span>Action started <time datetime="@actionAt.ToString("O")">@actionAt.ToLocalTime().ToString("g")</time></span> }
+            @if (Activity.RecordedAt is { } at) { <span>@Activity.RecordedAtLabel <time datetime="@at.ToString("O")">@at.ToLocalTime().ToString("g")</time></span> }
+            @if (Activity.PlanRecordedAt is { } planAt) { <span>Plan recorded <time datetime="@planAt.ToString("O")">@planAt.ToLocalTime().ToString("g")</time></span> }
+            @if (Activity.RetryAt is { } retry) { <span>Retry scheduled <time datetime="@retry.ToString("O")">@retry.ToLocalTime().ToString("g")</time></span> }
+            @if (InboxUrl is not null) { <a href="@InboxUrl">Agent inbox and replies</a> }
+        </div>
+    }
     @Controls
     @if (Activity.Diagnostics is { Length: > 0 } diagnostics)
     {
@@ -39,4 +168,91 @@
     [Parameter] public string? InboxUrl { get; set; }
     [Parameter] public string? ReviewUrl { get; set; }
     [Parameter] public RenderFragment? Controls { get; set; }
+    [Parameter] public ConversationPlan? Plan { get; set; }
+    [Parameter] public IReadOnlyList<LiveFileChange>? LiveFiles { get; set; }
+    [Parameter] public int CompletedTools { get; set; }
+    [Parameter] public string? ModelName { get; set; }
+    [Parameter] public decimal? ReportedCostUsd { get; set; }
+    [Parameter] public TimeSpan? Elapsed { get; set; }
+    [Parameter] public EventCallback<string> OnOpenFile { get; set; }
+    [Parameter] public EventCallback OnOpenChanges { get; set; }
+    /// <summary>Renders as a rounded card aligned inside the chat transcript instead of a full-width top banner.</summary>
+    [Parameter] public bool Inline { get; set; }
+    /// <summary>When false, omits the duplicate response-text preview because the transcript already renders the response right beside this card.</summary>
+    [Parameter] public bool ShowUpdatePreview { get; set; } = true;
+
+    private bool _stepsExpanded = true;
+    private bool _filesExpanded = true;
+    private bool? _userExpanded;
+    private bool _lastBusy;
+    private bool _initialized;
+
+    private bool HasPlan => Plan is { Total: > 0 };
+    private bool HasFiles => LiveFiles is { Count: > 0 };
+    private bool HasLiveProgress => HasPlan || HasFiles || CompletedTools > 0 || !string.IsNullOrWhiteSpace(ModelName) || ReportedCostUsd is not null;
+    private bool HasCollapsibleDetails => HasPlan || HasFiles || !string.IsNullOrWhiteSpace(Activity.PlanStep)
+        || (ShowUpdatePreview && (!HasLiveProgress || !string.Equals(Activity.Update, "No progress update recorded yet.", StringComparison.Ordinal)))
+        || Activity.ActionStartedAt is not null || Activity.RecordedAt is not null || Activity.PlanRecordedAt is not null || Activity.RetryAt is not null || InboxUrl is not null;
+    private bool CanCollapse => Inline && !Activity.NeedsInspection && HasCollapsibleDetails;
+    private bool Collapsed => CanCollapse && !(_userExpanded ?? Activity.Busy);
+
+    protected override void OnParametersSet()
+    {
+        if (!_initialized)
+        {
+            _initialized = true;
+            _lastBusy = Activity.Busy;
+            return;
+        }
+        // When a run starts or finishes, return to the automatic expanded/compact state so completed runs tuck neatly with the response.
+        if (_lastBusy != Activity.Busy)
+        {
+            _lastBusy = Activity.Busy;
+            _userExpanded = null;
+        }
+    }
+
+    private void ToggleCard() => _userExpanded = Collapsed;
+
+    private int ProgressPercent => Plan is { Total: > 0 }
+        ? Math.Clamp((int)Math.Round(100.0 * Plan.CompletedCount / Plan.Total), 0, 100)
+        : 0;
+
+    private IReadOnlyList<LiveFileChange> CreatedFiles => LiveFiles?.Where(f => f.Kind == LiveFileChangeKind.Created).ToArray() ?? [];
+    private IReadOnlyList<LiveFileChange> UpdatedFiles => LiveFiles?.Where(f => f.Kind == LiveFileChangeKind.Updated).ToArray() ?? [];
+    private IReadOnlyList<LiveFileChange> DeletedFiles => LiveFiles?.Where(f => f.Kind == LiveFileChangeKind.Deleted).ToArray() ?? [];
+
+    private void ToggleSteps() => _stepsExpanded = !_stepsExpanded;
+    private void ToggleFiles() => _filesExpanded = !_filesExpanded;
+
+    private RenderFragment RenderFileChip(LiveFileChange file) => @<button type="button" class="sess-current__file" title="@file.Path"
+        disabled="@(!OnOpenFile.HasDelegate)" @onclick="() => OnOpenFile.InvokeAsync(file.Path)">@ShortName(file.Path)</button>;
+
+    private static string ShortName(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        var slash = normalized.LastIndexOf('/');
+        return slash >= 0 && slash < normalized.Length - 1 ? normalized[(slash + 1)..] : normalized;
+    }
+
+    private static string StepMark(PlanItemStatus status) => status switch
+    {
+        PlanItemStatus.Completed => "✓",
+        PlanItemStatus.InProgress => "▸",
+        _ => "○",
+    };
+
+    private static string StepLabel(PlanItemStatus status) => status switch
+    {
+        PlanItemStatus.Completed => "done",
+        PlanItemStatus.InProgress => "in progress",
+        _ => "pending",
+    };
+
+    private static string FormatElapsed(TimeSpan elapsed)
+    {
+        if (elapsed.TotalHours >= 1) return $"{(int)elapsed.TotalHours}h {elapsed.Minutes}m";
+        if (elapsed.TotalMinutes >= 1) return $"{(int)elapsed.TotalMinutes}m {elapsed.Seconds}s";
+        return $"{Math.Max(1, (int)elapsed.TotalSeconds)}s";
+    }
 }

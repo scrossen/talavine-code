@@ -1,5 +1,6 @@
 using SwarmCore.Coding.Planning;
 using SwarmCore.Coding.Prompting;
+using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using SwarmCore.Coding.Files;
 using Microsoft.Extensions.DependencyInjection;
@@ -109,6 +110,11 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private decimal? _reportedCost;
     private CodingAcceptanceResult? _acceptance;
     private string? _phase;
+    private string? _phaseModel;
+    private string? _liveFocus;
+    private string? _activeWorkspaceRoot;
+    private readonly LiveFileActivityTracker _liveFiles = new();
+    private readonly Dictionary<string, JsonObject?> _openToolInputs = new(StringComparer.Ordinal);
     private int _queueMutations;
     private bool _resumeSteering;
     private int _stopGeneration;
@@ -331,6 +337,27 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public decimal? ReportedCostUsd { get { lock (_gate) return _editActivity is null ? _reportedCost : null; } }
     public CodingAcceptanceResult? Acceptance { get { lock (_gate) return _editActivity is null ? _acceptance : null; } }
     public string? Phase { get { lock (_gate) return _editActivity is null ? _phase : "Preparing a selection edit"; } }
+    /// <summary>Model actively running an auxiliary turn stage such as independent review or pre-work opinion.</summary>
+    public string? ActivePhaseModel { get { lock (_gate) return _editActivity is null ? _phaseModel : null; } }
+    /// <summary>Live plain-language focus reported by the active agent (for example <c>update_focus</c>).</summary>
+    public string? LiveFocus { get { lock (_gate) return _editActivity is null ? _liveFocus : null; } }
+    /// <summary>Files created, updated, or deleted so far during the current or most recent turn.</summary>
+    public IReadOnlyList<LiveFileChange> LiveFiles { get { lock (_gate) return _editActivity is null ? _liveFiles.Snapshot() : []; } }
+    /// <summary>Best known concrete model name for the current or most recent turn.</summary>
+    public string? LiveModelDisplay
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_editActivity is { } edit) return edit.Selected?.Model;
+                if (_lastProviderReportedRoute is { Model: { Length: > 0 } reported }
+                    && (_jobStarted is null || _lastProviderReportedRoute.ObservedUtc >= _jobStarted.Value))
+                    return reported;
+                return _chatModel;
+            }
+        }
+    }
 
     /// <summary>Snapshot of the transcript; safe to enumerate from the UI thread.</summary>
     public IReadOnlyList<TranscriptEntry> Entries { get { lock (_gate) return _entries.ToList(); } }
@@ -1230,6 +1257,11 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             _reportedCost = null;
             _acceptance = null;
             _phase = "working";
+            _phaseModel = null;
+            _liveFocus = null;
+            _activeWorkspaceRoot = evidenceCheckout?.Root;
+            _liveFiles.Clear();
+            _openToolInputs.Clear();
         }
         try
         {
@@ -1327,6 +1359,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             IsContinuation = isContinuation,
             AllowHandOff = allowHandOff,
             RememberModelResponses = !temporary,
+            SuppressSavedChatContext = temporary,
             UnattendedAgentTurn = origin?.Unattended == true,
             Metadata = origin?.Metadata,
         };
@@ -1744,13 +1777,21 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     _selectedRouteExecutionId = started.TurnId;
                     break;
                 case CodingLaneNotice laneNotice:
+                    if (laneNotice.Lane is "Review" or "Opinions" or "Final pass")
+                    {
+                        CloseStreaming();
+                        _liveFocus = null;
+                    }
                     AddNoticeUnlocked(NoticeKind.Info, $"{laneNotice.Lane}: {laneNotice.Message}", laneNotice.Details);
                     break;
                 case CodingLaneSkipped skipped:
                     AddNoticeUnlocked(NoticeKind.Info, $"Skipping {skipped.Lane.SelectionLabel}: {skipped.Reason}");
                     break;
                 case CodingLaneHandOff ho:
-                    AddNoticeUnlocked(NoticeKind.HandOff, $"Switching from {ho.From.SelectionLabel} to {ho.To.SelectionLabel}.", ho.Reason);
+                    var handOffText = string.Equals(ho.From.SelectionLabel, ho.To.SelectionLabel, StringComparison.OrdinalIgnoreCase)
+                        ? $"Continuing on {ho.To.SelectionLabel} ({ho.To.Route})."
+                        : $"Switching from {ho.From.SelectionLabel} to {ho.To.SelectionLabel}.";
+                    AddNoticeUnlocked(NoticeKind.HandOff, handOffText, ho.Reason);
                     CloseStreaming();
                     break;
                 case CodingLanesExhausted ex:
@@ -1766,6 +1807,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                 case ToolCallStarted started:
                     var tool = new ToolCallEntry { ToolCallId = started.ToolCallId, ToolName = started.ToolName, InputJson = started.Input.ToJsonString() };
                     _openTools[started.ToolCallId] = tool;
+                    _openToolInputs[started.ToolCallId] = started.Input.DeepClone() as JsonObject;
+                    if (PlanTools.FromNativeFocusCall(started.ToolName, started.Input) is { } focus)
+                        _liveFocus = focus;
                     AddEntry(tool);
                     CloseStreaming(); // text after a tool call starts a new bubble
                     result.ToolCalls++;
@@ -1775,6 +1819,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     break;
                 case ToolCallCompleted done:
                     _completedToolCalls++;
+                    _openToolInputs.Remove(done.ToolCallId, out var completedInput);
                     if (!_openTools.Remove(done.ToolCallId, out var entry))
                     {
                         entry = new ToolCallEntry { ToolCallId = done.ToolCallId, ToolName = done.ToolName };
@@ -1784,6 +1829,10 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     entry.Elapsed = done.Elapsed;
                     entry.State = done.IsError ? ToolCallState.Failed : ToolCallState.Completed;
                     Journal(entry);
+                    if (!done.IsError)
+                    {
+                        _liveFiles.Record(done.ToolName, completedInput, _activeWorkspaceRoot, DateTime.UtcNow);
+                    }
                     if (CodingTurnOrchestrator.MutatingToolIds.Contains(done.ToolName) && !done.IsError)
                     {
                         result.WorkspaceChanged = true;
@@ -1805,6 +1854,16 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     _elapsed = progress.Elapsed;
                     _reportedTokens = progress.ReportedTokens ?? _reportedTokens;
                     _phase = progress.Phase;
+                    if (IsAuxiliaryAssistancePhase(progress.Phase))
+                    {
+                        _phaseModel = string.IsNullOrWhiteSpace(progress.Lane) ? null : progress.Lane;
+                        _liveFocus = null;
+                        CloseStreaming();
+                    }
+                    else
+                    {
+                        _phaseModel = null;
+                    }
                     break;
                 case TurnUsageReported usage:
                     // Native and API providers report deltas. Null means the provider supplied no report.
@@ -1833,19 +1892,31 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     result.FinalText = completed.FinalText;
                     result.Completed = true;
                     _streaming = null;
+                    _phaseModel = null;
+                    _liveFocus = null;
                     break;
                 case TurnErrored errored:
                     result.Error = errored.Message;
                     AddNoticeUnlocked(NoticeKind.Error, errored.Message, errored.Details);
                     CloseStreaming();
+                    _phaseModel = null;
+                    _liveFocus = null;
                     break;
                 case TurnAbandoned abandoned:
                     result.Cancelled = true;
                     AddNoticeUnlocked(NoticeKind.Cancelled, abandoned.Reason);
+                    _phaseModel = null;
+                    _liveFocus = null;
                     break;
             }
         }
     }
+
+    private static bool IsAuxiliaryAssistancePhase(string? phase) =>
+        phase is { Length: > 0 } && (
+            phase.StartsWith("Reviewing", StringComparison.OrdinalIgnoreCase)
+            || phase.StartsWith("Getting opinion", StringComparison.OrdinalIgnoreCase)
+            || phase.StartsWith("Selecting review", StringComparison.OrdinalIgnoreCase));
 
     private void CloseStreaming()
     {
@@ -1890,6 +1961,38 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private void AddNotice(NoticeKind kind, string text, string? details = null)
     {
         lock (_gate) AddNoticeUnlocked(kind, text, details);
+    }
+
+    /// <summary>
+    /// Records (or updates) a side-by-side comparison card in this session's visible transcript
+    /// and presentation journal so the user can reopen the full two-panel results and stats later.
+    /// </summary>
+    public void RecordSideBySideComparison(SwarmCore.Coding.Comparison.SideBySideComparisonRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        var entryId = "sbs-" + record.Id;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var existing = _entries.OfType<SideBySideComparisonEntry>().FirstOrDefault(e => string.Equals(e.Id, entryId, StringComparison.Ordinal));
+            if (existing is not null)
+            {
+                existing.Comparison = record;
+                Journal(existing);
+            }
+            else
+            {
+                var entry = new SideBySideComparisonEntry
+                {
+                    Id = entryId,
+                    AtUtc = record.StartedUtc.UtcDateTime,
+                    Comparison = record,
+                };
+                AddEntry(entry);
+                Journal(entry);
+            }
+        }
+        Changed?.Invoke();
     }
 
     private void AddNoticeUnlocked(NoticeKind kind, string text, string? details = null)

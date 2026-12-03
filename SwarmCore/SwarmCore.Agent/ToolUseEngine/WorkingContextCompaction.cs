@@ -264,6 +264,11 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         var unresolved = prior?.UnresolvedWork.ToList() ?? [];
         var commitments = prior?.Commitments.ToList() ?? [];
 
+        // Record compact tool-call outcomes so deterministic compaction (used when no
+        // model summarizer runs, such as local runners and subscription CLIs) does not
+        // leave the model with amnesia about files it just read or searches it just ran.
+        AppendDeterministicToolSummaries(history, completed, unresolved);
+
         foreach (var entry in entries.Where(entry => entry.Role == ChatRole.Assistant))
         {
             foreach (var sentence in entry.Text.SelectMany(SplitSentences))
@@ -282,6 +287,177 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             unresolved,
             commitments,
             entries.SelectMany(entry => entry.ReferenceIdentifiers).ToList()));
+    }
+
+    private const int MaxToolArgumentSummaryCharacters = 140;
+    private const int MaxToolResultExcerptCharacters = 260;
+
+    private static readonly string[] PreferredToolArgKeys =
+        ["path", "file", "filePath", "pattern", "glob", "query", "url", "command", "symbol", "name", "id", "startLine", "maxLines", "maxBytes", "offset", "limit"];
+
+    private static void AppendDeterministicToolSummaries(
+        IReadOnlyList<ChatMessage> history,
+        List<string> completed,
+        List<string> unresolved)
+    {
+        var calls = new List<ToolUsePart>();
+        var resultsByCallId = new Dictionary<string, ToolResultPart>(StringComparer.Ordinal);
+        foreach (var message in history)
+        {
+            foreach (var part in message.Parts)
+            {
+                if (part is ToolUsePart call)
+                    calls.Add(call);
+                else if (part is ToolResultPart result && !string.IsNullOrEmpty(result.ToolUseId))
+                    resultsByCallId[result.ToolUseId] = result;
+            }
+        }
+
+        if (calls.Count == 0) return;
+
+        foreach (var call in calls)
+        {
+            var args = SummarizeToolArguments(call.Input);
+            var callLabel = args.Length > 0 ? $"{call.Name}({args})" : $"{call.Name}()";
+            if (!resultsByCallId.TryGetValue(call.Id, out var result))
+            {
+                unresolved.Add($"Tool {callLabel} has no recorded result.");
+                continue;
+            }
+
+            var excerpt = SummarizeToolResult(result.Content);
+            if (result.IsError)
+            {
+                unresolved.Add(excerpt.Length > 0
+                    ? $"Tool {callLabel} failed: {excerpt}"
+                    : $"Tool {callLabel} failed.");
+            }
+            else
+            {
+                var sizeNote = result.Content.Length > MaxToolResultExcerptCharacters
+                    ? $" ({result.Content.Length:N0} chars)"
+                    : string.Empty;
+                completed.Add(excerpt.Length > 0
+                    ? $"Tool {callLabel} ok{sizeNote}: {excerpt}"
+                    : $"Tool {callLabel} ok{sizeNote}.");
+            }
+        }
+    }
+
+    private static string SummarizeToolArguments(JsonObject input)
+    {
+        if (input.Count == 0) return string.Empty;
+
+        var parts = new List<string>();
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var key in PreferredToolArgKeys)
+        {
+            foreach (var pair in input)
+            {
+                if (pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase) && used.Add(pair.Key))
+                {
+                    AppendArg(parts, pair.Key, pair.Value);
+                }
+            }
+        }
+
+        foreach (var pair in input)
+        {
+            if (used.Add(pair.Key))
+            {
+                AppendArg(parts, pair.Key, pair.Value);
+            }
+        }
+
+        var joined = string.Join(", ", parts);
+        return joined.Length <= MaxToolArgumentSummaryCharacters
+            ? joined
+            : joined[..MaxToolArgumentSummaryCharacters] + "…";
+
+        static void AppendArg(List<string> target, string key, JsonNode? value)
+        {
+            if (value is null) return;
+            var raw = value is JsonValue jv && jv.TryGetValue<string>(out var str)
+                ? $"\"{WhitespacePattern().Replace(str, " ").Trim()}\""
+                : WhitespacePattern().Replace(value.ToJsonString(), " ").Trim();
+            if (raw.Length > 72) raw = raw[..72] + "…";
+            target.Add($"{key}={raw}");
+        }
+    }
+
+    private static string SummarizeToolResult(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return string.Empty;
+
+        var candidate = content;
+        if (content.Length <= 100_000 && content.TrimStart().StartsWith('{'))
+        {
+            try
+            {
+                if (JsonNode.Parse(content) is JsonObject obj)
+                {
+                    candidate = ExtractJsonToolResultSummary(obj) ?? content;
+                }
+            }
+            catch (JsonException)
+            {
+                // Plain text or truncated JSON — normalize directly below.
+            }
+        }
+
+        var normalized = WhitespacePattern().Replace(candidate, " ").Trim();
+        return normalized.Length <= MaxToolResultExcerptCharacters
+            ? normalized
+            : normalized[..MaxToolResultExcerptCharacters] + "…";
+    }
+
+    private static string? ExtractJsonToolResultSummary(JsonObject obj)
+    {
+        foreach (var key in new[] { "error", "message", "summary", "content", "text", "output" })
+        {
+            if (TryGetCaseInsensitiveProperty(obj, key, out var node)
+                && node is JsonValue jv
+                && jv.TryGetValue<string>(out var text)
+                && !string.IsNullOrWhiteSpace(text))
+            {
+                return text;
+            }
+        }
+
+        foreach (var key in new[] { "matches", "files", "entries", "items", "results" })
+        {
+            if (TryGetCaseInsensitiveProperty(obj, key, out var node) && node is JsonArray array)
+            {
+                var preview = new List<string>(6);
+                foreach (var item in array.Take(6))
+                {
+                    if (item is JsonValue jv && jv.TryGetValue<string>(out var s))
+                        preview.Add(s);
+                    else if (item is JsonObject itemObj && TryGetCaseInsensitiveProperty(itemObj, "path", out var pathNode)
+                             && pathNode is JsonValue pv && pv.TryGetValue<string>(out var pathStr))
+                        preview.Add(pathStr);
+                    else if (item is not null)
+                        preview.Add(item.ToJsonString());
+                }
+                return $"{array.Count} {key}: {string.Join(", ", preview)}";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryGetCaseInsensitiveProperty(JsonObject obj, string name, out JsonNode? value)
+    {
+        foreach (var pair in obj)
+        {
+            if (pair.Key.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = pair.Value;
+                return true;
+            }
+        }
+        value = null;
+        return false;
     }
 
     internal static IReadOnlyList<WorkingContextSourceEntry> BuildReasoningFreeSourceEntries(

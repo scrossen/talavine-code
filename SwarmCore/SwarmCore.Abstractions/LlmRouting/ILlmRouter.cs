@@ -217,6 +217,10 @@ public static class LlmReservedExecutionSettings
     }
     public const string RoutingFunctionType = "__swarmcore_routing_function_type";
     public const string RequestCancellationToken = "__swarmcore_request_cancellation_token";
+    public const string RequestInteractivity = "__swarmcore_request_interactivity";
+    public static LlmInteractivity GetRequestInteractivity(IReadOnlyDictionary<string, object>? settings)
+        => settings?.TryGetValue(RequestInteractivity, out var value) == true && value is LlmInteractivity intent
+            ? intent : LlmInteractivity.Background;
     public const string RequestPrivacyClass = "__swarmcore_request_privacy_class";
     public const string ExpectedModelArtifactDigest = "__swarmcore_expected_model_artifact_digest";
     public const string ExecutionParameterDiagnostics = "__swarmcore_execution_parameter_diagnostics";

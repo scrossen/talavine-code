@@ -318,7 +318,9 @@ public static class LlmErrorPolicy
                 // "Failed to refresh OAuth token: another Claude Code process
                 // is refreshing it", is deliberately not matched.
                 "failed to authenticate",
-                "oauth session expired")
+                "oauth session expired",
+                "ineligibletiererror",
+                "unsupported_client")
             || anchoredStatus is 401 or 403)
         {
             return LlmFailureCategory.AuthInvalid;

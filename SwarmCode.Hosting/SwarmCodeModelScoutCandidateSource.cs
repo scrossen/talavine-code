@@ -1,8 +1,10 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Coding.Routing;
 using SwarmCore.LlmRouting.Configuration;
 using SwarmCore.LlmRouting.LocalRuntime;
+using SwarmCore.LlmRouting.Services;
 
 namespace SwarmCode.Hosting;
 
@@ -17,16 +19,17 @@ public sealed class SwarmCodeModelScoutCandidateSource(
     IOptions<OllamaProviderOptions> ollamaOptions,
     ILlmApiKeyProvider? keys = null,
     ILogger<SwarmCodeModelScoutCandidateSource>? logger = null,
-    ModelSourcesStore? modelSources = null) : IModelScoutCandidateSource
+    ModelSourcesStore? modelSources = null,
+    Func<string, bool>? isCliInstalled = null) : IModelScoutCandidateSource
 {
     private const int MaxModelsPerProvider = 8;
     private static readonly TimeSpan DiscoveryBudget = TimeSpan.FromSeconds(5);
+    private readonly Func<string, bool> _isCliInstalled = isCliInstalled ?? CodingLaneDiscovery.IsCliInstalled;
 
     public async Task<IReadOnlyList<ModelScoutCandidate>> LoadCandidatesAsync(
         ModelScoutRecommendationRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var candidates = new List<ModelScoutCandidate>();
         var rows = await settings.GetAllProviderSettingsAsync().ConfigureAwait(false);
         var configured = modelSources?.Read().Sources ?? [];
         foreach (var source in configured)
@@ -45,6 +48,64 @@ public sealed class SwarmCodeModelScoutCandidateSource(
                     DefaultModel = source.Model, IsEnabled = true,
                 }); // In-memory inventory adapter only; no settings or qualification write.
         }
+
+        // Talavine Code stores BYOK API keys in secrets.db and discovers installed subscription CLIs
+        // and local Ollama without duplicating rows into llm-settings.json. Bootstrap those active
+        // host connections in memory while still letting any explicit disabled row/source win.
+        foreach (var registered in registry.GetAllProviders())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = registered.ProviderName;
+            if (!string.IsNullOrWhiteSpace(request.Provider)
+                && !name.Equals(request.Provider, StringComparison.OrdinalIgnoreCase)) continue;
+            if (rows.Any(row => row.ProviderName.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;
+
+            var explicitRow = await settings.GetProviderSettingsAsync(name).ConfigureAwait(false);
+            if (explicitRow is not null)
+            {
+                rows.Add(explicitRow);
+                continue;
+            }
+
+            var configuredSource = configured.FirstOrDefault(item => item.Provider.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (configuredSource is { Enabled: false }) continue;
+
+            if (SubscriptionCliProviders.IsSubscriptionCliProvider(name))
+            {
+                if (IsInstalled(name))
+                {
+                    rows.Add(new LlmProviderSettings
+                    {
+                        ProviderName = name,
+                        DefaultModel = CodingLaneDiscovery.SubscriptionModel(name),
+                        IsEnabled = true,
+                    });
+                }
+            }
+            else if (OllamaProviderFamily.IsLocalDaemon(name))
+            {
+                if (configuredSource is null && TryNormalizeLoopbackEndpoint(ollamaOptions.Value.Endpoint, out _))
+                {
+                    rows.Add(new LlmProviderSettings
+                    {
+                        ProviderName = name,
+                        Endpoint = ollamaOptions.Value.Endpoint,
+                        IsEnabled = true,
+                    });
+                }
+            }
+            else if (keys is not null && await keys.HasApiKeyAsync(name).ConfigureAwait(false))
+            {
+                rows.Add(new LlmProviderSettings
+                {
+                    ProviderName = name,
+                    DefaultModel = ModelDefaults.ForProvider(name),
+                    IsEnabled = true,
+                });
+            }
+        }
+
+        var eligible = new List<(LlmProviderSettings Row, ILlmProvider Provider)>();
         foreach (var row in rows)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -56,24 +117,43 @@ public sealed class SwarmCodeModelScoutCandidateSource(
             if (source is { Enabled: false }) continue;
             if (source is not null && OllamaProviderFamily.IsLocalDaemon(row.ProviderName)
                 && !SameLoopbackEndpoint(source.Endpoint, ollamaOptions.Value.Endpoint)) continue;
+            eligible.Add((row, provider));
+        }
+
+        // Probe eligible providers concurrently with per-provider bounds so Opinions & review
+        // does not stall sequentially when one provider is slow or signed out.
+        var tasks = eligible.Select(async item =>
+        {
+            var perProvider = new List<ModelScoutCandidate>();
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(DiscoveryBudget);
-                await AddProviderAsync(candidates, row, provider, request, timeout.Token).ConfigureAwait(false);
+                await AddProviderAsync(perProvider, item.Row, item.Provider, request, timeout.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 // A stale configured model is not a substitute for current discovery.
-                logger?.LogDebug("Model Scout discovery timed out for {Provider}", row.ProviderName);
+                logger?.LogDebug("Model Scout discovery timed out for {Provider}", item.Row.ProviderName);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger?.LogDebug(ex, "Model Scout discovery unavailable for {Provider}", row.ProviderName);
+                logger?.LogDebug(ex, "Model Scout discovery unavailable for {Provider}", item.Row.ProviderName);
             }
-        }
+            return perProvider;
+        }).ToArray();
+
+        var batches = await Task.WhenAll(tasks).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
+        var candidates = new List<ModelScoutCandidate>();
+        foreach (var batch in batches) candidates.AddRange(batch);
         return candidates;
+    }
+
+    private bool IsInstalled(string providerName)
+    {
+        try { return _isCliInstalled(providerName); }
+        catch { return false; }
     }
 
     private async Task AddProviderAsync(List<ModelScoutCandidate> result, LlmProviderSettings row,
@@ -116,12 +196,26 @@ public sealed class SwarmCodeModelScoutCandidateSource(
             }
         }
 
-        var models = catalog.Models.Where(model => !string.IsNullOrWhiteSpace(model))
+        var rawModels = catalog.Models.Where(model => !string.IsNullOrWhiteSpace(model))
             .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // A live, authenticated subscription CLI catalog proves the CLI's default lane (<prefix>:default)
+        // is backed by an active account even when the CLI lists only concrete model slugs.
+        if (subscription && rawModels.Count > 0 && !string.IsNullOrWhiteSpace(row.DefaultModel)
+            && !rawModels.Contains(row.DefaultModel, StringComparer.OrdinalIgnoreCase))
+        {
+            rawModels.Add(row.DefaultModel);
+        }
+
+        var models = rawModels
             .Where(model => string.IsNullOrWhiteSpace(request.ExactModel)
                 || model.Equals(request.ExactModel, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(model => model.Equals(row.DefaultModel, StringComparison.OrdinalIgnoreCase))
-            .ThenBy(model => model, StringComparer.OrdinalIgnoreCase).Take(MaxModelsPerProvider);
+            .OrderByDescending(model => request.ModelRequest is not null
+                && ModelScoutModelRequests.PreferenceIndex(request.ModelRequest, row.ProviderName, model) != int.MaxValue)
+            .ThenByDescending(model => model.Equals(row.DefaultModel, StringComparison.OrdinalIgnoreCase))
+            .ThenBy(model => model, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxModelsPerProvider);
         foreach (var model in models)
         {
             ct.ThrowIfCancellationRequested();
@@ -140,6 +234,8 @@ public sealed class SwarmCodeModelScoutCandidateSource(
             var free = isLocal || subscription;
             var input = free ? 0m : detail?.InputPricePerMillionUsd / 1000m;
             var output = free ? 0m : detail?.OutputPricePerMillionUsd / 1000m;
+            var supportsTools = capability?.SupportsToolUse ?? artifact?.SupportsTools ?? detail?.SupportsTools
+                ?? (subscription && catalog.Details.Any(d => d.SupportsTools == true) ? true : (bool?)null);
             result.Add(new ModelScoutCandidate
             {
                 Provider = row.ProviderName,
@@ -149,7 +245,7 @@ public sealed class SwarmCodeModelScoutCandidateSource(
                 IsAvailable = true,
                 IsLocal = isLocal,
                 IsSubscription = subscription,
-                SupportsToolUse = capability?.SupportsToolUse ?? artifact?.SupportsTools ?? detail?.SupportsTools,
+                SupportsToolUse = supportsTools,
                 SupportsVision = capability?.SupportsVision,
                 SupportsStructuredOutput = capability?.SupportsStructuredOutput,
                 MaxContextTokens = capability?.MaxContextTokens ?? detail?.ContextTokens,

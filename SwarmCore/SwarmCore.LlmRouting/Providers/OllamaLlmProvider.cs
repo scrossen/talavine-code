@@ -22,6 +22,17 @@ namespace SwarmCore.LlmRouting.Providers;
 /// </summary>
 public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider, IOllamaModelWarmup, ILlmProviderRuntimeReadiness, ILlmProviderExecutionContract, IToolUseProviderSource
 {
+    internal Services.LocalInferencePowerPolicy PowerPolicy { get; set; } = Services.LocalInferencePowerPolicy.Default;
+    internal IDisposable ProtectPower(LlmInteractivity intent, CancellationToken caller, out CancellationToken token)
+    {
+        if (OllamaProviderFamily.IsLanNode(ProviderName))
+        {
+            token = caller;
+            return new PowerNoop();
+        }
+        return PowerPolicy.Protect(intent, caller, out token);
+    }
+    private sealed class PowerNoop : IDisposable { public void Dispose() { } }
     private readonly OllamaExecutionContract _executionContract = new();
     private readonly ILogger<OllamaLlmProvider> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -257,8 +268,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         Dictionary<string, object>? executionSettings = null)
     {
         var physicalBudget = LlmReservedExecutionSettings.GetPhysicalRequestBudget(executionSettings);
-        var requestCancellation =
-            LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings);
+        using var powerProtection = ProtectPower(LlmReservedExecutionSettings.GetRequestInteractivity(executionSettings), LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings), out var requestCancellation);
         requestCancellation.ThrowIfCancellationRequested();
         var stopwatch = Stopwatch.StartNew();
         var effectiveModel = await GetEffectiveModelAsync(model).ConfigureAwait(false);
@@ -754,8 +764,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         Dictionary<string, object>? executionSettings = null)
     {
         var physicalBudget = LlmReservedExecutionSettings.GetPhysicalRequestBudget(executionSettings);
-        var requestCancellation =
-            LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings);
+        using var powerProtection = ProtectPower(LlmReservedExecutionSettings.GetRequestInteractivity(executionSettings), LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings), out var requestCancellation);
         requestCancellation.ThrowIfCancellationRequested();
         var stopwatch = Stopwatch.StartNew();
         var autoPullAttempted = false;
@@ -1263,8 +1272,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         Dictionary<string, object>? executionSettings = null)
     {
         var stopwatch = Stopwatch.StartNew();
-        var requestCancellation =
-            LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings);
+        using var powerProtection = ProtectPower(LlmReservedExecutionSettings.GetRequestInteractivity(executionSettings), LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings), out var requestCancellation);
         requestCancellation.ThrowIfCancellationRequested();
         var expectedArtifactDigest =
             LlmReservedExecutionSettings.GetExpectedModelArtifactDigest(executionSettings);
@@ -1762,6 +1770,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     /// <inheritdoc/>
     public async Task PreloadModelAsync(string model, CancellationToken ct = default)
     {
+        using var powerProtection = ProtectPower(LlmInteractivity.Background, ct, out var powerToken);
+        ct = powerToken;
         if (string.IsNullOrEmpty(model))
             return;
         if (!LocalModelArtifactCompatibility.IsCompatibleWithCurrentProcess(model))

@@ -35,7 +35,7 @@ public sealed class Repl
 
     /// <summary>Built-in command names; a custom command with one of these names is ignored.</summary>
     private static readonly string[] BuiltInCommands =
-        ["quit", "exit", "q", "help", "?", GreetingCommand.Name, "lanes", "lane", "models", "keys", "key", "import-passwords", "new", "clear", "auto", "secret", "secrets", "forget", "hooks",
+        ["quit", "exit", "q", "help", "?", GreetingCommand.Name, "lanes", "lane", "install", "login", "models", "keys", "key", "import-passwords", "new", "clear", "auto", "secret", "secrets", "forget", "hooks",
          "undo", "rewind", "review", "sessions", "resume", "fork", "plan", "approve", CodingGoalCommand.Name, "compact", "cost", "status", "agents", "mcp", "export", "model", "mode", "init", "permissions"];
 
     /// <summary>The session to start in (<c>--continue</c>, <c>--resume</c>); a new one when null.</summary>
@@ -101,7 +101,7 @@ public sealed class Repl
 
         Console.WriteLine("Type a request, or /help. Ctrl+C cancels a running turn.");
         if (_orchestrator.Lanes.Count == 0)
-            Console.WriteLine("No lanes configured. Install the Claude Code or Codex CLI, or set an API key with /key.");
+            Console.WriteLine("No lanes configured. Install Claude Code, Codex, Gemini CLI, or Grok Build CLI, or set an API key with /key.");
 
         Console.CancelKeyPress += OnCancelKeyPress;
         try
@@ -324,8 +324,11 @@ public sealed class Repl
             message = space < 0 ? "" : line[(space + 1)..].Trim();
             if (_orchestrator.ResolveLane(name) is null)
             {
-                Console.WriteLine($"Unknown lane '{name}'. Use /lanes to list lanes.");
-                return;
+                if (!await TryInstallMissingCliLaneAsync(name).ConfigureAwait(false)
+                    || _orchestrator.ResolveLane(name) is null)
+                {
+                    return;
+                }
             }
             if (message.Length == 0)
             {
@@ -397,10 +400,22 @@ public sealed class Repl
                     _explicitLane = true;
                     Console.WriteLine($"Lane set to {lane.Name} ({lane.Provider}/{lane.Model}).");
                 }
-                else
+                else if (await TryInstallMissingCliLaneAsync(parts[1]).ConfigureAwait(false)
+                    && _orchestrator.ResolveLane(parts[1]) is { } installedLane)
                 {
-                    Console.WriteLine($"Unknown lane '{parts[1]}'. Use /lanes to list lanes.");
+                    _lane = installedLane.Name;
+                    _runner.ModelOverride = null;
+                    _explicitLane = true;
+                    Console.WriteLine($"Lane set to {installedLane.Name} ({installedLane.Provider}/{installedLane.Model}).");
                 }
+                break;
+
+            case "/install":
+                await HandleInstallCommandAsync(parts.Length >= 2 ? parts[1] : null).ConfigureAwait(false);
+                break;
+
+            case "/login":
+                await HandleLoginCommandAsync(parts.Length >= 2 ? parts[1] : null).ConfigureAwait(false);
                 break;
 
             case "/models":
@@ -1070,7 +1085,9 @@ public sealed class Repl
               /help                    show this help
               /greeting                show a welcome message
               /lanes                   list lanes (* = current)
-              /lane <name>             switch the current lane
+              /lane <name>             switch the current lane (offers to install missing CLIs)
+              /install [cli]           list or install subscription CLIs (claude, codex, gemini-cli, grok-build)
+              /login <cli>             start sign-in for an installed subscription CLI
               /models                  probe providers and list available models
               /keys                    show which provider keys are set (names only)
               /key <provider> [value]  save an API key to the vault (omit the value to type it hidden; brave = web search)
@@ -1116,6 +1133,146 @@ public sealed class Repl
             foreach (var command in custom)
                 Console.WriteLine($"  /{command.Name,-23} {command.Description} ({SwarmCore.Coding.Extensions.ExtensionFiles.Label(command.Source)})");
         }
+    }
+
+    private async Task<bool> TryInstallMissingCliLaneAsync(string laneName)
+    {
+        if (!CodingLaneDiscovery.TryResolveSubscriptionCli(laneName, out var descriptor))
+        {
+            Console.WriteLine($"Unknown lane '{laneName}'. Use /lanes to list lanes.");
+            return false;
+        }
+        var installer = Services?.GetService(typeof(SwarmCode.Hosting.SubscriptionCliInstaller)) as SwarmCode.Hosting.SubscriptionCliInstaller;
+        if (installer is null)
+        {
+            Console.WriteLine($"{descriptor.DisplayName} is not installed. Run `npm install -g {descriptor.NpmPackage}` or `swarmcode --install-cli {descriptor.NativeLaneName}`.");
+            return false;
+        }
+        if (CodingLaneDiscovery.IsCliInstalled(descriptor.ProviderName))
+        {
+            Console.WriteLine($"Lane '{laneName}' is not in the current lane configuration. Use /lanes to list lanes.");
+            return false;
+        }
+        if (Console.IsInputRedirected)
+        {
+            Console.WriteLine($"{descriptor.DisplayName} ({descriptor.NpmPackage}) is not installed. Run `/install {descriptor.NativeLaneName}` or `swarmcode --install-cli {descriptor.NativeLaneName}`.");
+            return false;
+        }
+        Console.Write($"{descriptor.DisplayName} ({descriptor.NpmPackage}) is not installed yet. Install it now? [Y/n] ");
+        var answer = Console.ReadLine()?.Trim();
+        if (!string.IsNullOrEmpty(answer)
+            && !answer.Equals("y", StringComparison.OrdinalIgnoreCase)
+            && !answer.Equals("yes", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("Skipped install.");
+            return false;
+        }
+        return await RunCliInstallAsync(installer, descriptor.ProviderName).ConfigureAwait(false);
+    }
+
+    private async Task HandleInstallCommandAsync(string? target)
+    {
+        var installer = Services?.GetService(typeof(SwarmCode.Hosting.SubscriptionCliInstaller)) as SwarmCode.Hosting.SubscriptionCliInstaller;
+        if (installer is null)
+        {
+            Console.WriteLine("CLI installation is unavailable in this host.");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            using var cts = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; cts.Cancel(); };
+            Console.CancelKeyPress += cancel;
+            try
+            {
+                var entries = await installer.GetStatusesAsync(cts.Token).ConfigureAwait(false);
+                foreach (var entry in entries)
+                {
+                    var state = entry.Status.Stage switch
+                    {
+                        SwarmCore.LlmRouting.Services.SubscriptionCliStage.Ready => "ready",
+                        SwarmCore.LlmRouting.Services.SubscriptionCliStage.NotAuthenticated => $"installed (sign in: /login {entry.Descriptor.NativeLaneName})",
+                        SwarmCore.LlmRouting.Services.SubscriptionCliStage.WrongArchitecture => "wrong architecture (reinstall)",
+                        SwarmCore.LlmRouting.Services.SubscriptionCliStage.DesktopAppDetected => "desktop app detected (install CLI)",
+                        SwarmCore.LlmRouting.Services.SubscriptionCliStage.ProbeUnavailable => "installed (probe busy)",
+                        _ => $"not installed (/install {entry.Descriptor.NativeLaneName})",
+                    };
+                    var ver = string.IsNullOrWhiteSpace(entry.Status.Version) ? "" : $"  {entry.Status.Version}";
+                    Console.WriteLine($"  {entry.Descriptor.NativeLaneName,-12} {entry.Descriptor.DisplayName,-16} {state}{ver}");
+                }
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { Console.WriteLine("Cancelled."); }
+            finally { Console.CancelKeyPress -= cancel; }
+            return;
+        }
+        if (!CodingLaneDiscovery.TryResolveSubscriptionCli(target, out var descriptor))
+        {
+            Console.WriteLine($"Unknown subscription CLI '{target}'. Use: claude, codex, gemini-cli, or grok-build.");
+            return;
+        }
+        await RunCliInstallAsync(installer, descriptor.ProviderName).ConfigureAwait(false);
+    }
+
+    private async Task HandleLoginCommandAsync(string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            Console.WriteLine("Usage: /login <claude|codex|gemini-cli|grok-build>");
+            return;
+        }
+        if (!CodingLaneDiscovery.TryResolveSubscriptionCli(target, out var descriptor))
+        {
+            Console.WriteLine($"Unknown subscription CLI '{target}'. Use: claude, codex, gemini-cli, or grok-build.");
+            return;
+        }
+        var installer = Services?.GetService(typeof(SwarmCode.Hosting.SubscriptionCliInstaller)) as SwarmCode.Hosting.SubscriptionCliInstaller;
+        if (installer is null)
+        {
+            Console.WriteLine($"Run `{descriptor.LoginCommandHint}` in a terminal to sign in.");
+            return;
+        }
+        if (!CodingLaneDiscovery.IsCliInstalled(descriptor.ProviderName))
+        {
+            Console.WriteLine($"{descriptor.DisplayName} is not installed yet. Run `/install {descriptor.NativeLaneName}` first.");
+            return;
+        }
+        var started = await installer.StartLoginAsync(descriptor.ProviderName).ConfigureAwait(false);
+        Console.WriteLine(started
+            ? $"Started sign-in for {descriptor.DisplayName}. Complete sign-in in your browser/terminal (or run `{descriptor.LoginCommandHint}` directly), then check with `/install`."
+            : $"Could not start sign-in automatically. Run `{descriptor.LoginCommandHint}` in a terminal.");
+    }
+
+    private static async Task<bool> RunCliInstallAsync(SwarmCode.Hosting.SubscriptionCliInstaller installer, string target)
+    {
+        using var cts = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; cts.Cancel(); };
+        Console.CancelKeyPress += cancel;
+        try
+        {
+            var progress = new Progress<string>(line =>
+            {
+                if (!string.IsNullOrWhiteSpace(line)) Console.WriteLine($"  {line}");
+            });
+            var outcome = await installer.EnsureInstalledAsync(target, progress, cts.Token).ConfigureAwait(false);
+            if (!outcome.Succeeded)
+            {
+                Console.WriteLine($"Could not install {outcome.Descriptor.DisplayName}: {outcome.ErrorSummary}");
+                return false;
+            }
+            var ver = string.IsNullOrWhiteSpace(outcome.Status.Version) ? "" : $" ({outcome.Status.Version})";
+            Console.WriteLine(outcome.AlreadyInstalled
+                ? $"{outcome.Descriptor.DisplayName} is already installed{ver}."
+                : $"Installed {outcome.Descriptor.DisplayName}{ver}.");
+            if (outcome.NeedsLogin)
+                Console.WriteLine($"Sign in with `/login {outcome.Descriptor.NativeLaneName}` or `{outcome.Descriptor.LoginCommandHint}` before sending prompts on {outcome.Descriptor.NativeLaneName}.");
+            return true;
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            Console.WriteLine("Install cancelled.");
+            return false;
+        }
+        finally { Console.CancelKeyPress -= cancel; }
     }
 
     private static string NewConversationId() => Guid.NewGuid().ToString("N");

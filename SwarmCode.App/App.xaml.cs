@@ -14,7 +14,7 @@ public partial class App : Application
     {
         var window = new Window(new MainPage())
         {
-            Title = DesktopHost.ApplicationTitle,
+            Title = DesktopHost.MainWindowTitle,
             MinimumWidth = MainWindowMinimumWidth,
             MinimumHeight = MainWindowMinimumHeight,
         };

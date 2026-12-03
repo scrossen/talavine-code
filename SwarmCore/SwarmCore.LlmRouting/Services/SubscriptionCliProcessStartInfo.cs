@@ -20,6 +20,21 @@ internal static class SubscriptionCliProcessStartInfo
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         ArgumentNullException.ThrowIfNull(arguments);
 
+        // Bare CLI names (e.g. "gemini" from model-catalog help discovery) fail
+        // CreateProcess with Win32Exception (2) on Windows when the CLI is an npm
+        // .cmd/.bat shim because UseShellExecute=false only searches .exe. Resolve
+        // bare names via SubscriptionCliDiscovery so .cmd shims route through
+        // WindowsBatchLaunch below. Frozen admitted launches carry a snapshot and
+        // keep their exact pre-resolved executable path.
+        if (OperatingSystem.IsWindows()
+            && childEnvironmentSnapshot is null
+            && !Path.IsPathRooted(fileName)
+            && fileName.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0
+            && string.IsNullOrEmpty(Path.GetExtension(fileName)))
+        {
+            fileName = SubscriptionCliDiscovery.FindExecutableCandidates(fileName).FirstOrDefault() ?? fileName;
+        }
+
         // Codex resolves its codex-code-mode-host companion beside its launch
         // path, so a convenient ~/.local/bin/codex symlink must be traded for
         // the versioned runtime binary it points at before launch.

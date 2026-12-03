@@ -4,7 +4,11 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using SwarmCore.Abstractions.Context;
 using SwarmCore.Agent.ToolUseEngine;
+using SwarmCore.Coding;
+using SwarmCore.Coding.Context;
 
 namespace SwarmCode.Hosting;
 
@@ -184,14 +188,18 @@ public sealed class FileWorkingContextCheckpointStore : IWorkingContextCheckpoin
 }
 
 /// <summary>
-/// Source validation for a coding workspace. SwarmCode injects no account-scoped context
-/// packs, so a checkpoint is valid when its authority (the request digest and steering
-/// revision) still matches; the manager has already checked identity, schema, retention, and
-/// the durable transcript digest before asking.
+/// Source validation for a coding workspace. Account-scoped context packs and observed
+/// mission states cannot be revalidated in a coding workspace and are rejected; coding
+/// workspace context packs (<c>coding-turn</c>) are revalidated against live disk existence
+/// and SHA-256 hashes via <see cref="CodingContextSourceRevalidationService"/>.
 /// </summary>
-public sealed class CodingWorkingContextSourceValidator(ILogger<CodingWorkingContextSourceValidator>? logger = null) : IWorkingContextSourceValidator
+public sealed class CodingWorkingContextSourceValidator(
+    IOptions<CodingOptions>? codingOptions = null,
+    ILogger<CodingWorkingContextSourceValidator>? logger = null) : IWorkingContextSourceValidator
 {
     private readonly ILogger _logger = logger ?? NullLogger<CodingWorkingContextSourceValidator>.Instance;
+    private readonly long _maxFileBytes = codingOptions?.Value.ContextEngine.MaxMarkdownFileBytes
+        ?? new CodingContextEngineOptions().MaxMarkdownFileBytes;
 
     /// <summary>
     /// First turn without a checkpoint: the durable transcript IS the provenance in a coding workspace
@@ -202,17 +210,75 @@ public sealed class CodingWorkingContextSourceValidator(ILogger<CodingWorkingCon
         IReadOnlyList<SwarmCore.Abstractions.LlmRouting.ChatMessage> transcript, CancellationToken ct = default)
         => Task.FromResult(new WorkingContextLegacyResult(transcript, [], SourceProofComplete: true));
 
-    public Task<WorkingContextValidationResult> ValidateAsync(WorkingContextCheckpoint checkpoint, WorkingContextAuthority currentAuthority, CancellationToken ct = default)
+    public async Task<WorkingContextValidationResult> ValidateAsync(WorkingContextCheckpoint checkpoint, WorkingContextAuthority currentAuthority, CancellationToken ct = default)
     {
-        string? reason = null;
-        if (!checkpoint.SourceProofComplete) reason = "checkpoint-source-proof-incomplete";
-        else if (checkpoint.Authority.Digest != currentAuthority.Digest || checkpoint.Authority.SteeringRevision != currentAuthority.SteeringRevision) reason = "checkpoint-authority-changed";
-        else if (checkpoint.SourcePacks.Count > 0 || checkpoint.ObservedStates.Count > 0) reason = "checkpoint-source-revalidation-unavailable";
-        if (reason is not null)
+        if (!checkpoint.SourceProofComplete)
+            return Reject(checkpoint, "checkpoint-source-proof-incomplete");
+        if (checkpoint.Authority.Digest != currentAuthority.Digest || checkpoint.Authority.SteeringRevision != currentAuthority.SteeringRevision)
+            return Reject(checkpoint, "checkpoint-authority-changed");
+        if (checkpoint.ObservedStates.Count > 0)
+            return Reject(checkpoint, "checkpoint-source-revalidation-unavailable");
+
+        if (checkpoint.SourcePacks.Count > 0)
         {
-            _logger.LogDebug("Working-context checkpoint for {Conversation} not accepted: {Reason}.", checkpoint.Identity.ConversationId, reason);
-            return Task.FromResult(new WorkingContextValidationResult(false, reason));
+            var revalidator = new CodingContextSourceRevalidationService(_maxFileBytes);
+            var hasInvalidatedPack = false;
+            var invalidatedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var pack in checkpoint.SourcePacks)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!IsCodingWorkspacePack(pack))
+                    return Reject(checkpoint, "checkpoint-source-revalidation-unavailable");
+                if (pack.HasBlockingAuditFailure)
+                    return Reject(checkpoint, "checkpoint-source-audit-missing");
+
+                var validated = await revalidator.RevalidateAsync(pack, ct).ConfigureAwait(false);
+                if (!string.Equals(validated.Coverage.SourceValidation, "validated", StringComparison.Ordinal)
+                    || validated.Sources.Count != pack.Sources.Count)
+                {
+                    hasInvalidatedPack = true;
+                    var validIds = validated.Sources
+                        .Select(static s => s.Id)
+                        .ToHashSet(StringComparer.Ordinal);
+                    foreach (var source in pack.Sources)
+                    {
+                        if (validIds.Contains(source.Id))
+                            continue;
+                        var identifier = !string.IsNullOrWhiteSpace(source.RecordId)
+                            ? source.RecordId
+                            : !string.IsNullOrWhiteSpace(source.Title)
+                                ? source.Title
+                                : source.Id;
+                        if (!string.IsNullOrWhiteSpace(identifier))
+                            invalidatedSet.Add(identifier);
+                    }
+                }
+            }
+
+            if (hasInvalidatedPack)
+            {
+                var invalidated = invalidatedSet
+                    .OrderBy(static s => s, StringComparer.Ordinal)
+                    .ToArray();
+                return Reject(checkpoint, "checkpoint-source-changed-or-unavailable", allowTurnOnlyCompaction: true, invalidatedSources: invalidated);
+            }
         }
-        return Task.FromResult(new WorkingContextValidationResult(true));
+
+        return new WorkingContextValidationResult(true);
+    }
+
+    private static bool IsCodingWorkspacePack(ContextPack pack)
+        => string.Equals(pack.Purpose, "coding-turn", StringComparison.OrdinalIgnoreCase)
+           && pack.Sources.All(s => s.Kind is "markdown" or "skill" or "chat" or "workspace-file");
+
+    private WorkingContextValidationResult Reject(
+        WorkingContextCheckpoint checkpoint,
+        string reason,
+        bool allowTurnOnlyCompaction = false,
+        IReadOnlyList<string>? invalidatedSources = null)
+    {
+        _logger.LogDebug("Working-context checkpoint for {Conversation} not accepted: {Reason}.", checkpoint.Identity.ConversationId, reason);
+        return new WorkingContextValidationResult(false, reason, allowTurnOnlyCompaction, invalidatedSources);
     }
 }

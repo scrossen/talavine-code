@@ -44,6 +44,9 @@ public static class LlmProviderLocalityPolicy
         "codexsubscription",
         "geminicli",
         "geminisubscription",
+        "grokcli",
+        "groksubscription",
+        "grokbuild",
         "remotepeer",
     };
 

@@ -33,7 +33,7 @@ public sealed class ModelSelectionCatalog : IAsyncDisposable
     /// <summary>
     /// Selects the first healthy, authenticated non-native lane for read-only inspection/recovery turns,
     /// preferring the tool-loop sibling of <paramref name="preferredLaneName"/> (e.g. codex -&gt; codex-tools,
-    /// gemini-cli -&gt; gemini-tools, claude -&gt; claude-tools) before other non-native lanes.
+    /// gemini-cli -&gt; gemini-tools, grok-build -&gt; grok-tools, claude -&gt; claude-tools) before other non-native lanes.
     /// </summary>
     public async Task<CodingLane?> FindHealthyNonNativeLaneAsync(string? preferredLaneName, CancellationToken ct = default)
     {
@@ -48,6 +48,7 @@ public sealed class ModelSelectionCatalog : IAsyncDisposable
         {
             "codex" => "codex-tools",
             "gemini-cli" => "gemini-tools",
+            "grok-build" => "grok-tools",
             "claude" => "claude-tools",
             var name => name,
         };

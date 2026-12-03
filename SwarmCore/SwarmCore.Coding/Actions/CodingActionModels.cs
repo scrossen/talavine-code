@@ -1,0 +1,328 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace SwarmCore.Coding.Actions;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CodingActionScope
+{
+    Global,
+    Project,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CodingActionKind
+{
+    Commands,
+    CSharp,
+    BuiltIn,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CodingActionPlacementSurface
+{
+    Sidebar,
+    AfterResult,
+    Rail,
+    Slash,
+    Agent,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CodingActionCondition
+{
+    Always,
+    HasChanges,
+    HasWorktree,
+    AfterFailedBuild,
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CodingActionRunStatus
+{
+    Running,
+    Succeeded,
+    Failed,
+    Canceled,
+    BackgroundRunning,
+    NeedsInput,
+    NeedsApproval,
+}
+
+/// <summary>Where an action appears in the UI and under what session condition.</summary>
+public sealed record CodingActionPlacement(
+    CodingActionPlacementSurface Surface,
+    CodingActionCondition When = CodingActionCondition.Always,
+    int Order = 0);
+
+/// <summary>A typed runtime input for an action. Required parameters without defaults prompt only on click.</summary>
+public sealed record CodingActionParameter(
+    string Name,
+    string? Description = null,
+    string Type = "string",
+    bool Required = false,
+    string? DefaultValue = null,
+    IReadOnlyList<string>? Choices = null);
+
+/// <summary>One deterministic shell/process step in a command-pipeline action.</summary>
+public sealed record CodingActionCommandStep(
+    string Executable,
+    IReadOnlyList<string>? Arguments = null,
+    string? Name = null,
+    string? WorkingDirectory = null,
+    bool Background = false,
+    bool ContinueOnError = false,
+    int? TimeoutSeconds = null,
+    IReadOnlyDictionary<string, string>? Environment = null);
+
+/// <summary>
+/// Optional model override for micro-LLM calls inside an action (<c>ctx.AskAiAsync</c>).
+/// When left null, the host uses the current session's selected model (or the default model outside a session).
+/// </summary>
+public sealed record CodingActionLlmOptions(
+    string? Lane = null,
+    string? Provider = null,
+    string? Model = null,
+    int MaxTokens = 1024);
+
+/// <summary>A user-authored, project-shared, or default-installed Talavine Code Action.</summary>
+public sealed record CodingActionDefinition
+{
+    public const string BuildRunTestActionId = "build-run-test";
+    public const string ProjectCommandsBuiltInHandler = "project-commands";
+
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public string Description { get; init; } = "";
+    public CodingActionScope Scope { get; init; } = CodingActionScope.Project;
+    public CodingActionKind Kind { get; init; } = CodingActionKind.Commands;
+    public string? BuiltInHandler { get; init; }
+    public IReadOnlyList<CodingActionCommandStep>? Steps { get; init; }
+    public string? Script { get; init; }
+    public IReadOnlyList<CodingActionParameter> Parameters { get; init; } = [];
+    public IReadOnlyList<CodingActionPlacement> Placements { get; init; } = [];
+    public IReadOnlyList<string> SecretRefs { get; init; } = [];
+    public CodingActionLlmOptions? Llm { get; init; }
+    public bool AgentCallable { get; init; }
+    public int TimeoutSeconds { get; init; } = 300;
+    public string? Icon { get; init; }
+    public long Revision { get; init; } = 1;
+    public DateTimeOffset CreatedUtc { get; init; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedUtc { get; init; } = DateTimeOffset.UtcNow;
+
+    [JsonIgnore] public string? SourcePath { get; init; }
+    [JsonIgnore] public bool IsDefaultInstalled { get; init; }
+
+    /// <summary>Stable SHA-256 fingerprint of executable content for repository approval checks.</summary>
+    public string ComputeContentSha256()
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            Id,
+            Kind,
+            BuiltInHandler,
+            Steps,
+            Script,
+            SecretRefs,
+            Llm,
+            TimeoutSeconds,
+        }, CodingActionJson.Options);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
+    }
+
+    public bool HasPlacement(CodingActionPlacementSurface surface)
+        => Placements.Any(p => p.Surface == surface);
+}
+
+/// <summary>Personal UI placement override stored in user profile data so pinning a shared project action does not dirty Git.</summary>
+public sealed record CodingActionPlacementOverride(
+    string ActionId,
+    CodingActionScope Scope,
+    string? RepositoryKey,
+    IReadOnlyList<CodingActionPlacement> Placements,
+    bool Hidden = false,
+    DateTimeOffset UpdatedUtc = default);
+
+/// <summary>A resolved action ready for UI rendering, slash dispatch, or execution.</summary>
+public sealed record CodingActionResolved(
+    CodingActionDefinition Definition,
+    IReadOnlyList<CodingActionPlacement> EffectivePlacements,
+    bool HasPersonalPlacementOverride,
+    bool Hidden,
+    bool NeedsRepoApproval,
+    string ContentSha256)
+{
+    public string Id => Definition.Id;
+    public string Name => Definition.Name;
+    public string Description => Definition.Description;
+    public CodingActionScope Scope => Definition.Scope;
+    public CodingActionKind Kind => Definition.Kind;
+    public bool IsDefaultInstalled => Definition.IsDefaultInstalled;
+
+    public CodingActionPlacement? FindPlacement(CodingActionPlacementSurface surface)
+        => Hidden ? null : EffectivePlacements.FirstOrDefault(p => p.Surface == surface);
+
+    public bool MatchesSurface(CodingActionPlacementSurface surface, CodingActionSurfaceContext context)
+    {
+        if (Hidden) return false;
+        var placement = FindPlacement(surface);
+        if (placement is null) return false;
+        return placement.When switch
+        {
+            CodingActionCondition.Always => true,
+            CodingActionCondition.HasChanges => context.HasChanges,
+            CodingActionCondition.HasWorktree => context.HasWorktree,
+            CodingActionCondition.AfterFailedBuild => context.AfterFailedBuild,
+            _ => true,
+        };
+    }
+
+    public bool SupportsSlash =>
+        !Hidden && (EffectivePlacements.Any(p => p.Surface == CodingActionPlacementSurface.Slash)
+            || Definition.Kind != CodingActionKind.BuiltIn);
+}
+
+/// <summary>Live session facts used to evaluate conditional placements like <see cref="CodingActionCondition.HasChanges"/>.</summary>
+public sealed record CodingActionSurfaceContext(
+    bool HasChanges = false,
+    bool HasWorktree = false,
+    bool AfterFailedBuild = false);
+
+public sealed record CodingActionRunRequest
+{
+    public required string ActionId { get; init; }
+    public CodingActionScope? Scope { get; init; }
+    public string? RepositoryRoot { get; init; }
+    public string? WorkingRoot { get; init; }
+    public string? SessionId { get; init; }
+    public string? SessionLane { get; init; }
+    public string? SessionModel { get; init; }
+    public IReadOnlyDictionary<string, string>? Arguments { get; init; }
+    public bool DryRun { get; init; }
+    public bool BypassRepoApproval { get; init; }
+}
+
+public sealed record CodingActionRunProgress
+{
+    public required string RunId { get; init; }
+    public required string ActionId { get; init; }
+    public required string ActionName { get; init; }
+    public CodingActionScope Scope { get; init; }
+    public CodingActionKind Kind { get; init; }
+    public string? SessionId { get; init; }
+    public string? RepositoryRoot { get; init; }
+    public CodingActionRunStatus Status { get; init; }
+    public string? StepLabel { get; init; }
+    public string Output { get; init; } = "";
+    public string? Summary { get; init; }
+    public string? Error { get; init; }
+    public string? BackgroundShellId { get; init; }
+    public int LlmCalls { get; init; }
+    public DateTimeOffset StartedUtc { get; init; }
+    public DateTimeOffset? EndedUtc { get; init; }
+    public IReadOnlyList<CodingActionParameter>? MissingParameters { get; init; }
+    public string? ApprovalSha256 { get; init; }
+
+    public bool IsActive => Status is CodingActionRunStatus.Running or CodingActionRunStatus.BackgroundRunning;
+    public TimeSpan Elapsed => (EndedUtc ?? DateTimeOffset.UtcNow) - StartedUtc;
+}
+
+public sealed record CodingActionRunResult(
+    string RunId,
+    string ActionId,
+    string ActionName,
+    CodingActionScope Scope,
+    CodingActionRunStatus Status,
+    string Output,
+    string? Summary,
+    string? Error,
+    string? BackgroundShellId,
+    int LlmCalls,
+    TimeSpan Duration,
+    IReadOnlyList<CodingActionParameter>? MissingParameters = null,
+    string? ApprovalSha256 = null)
+{
+    public bool Succeeded => Status is CodingActionRunStatus.Succeeded or CodingActionRunStatus.BackgroundRunning;
+}
+
+public sealed record CodingActionLlmRequest(
+    string Prompt,
+    string? Input,
+    string? SessionLane,
+    string? SessionModel,
+    CodingActionLlmOptions? ActionOverride,
+    int MaxTokens);
+
+public static partial class CodingActionIds
+{
+    private const int MaxLength = 64;
+
+    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,63}$", RegexOptions.Compiled)]
+    private static partial Regex ValidIdPattern();
+
+    public static string? Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var sb = new StringBuilder(raw.Length);
+        var prevDash = false;
+        foreach (var ch in raw.Trim().ToLowerInvariant())
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+            {
+                sb.Append(ch);
+                prevDash = false;
+            }
+            else if (ch is '-' or '_' or ' ' or '/' or '.')
+            {
+                if (sb.Length > 0 && !prevDash)
+                {
+                    sb.Append(ch == '_' ? '_' : '-');
+                    prevDash = true;
+                }
+            }
+        }
+        var result = sb.ToString().Trim('-', '_');
+        if (result.Length == 0) return null;
+        if (result.Length > MaxLength) result = result[..MaxLength].TrimEnd('-', '_');
+        return ValidIdPattern().IsMatch(result) ? result : null;
+    }
+
+    public static bool IsValid(string? id)
+        => !string.IsNullOrWhiteSpace(id) && ValidIdPattern().IsMatch(id);
+
+    /// <summary>Default-installed Build / Run / Test action. Can be repinned, hidden, or replaced by the user.</summary>
+    public static CodingActionDefinition CreateDefaultBuildRunTest() => new()
+    {
+        Id = CodingActionDefinition.BuildRunTestActionId,
+        Name = "Build / Run / Test",
+        Description = "Discover, build, run, or test this project in the current checkout.",
+        Scope = CodingActionScope.Global,
+        Kind = CodingActionKind.BuiltIn,
+        BuiltInHandler = CodingActionDefinition.ProjectCommandsBuiltInHandler,
+        Placements =
+        [
+            new(CodingActionPlacementSurface.AfterResult, CodingActionCondition.HasChanges, Order: 0),
+            new(CodingActionPlacementSurface.Rail, CodingActionCondition.Always, Order: 10),
+            new(CodingActionPlacementSurface.Slash, CodingActionCondition.Always, Order: 0),
+        ],
+        AgentCallable = false,
+        TimeoutSeconds = 300,
+        Icon = "▷",
+        Revision = 1,
+        CreatedUtc = DateTimeOffset.UnixEpoch,
+        UpdatedUtc = DateTimeOffset.UnixEpoch,
+        IsDefaultInstalled = true,
+    };
+}
+
+public static class CodingActionJson
+{
+    public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+}

@@ -11,6 +11,56 @@ public partial class BackgroundShellStrip
     [Parameter] public int AttachmentGeneration { get; set; }
     [Parameter] public int CheckoutRevision { get; set; }
     [Parameter] public Func<bool>? IsCurrent { get; set; }
+    [Parameter] public bool HideEntryWhenClosed { get; set; }
+    [Parameter] public EventCallback StateChanged { get; set; }
+
+    public bool IsCommandOpen => _open;
+    public bool IsProjectOpen => _projectOpen;
+    public bool IsTerminalOpen => _terminalOpen;
+    public int RunCount => _runs.Count;
+    public int RunningCount => _runs.Count(run => run.IsRunning);
+    private bool HasVisibleContent => _open || _projectOpen || _terminalOpen || _runs.Count > 0;
+
+    public void ToggleCommandFromHost()
+    {
+        if (_scope is not { } scope) return;
+        TogglePanel(scope);
+        StateHasChanged();
+    }
+
+    public void ToggleProjectCommandsFromHost()
+    {
+        if (_scope is not { } scope) return;
+        ToggleProjectCommands(scope);
+        StateHasChanged();
+    }
+
+    public void OpenProjectCommandsFromHost()
+    {
+        if (_scope is not { } scope) return;
+        if (!_projectOpen) ToggleProjectCommands(scope);
+        StateHasChanged();
+    }
+
+    public void ToggleTerminalFromHost()
+    {
+        if (_scope is not { } scope) return;
+        ToggleTerminal(scope);
+        StateHasChanged();
+    }
+
+    private void NotifyStateChanged()
+    {
+        if (StateChanged.HasDelegate) _ = StateChanged.InvokeAsync();
+    }
+
+    private void CollapsePanes(CommandScope scope)
+    {
+        if (!CanUse(scope)) return;
+        _open = _projectOpen = _terminalOpen = false;
+        SetSelected(scope, null);
+        NotifyStateChanged();
+    }
 
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMilliseconds(200);
     private CommandScope? _scope;
@@ -82,6 +132,7 @@ public partial class BackgroundShellStrip
         _open = !_open;
         SetSelected(scope, _open ? _runs.FirstOrDefault()?.Id : null);
         if (_open) CheckBinding(scope);
+        NotifyStateChanged();
     }
 
     private void SelectRun(CommandScope scope, string id)
@@ -94,6 +145,7 @@ public partial class BackgroundShellStrip
         SetSelected(scope, id);
         if (!wasOpen) CheckBinding(scope);
         QueueRefresh(scope);
+        NotifyStateChanged();
     }
 
     private static bool TerminalAvailable(CommandScope scope) => scope.Control is ITaskTerminalControl
@@ -106,6 +158,7 @@ public partial class BackgroundShellStrip
         _open = false;
         _projectOpen = false;
         SetSelected(scope, null);
+        NotifyStateChanged();
     }
 
     private void ToggleProjectCommands(CommandScope scope)
@@ -115,6 +168,7 @@ public partial class BackgroundShellStrip
         _projectOpen = !_projectOpen;
         _terminalOpen = _open = false;
         SetSelected(scope, null);
+        NotifyStateChanged();
     }
 
     private bool ProjectPaneIsCurrent(CommandScope scope, int checkoutRevision) =>
@@ -299,6 +353,7 @@ public partial class BackgroundShellStrip
         }
         if (listRevision == _listRevision)
         {
+            var previousRunCount = _runs.Count;
             _loadingRuns = false;
             if (snapshot.runs is { } runs) _runs = runs;
             if (_open && (scope.SelectedId is null || !_runs.Any(run => run.Id == scope.SelectedId)))
@@ -311,6 +366,7 @@ public partial class BackgroundShellStrip
                 _output = snapshot.output;
                 _outputUnavailable = snapshot.outputUnavailable;
             }
+            if (_runs.Count != previousRunCount) NotifyStateChanged();
         }
         StateHasChanged();
     }

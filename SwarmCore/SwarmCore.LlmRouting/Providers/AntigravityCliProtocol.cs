@@ -15,6 +15,27 @@ public static class AntigravityCliProtocol
     public const string CommandName = "agy";
 
     /// <summary>
+    /// Conservative UTF-8 byte ceiling for a single user prompt sent over
+    /// <c>agy --input-format stream-json</c>. Empirically <c>agy</c> silently
+    /// truncates single user messages past ~191 KB (cutting off trailing tool
+    /// definitions and reply instructions in multi-turn tool-use runs). Failing
+    /// fast with a context-overflow error lets <c>ToolUseAgentEngine</c> compact
+    /// the transcript and continue on the same lane cleanly.
+    /// </summary>
+    public const int MaxSinglePromptBytes = 180_000;
+
+    /// <summary>
+    /// Effective tool-use context window (in tokens) reported to <c>ToolUseAgentEngine</c>
+    /// when <c>GeminiCli</c> executes via <c>agy</c>. With the engine's 3-chars/token
+    /// estimate and default reserves (<c>TriggerFraction = 0.85</c>, <c>MaximumReserveFraction = 0.25</c>),
+    /// 66,000 tokens triggers proactive compaction around ~119 KB of raw prompt text
+    /// and hard-caps around ~139 KB — staying safely below <see cref="MaxSinglePromptBytes"/>
+    /// even after worst-case JSON-escaping and protocol wrapping while avoiding premature
+    /// compaction churn on multi-file inspection turns.
+    /// </summary>
+    public const int MaxSinglePromptContextWindowTokens = 66_000;
+
+    /// <summary>
     /// Inline session-only settings passed in non-native print/tool-use mode so
     /// <c>agy</c> acts as a pure LLM completion when SwarmCore owns tool execution.
     /// </summary>
@@ -23,7 +44,8 @@ public static class AntigravityCliProtocol
     public static bool IsAntigravityExecutable(string? executablePath)
     {
         if (string.IsNullOrWhiteSpace(executablePath)) return false;
-        var fileName = Path.GetFileNameWithoutExtension(executablePath.Trim().Trim('"'));
+        var normalized = executablePath.Trim().Trim('"').Replace('\\', '/');
+        var fileName = Path.GetFileNameWithoutExtension(normalized);
         return fileName.Equals(CommandName, StringComparison.OrdinalIgnoreCase);
     }
 

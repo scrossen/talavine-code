@@ -39,7 +39,8 @@ public sealed class CodingHarnessExperimentDomain(
             switch (evt)
             {
                 case TurnUsageReported usage:
-                    exactRoute &= usage.Provider == trial.Provider && usage.Model == trial.Model;
+                    exactRoute &= usage.Provider == trial.Provider
+                        && (usage.Model == trial.Model || usage.Model == "configured:" + trial.Model);
                     if (usage.InputTokens < 0 || usage.OutputTokens < 0) throw new InvalidDataException("Negative usage receipt.");
                     tokens = checked((tokens ?? 0) + usage.InputTokens + usage.OutputTokens);
                     break;

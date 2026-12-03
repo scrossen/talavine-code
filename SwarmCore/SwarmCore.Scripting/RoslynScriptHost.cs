@@ -82,6 +82,13 @@ public sealed class RoslynScriptHost
         return script is not null ? (true, null) : (false, errors);
     }
 
+    /// <summary>Compile-check and return the real typed Roslyn <see cref="CSharpCompilation"/> for semantic safety analysis.</summary>
+    public (CSharpCompilation? Compilation, string? Errors) CompileForAnalysis(string code)
+    {
+        var (script, errors) = GetOrCompile(code);
+        return (script?.Compilation, errors);
+    }
+
     /// <summary>Compile and run the script against <paramref name="globals"/>, bounded by <paramref name="timeout"/>.</summary>
     public async Task<RoslynScriptResult> RunAsync(string code, object globals, TimeSpan timeout, CancellationToken ct = default)
     {

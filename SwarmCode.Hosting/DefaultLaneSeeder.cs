@@ -8,9 +8,9 @@ namespace SwarmCode.Hosting;
 
 /// <summary>
 /// Seeds <see cref="CodingLaneOptions.Lanes"/> from what is actually available when the
-/// configuration defines none: Claude Code, Codex and Gemini CLI as native agent lanes when their CLIs are
+/// configuration defines none: Claude Code, Codex, Gemini CLI and Grok Build CLI as native agent lanes when their CLIs are
 /// installed (each builds the way its own CLI does, in the repository, with its own tools), one
-/// lane per BYOK provider that has a key, and finally the two CLIs through SwarmCore's own
+/// lane per BYOK provider that has a key, and finally the installed CLIs through SwarmCore's own
 /// tool loop as the last fallbacks. Model ids come from the provider packs /
 /// <see cref="LlmProvidersOptions"/> defaults, never hard-coded here.
 /// </summary>
@@ -56,6 +56,10 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
         // (CodingLaneDiscovery is the host-neutral part Talavine's lane source shares).
         var lanes = new List<CodingLane>(CodingLaneDiscovery.NativeLanes(_cliInstalled));
 
+        var nativeGroups = new HashSet<string>(
+            lanes.Select(l => l.SelectionGroup).Where(g => !string.IsNullOrWhiteSpace(g))!,
+            StringComparer.OrdinalIgnoreCase);
+
         var priority = 10;
         foreach (var (lane, provider) in ByokProviders)
         {
@@ -66,10 +70,12 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
 
             var model = DefaultModel(provider);
             if (string.IsNullOrWhiteSpace(model)) continue;
+            var selectionGroup = nativeGroups.Contains(provider) ? $"{provider} API" : provider;
             lanes.Add(new CodingLane(lane, provider, model)
             {
                 ModelLocation = CodingModelLocations.ReviewedEndpoint(provider, Endpoint(provider)),
                 Description = $"{provider} API (BYOK)",
+                SelectionGroup = selectionGroup,
                 Priority = priority++,
                 ReducedRefusal = LocalModelBehaviors.Classify(model).ReducedRefusal,
             });
@@ -84,6 +90,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
             {
                 ModelLocation = CodingModelLocations.ReviewedEndpoint("Venice", _providers.Venice.Endpoint),
                 Description = "Venice API (BYOK), tried first when another model declines a request",
+                SelectionGroup = "Venice",
                 Priority = priority++,
                 PreferOnDecline = true,
                 ReducedRefusal = true,
@@ -92,6 +99,7 @@ public sealed class DefaultLaneSeeder : IPostConfigureOptions<CodingLaneOptions>
 
         lanes.AddRange(CodingLaneDiscovery.ToolLoopFallbackLanes(_cliInstalled));
         options.Lanes = lanes;
+        options.AutoSeeded = true;
     }
 
     /// <summary>Name of the seeded Venice lane that takes over after another model declines.</summary>

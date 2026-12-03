@@ -24,7 +24,11 @@ public static class SubscriptionQuotaDefaults
     public static readonly SubscriptionQuotaConfig GeminiCli = new(
         SubscriptionCliCatalog.GeminiCliProvider, TimeSpan.FromHours(24), MessageCap: 1500);
 
+    /// <summary>Grok Build CLI: 5-hour rolling window, 500 messages.</summary>
+    public static readonly SubscriptionQuotaConfig GrokCli = new(
+        SubscriptionCliCatalog.GrokCliProvider, TimeSpan.FromHours(5), MessageCap: 500);
+
     /// <summary>All default configs, for tracker constructors to register.</summary>
     public static IReadOnlyList<SubscriptionQuotaConfig> All { get; } =
-        [ClaudeCode, CodexCli, GeminiCli];
+        [ClaudeCode, CodexCli, GeminiCli, GrokCli];
 }

@@ -162,7 +162,7 @@ public sealed class TurnAssistanceTests
         var events = await Drain(Build(seen, trace, failReview: true).RunAsync(Request()));
         Assert.Equal(["opinion:reviewer", "work", "review"], trace);
         Assert.Empty(events.OfType<TurnCompleted>());
-        Assert.Contains(events.OfType<TurnErrored>(), e => e.Message.Contains("independent review did not finish"));
+        Assert.Contains(events.OfType<TurnErrored>(), e => e.Message.Contains("independent review did not finish") && e.Message.Contains("offline"));
     }
 
     [Fact]
@@ -182,5 +182,103 @@ public sealed class TurnAssistanceTests
         var seen = new List<AgentTurnRequest>(); var trace = new List<string>();
         var events = await Drain(Build(seen, trace).RunAsync(Request() with { Assistance = new() }));
         Assert.Equal(["work"], trace); Assert.Single(seen); Assert.Single(events.OfType<TurnCompleted>());
+    }
+
+    [Fact]
+    public async Task Assisted_turn_emits_distinct_progress_phases_and_forwards_review_progress()
+    {
+        var seen = new List<AgentTurnRequest>(); var trace = new List<string>();
+        var events = await Drain(Build(seen, trace).RunAsync(Request()));
+        var progress = events.OfType<CodingTurnProgress>().ToList();
+        Assert.Contains(progress, p => p.Phase.StartsWith("Getting opinion from ", StringComparison.Ordinal));
+        Assert.Contains(progress, p => p.Phase == $"Reviewing with {Reviewer.Route}" && p.Lane == Reviewer.Route);
+        Assert.Contains(progress, p => p.Phase == "Addressing review findings");
+    }
+
+    private sealed class HangingReviewRunner : IAgentTurnRunner
+    {
+        public async IAsyncEnumerable<TurnEvent> RunAsync(AgentTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            if (request.ConversationId.Contains("-review-"))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                yield break;
+            }
+            await Task.Yield();
+            yield return new TurnCompleted("work", "Work finished.", TimeSpan.Zero);
+        }
+    }
+
+    [Fact]
+    public async Task Stalled_independent_review_times_out_cleanly_instead_of_hanging_forever()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IAgentTurnRunner>(new HangingReviewRunner());
+        var orchestrator = TestOrchestrator.Create(services, new CodingLaneOptions { Lanes = [Worker, Reviewer], HandOffOnRefusal = false }, new CodingOptions());
+        orchestrator.ReviewTimeout = TimeSpan.FromMilliseconds(250);
+        var request = Request() with
+        {
+            Assistance = new() { GetOpinionsFirst = false, ReviewBeforeFinishing = true, RecommendReviewer = false, Reviewer = Pick(Reviewer) },
+        };
+        var events = await Drain(orchestrator.RunAsync(request));
+        Assert.Empty(events.OfType<TurnCompleted>());
+        Assert.Contains(events.OfType<TurnErrored>(), e => e.Message.Contains("timed out", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private sealed class StubNativeRunner(string provider, bool supportsPlan) : INativeLaneRunner
+    {
+        public bool Supports(CodingLane lane) => string.Equals(lane.Provider, provider, StringComparison.OrdinalIgnoreCase);
+        public bool SupportsPlanMode => supportsPlan;
+        public async IAsyncEnumerable<TurnEvent> RunAsync(NativeLaneTurn turn, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+    }
+
+    [Fact]
+    public void CanAdmitReviewer_excludes_native_lanes_without_read_only_plan_mode()
+    {
+        var apiLane = new CodingLane("ollama", "Ollama", "qwen");
+        var claudeLane = new CodingLane("claude", "ClaudeCodeNative", "default");
+        var codexLane = new CodingLane("codex", "CodexNative", "default");
+        INativeLaneRunner[] runners =
+        [
+            new StubNativeRunner("ClaudeCodeNative", supportsPlan: true),
+            new StubNativeRunner("CodexNative", supportsPlan: false),
+        ];
+
+        Assert.True(CodingTurnOrchestrator.CanAdmitReviewer(apiLane, runners, new NativeAgentOptions()));
+        Assert.True(CodingTurnOrchestrator.CanAdmitReviewer(claudeLane, runners, new NativeAgentOptions()));
+        Assert.False(CodingTurnOrchestrator.CanAdmitReviewer(codexLane, runners, new NativeAgentOptions()));
+        // When permissions are Ask (not Auto), native lanes are excluded from review while API/local lanes remain admitted.
+        var askPolicy = new SwarmCore.Coding.Permissions.CodingPermissionPolicy { Mode = SwarmCore.Coding.Permissions.CodingPermissionMode.Ask };
+        Assert.False(CodingTurnOrchestrator.CanAdmitReviewer(claudeLane, runners, new NativeAgentOptions(), permissions: askPolicy));
+        Assert.True(CodingTurnOrchestrator.CanAdmitReviewer(apiLane, runners, new NativeAgentOptions(), permissions: askPolicy));
+    }
+
+    [Fact]
+    public async Task Independent_review_propagates_review_timeout_into_execution_limits_for_graceful_wrap_up()
+    {
+        var seen = new List<AgentTurnRequest>();
+        var trace = new List<string>();
+        var orchestrator = Build(seen, trace);
+        orchestrator.ReviewTimeout = TimeSpan.FromMinutes(4);
+
+        var events = await Drain(orchestrator.RunAsync(Request() with
+        {
+            Assistance = new()
+            {
+                GetOpinionsFirst = false,
+                ReviewBeforeFinishing = true,
+                RecommendReviewer = false,
+                Reviewer = Pick(Reviewer),
+            },
+        }));
+
+        Assert.Single(events.OfType<TurnCompleted>());
+        var reviewRequest = Assert.Single(seen, r => r.ConversationId.Contains("-review-", StringComparison.Ordinal));
+        Assert.NotNull(reviewRequest.ExecutionLimits);
+        Assert.Equal(TimeSpan.FromMinutes(4), reviewRequest.ExecutionLimits!.HardTimeout);
     }
 }

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
@@ -172,7 +173,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             stopwatch.Stop();
             localSlot?.Dispose();
@@ -189,7 +190,7 @@ public partial class LlmRouter
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             stopwatch.Stop();
             localSlot?.Dispose();
@@ -333,6 +334,9 @@ public partial class LlmRouter
 
         try
         {
+            if (_localRuntimeManager is not null && OllamaProviderFamily.IsLocalDaemon(selectedModel.Provider))
+                yield return new ModelInferenceProgressEvent("Waiting for a turn on this computer’s AI runtime…");
+
             localSlot = await AcquireLocalSlotAsync(
                 selectedModel.Provider,
                 selectedModel.Model,
@@ -364,7 +368,7 @@ public partial class LlmRouter
             {
                 throw;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 stopwatch.Stop();
                 await TrackCancellationAsync(functionType, selectedModel, stopwatch.ElapsedMilliseconds, mutatedOptions)
@@ -373,7 +377,7 @@ public partial class LlmRouter
                 throw;
             }
             catch (ProviderContextReconstructionRequiredException) { throw; }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 stopwatch.Stop();
                 await RecordPrimaryToolStreamFailureAsync(functionType, selectedModel, stopwatch.ElapsedMilliseconds, mutatedOptions, ex)
@@ -395,7 +399,7 @@ public partial class LlmRouter
                 {
                     throw;
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     // A user Stop: write the cancellation receipt so the finally
                     // block does not report an abandoned stream as a failure.
@@ -406,7 +410,7 @@ public partial class LlmRouter
                     throw;
                 }
                 catch (ProviderContextReconstructionRequiredException) { throw; }
-                catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     stopwatch.Stop();
                     await RecordPrimaryToolStreamFailureAsync(functionType, selectedModel, stopwatch.ElapsedMilliseconds, mutatedOptions, ex)
@@ -419,6 +423,12 @@ public partial class LlmRouter
                 // The final MessageStoppedEvent carries the complete response
                 // (including token usage, when the provider reports it). Capture
                 // it for usage tracking before committing buffered events.
+                if (ev is ModelInferenceProgressEvent)
+                {
+                    yield return ev;
+                    continue;
+                }
+
                 if (ev is MessageStoppedEvent stopped)
                 {
                     stopped = stopped with { Response = NormalizeModelRefusal(stopped.Response, request.Options) };
@@ -524,6 +534,9 @@ public partial class LlmRouter
             bufferedPrimaryEvents.Clear();
             if (primaryException is ModelResponseFailureException responseFailure)
                 yield return new ModelRecoveryStartedEvent(ModelRecoveryMessage(responseFailure.Category));
+            else if (OllamaProviderFamily.IsOllamaFamily(selectedModel.Provider)
+                     && IsTimeoutOrTransientError(primaryException))
+                yield return new ModelInferenceProgressEvent("The Ollama request ended early. Checking for another model…");
 
             // The streaming fallback owns a fresh local-runtime admission. Release
             // the primary lease before entering it or a local -> local fallback
@@ -630,12 +643,12 @@ public partial class LlmRouter
                 request.Options)
                 .WaitAsync(ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             throw CreateToolUseFailoverOrTransientException(
                 functionType,
@@ -667,12 +680,12 @@ public partial class LlmRouter
             fallbackTranslator = ResolveTranslator(fallbackSelection.Provider);
             ValidateLocalInferenceTransport(fallbackRequest, fallbackSelection, fallbackTranslator);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             throw CreateToolUseFailoverOrTransientException(
                 functionType,
@@ -756,7 +769,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             fallbackStopwatch.Stop();
             if (fallbackExecutionStarted)
@@ -771,7 +784,7 @@ public partial class LlmRouter
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception fallbackException) when (fallbackException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception fallbackException) when (fallbackException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             fallbackStopwatch.Stop();
             if (fallbackExecutionStarted && fallbackException is not ModelResponseFailureException)
@@ -815,15 +828,43 @@ public partial class LlmRouter
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var survivalExecution = await TryExecuteToolUseStreamSurvivalSetAsync(
-                functionType,
-                request,
-                selectedModel,
-                primaryException,
-                promptSummary,
-                requestId,
-                ct)
-            .ConfigureAwait(false);
+        // Proof-bound recovery buffers an alternate's answer until it is
+        // accepted. Relay live status separately while that answer is pending.
+        using var recoveryLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var status = Channel.CreateBounded<ModelInferenceProgressEvent>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = true,
+            FullMode = BoundedChannelFullMode.DropOldest,
+        });
+        async Task<SurvivalToolStreamExecution?> RunSurvivalAsync()
+        {
+            try
+            {
+                return await TryExecuteToolUseStreamSurvivalSetAsync(
+                    functionType, request, selectedModel, primaryException, promptSummary, requestId,
+                    progress => status.Writer.TryWrite(progress), recoveryLifetime.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                status.Writer.TryComplete();
+            }
+        }
+
+        var pendingSurvival = RunSurvivalAsync();
+        SurvivalToolStreamExecution? survivalExecution;
+        try
+        {
+            await foreach (var progress in status.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+                yield return progress;
+            survivalExecution = await pendingSurvival.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (!pendingSurvival.IsCompleted)
+                await recoveryLifetime.CancelAsync().ConfigureAwait(false);
+            await ((Task)pendingSurvival).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
         if (survivalExecution is not null)
         {
             foreach (var streamEvent in survivalExecution.Events)
@@ -848,12 +889,12 @@ public partial class LlmRouter
                 request.Options)
                 .WaitAsync(ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             throw CreateToolUseFailoverOrTransientException(
                 functionType,
@@ -885,12 +926,12 @@ public partial class LlmRouter
             fallbackTranslator = ResolveTranslator(fallbackSelection.Provider);
             ValidateLocalInferenceTransport(fallbackRequest, fallbackSelection, fallbackTranslator);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             throw CreateToolUseFailoverOrTransientException(
                 functionType,
@@ -927,6 +968,9 @@ public partial class LlmRouter
             reason,
             requiresToolUse: true).ConfigureAwait(false);
 
+        if (_localRuntimeManager is not null && OllamaProviderFamily.IsLocalDaemon(fallbackSelection.Provider))
+            yield return new ModelInferenceProgressEvent("Waiting for a turn on this computer’s AI runtime…");
+
         IDisposable fallbackSlot;
         try
         {
@@ -939,12 +983,12 @@ public partial class LlmRouter
                 ct: ct);
         }
         catch (LocalLlmRuntimeBusyException) { throw; }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             throw CreateToolUseFailoverOrTransientException(
                 functionType,
@@ -977,7 +1021,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             fallbackStopwatch.Stop();
             if (fallbackExecutionStarted)
@@ -993,7 +1037,7 @@ public partial class LlmRouter
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception setupException) when (setupException is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception setupException) when (setupException is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             fallbackStopwatch.Stop();
             if (fallbackExecutionStarted)
@@ -1032,7 +1076,7 @@ public partial class LlmRouter
                 {
                     throw;
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                catch (OperationCanceledException)
                 {
                     fallbackStopwatch.Stop();
                     await TrackCancellationAsync(
@@ -1045,7 +1089,7 @@ public partial class LlmRouter
                     throw;
                 }
                 catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     fallbackException = ex;
                     fallbackStopwatch.Stop();
@@ -1066,6 +1110,12 @@ public partial class LlmRouter
                         await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, ex).ConfigureAwait(false);
                     }
                     break;
+                }
+
+                if (ev is ModelInferenceProgressEvent)
+                {
+                    yield return ev;
+                    continue;
                 }
 
                 if (ev is MessageStoppedEvent stopped)
@@ -1385,7 +1435,7 @@ public partial class LlmRouter
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(ex, "Failed to track tool-use usage for {FunctionType}", functionType);
         }
@@ -1464,7 +1514,7 @@ public partial class LlmRouter
             throw;
         }
         catch (ProviderContextReconstructionRequiredException) { throw; }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(ex, "Failed to track tool-use error for {FunctionType}", functionType);
         }
@@ -1664,7 +1714,7 @@ public partial class LlmRouter
                     window = current is int now ? Math.Max(now, largest) : largest;
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 throw;
             }

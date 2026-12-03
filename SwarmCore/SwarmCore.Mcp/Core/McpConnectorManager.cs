@@ -362,39 +362,42 @@ public class McpConnectorManager : IMcpConnectorManager
                 options.Name, plaintextHost);
         }
 
-        var customTransport = TransportFactory?.Invoke(options);
-        if (customTransport is not null)
+        IClientTransport BuildTransport(out string label)
         {
-            transport = customTransport;
-            transportLabel = string.IsNullOrWhiteSpace(transportType) ? "in-process" : transportType!.ToLowerInvariant();
-        }
-        else if (McpTransportTypes.IsStdio(transportType))
-        {
-            var stdioOptions = BuildStdioTransportOptions(options);
-            transport = OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()
-                ? new ChildProcessStdioTransport(stdioOptions)
-                : new StdioClientTransport(stdioOptions);
-            transportLabel = McpTransportTypes.Stdio;
-        }
-        else if (McpTransportTypes.IsHttp(transportType))
-        {
-            var endpoint = ParseHttpEndpoint(options.Url);
-            var transportOptions = new HttpClientTransportOptions
+            var customTransport = TransportFactory?.Invoke(options);
+            if (customTransport is not null)
             {
-                Name = options.Name,
-                Endpoint = endpoint,
-                TransportMode = ResolveHttpTransportMode(transportType),
-                AdditionalHeaders = BuildHttpHeaders(options),
-            };
+                label = string.IsNullOrWhiteSpace(transportType) ? "in-process" : transportType!.ToLowerInvariant();
+                return customTransport;
+            }
+            if (McpTransportTypes.IsStdio(transportType))
+            {
+                var stdioOptions = BuildStdioTransportOptions(options);
+                label = McpTransportTypes.Stdio;
+                return OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()
+                    ? new ChildProcessStdioTransport(stdioOptions)
+                    : new StdioClientTransport(stdioOptions);
+            }
+            if (McpTransportTypes.IsHttp(transportType))
+            {
+                var endpoint = ParseHttpEndpoint(options.Url);
+                var transportOptions = new HttpClientTransportOptions
+                {
+                    Name = options.Name,
+                    Endpoint = endpoint,
+                    TransportMode = ResolveHttpTransportMode(transportType),
+                    AdditionalHeaders = BuildHttpHeaders(options),
+                };
 
-            transport = new HttpClientTransport(transportOptions, new HttpClient(new OriginBoundHandler(endpoint)), ownsHttpClient: true);
-            transportLabel = transportType!.ToLowerInvariant();
-        }
-        else
-        {
+                label = transportType!.ToLowerInvariant();
+                return new HttpClientTransport(transportOptions, new HttpClient(new OriginBoundHandler(endpoint)), ownsHttpClient: true);
+            }
+
             throw new NotSupportedException(
                 $"Transport type '{options.TransportType ?? "(missing)"}' is not supported. Use one of {McpTransportTypes.SupportedList}.");
         }
+
+        transport = BuildTransport(out transportLabel);
 
         var managed = new ManagedConnection(connectionId, options.Name, transportLabel, options, DateTime.UtcNow);
 
@@ -423,7 +426,30 @@ public class McpConnectorManager : IMcpConnectorManager
         McpClient? client = null;
         try
         {
-            client = await McpClient.CreateAsync(transport, clientOptions, null, ct);
+            try
+            {
+                client = await McpClient.CreateAsync(transport, clientOptions, null, ct);
+            }
+            catch (ModelContextProtocol.McpProtocolException ex) when (
+                !ct.IsCancellationRequested
+                && (ex is ModelContextProtocol.UnsupportedProtocolVersionException
+                    || ex.ErrorCode == ModelContextProtocol.McpErrorCode.UnsupportedProtocolVersion))
+            {
+                // Dual-era MCP servers (such as Python mcp >= 2026.11 / mcp-server-fetch)
+                // lock a fresh stream into 2026-07-28 mode upon receiving the C# SDK 2.0's
+                // initial `server/discover` probe, reject `server/discover` with MethodNotFound,
+                // and then reject the SDK's fallback `initialize` on that same stream with
+                // UnsupportedProtocolVersionException. Retrying once on a fresh transport
+                // pinned to 2025-11-25 sends `initialize` as the opening message so both
+                // sides negotiate cleanly.
+                _logger.LogInformation(
+                    "MCP server '{Name}' ({Transport}) rejected fallback initialize after discovery probe; retrying on a fresh transport with 2025-11-25 handshake",
+                    options.Name, transportLabel);
+                clientOptions.ProtocolVersion = "2025-11-25";
+                managed.TransportClosed = false;
+                var retryTransport = new ObservedClientTransport(BuildTransport(out _), () => OnTransportClosed(managed));
+                client = await McpClient.CreateAsync(retryTransport, clientOptions, null, ct);
+            }
             managed.Client = client;
 
             var tools = await RunWithTimeoutAsync(
@@ -437,6 +463,7 @@ public class McpConnectorManager : IMcpConnectorManager
                 // A concurrent DisposeAsync may have raced past us; never leave a
                 // live client behind after the manager has been torn down.
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                managed.Connected = true;
                 _connections[connectionId] = managed;
             }
         }
@@ -695,7 +722,7 @@ public class McpConnectorManager : IMcpConnectorManager
     private void OnTransportClosed(ManagedConnection managed)
     {
         managed.TransportClosed = true;
-        if (managed.Closing) return; // we closed it on purpose
+        if (managed.Closing || !managed.Connected) return; // closed intentionally or initial connect never completed
         MarkFaulted(managed, null);
     }
 
@@ -983,6 +1010,9 @@ public class McpConnectorManager : IMcpConnectorManager
         /// <summary>Set once the session transport's message channel has completed.</summary>
         public volatile bool TransportClosed;
 
+        /// <summary>Set once initial connection and tool discovery succeed and the connection is registered.</summary>
+        public volatile bool Connected;
+
         /// <summary>Set before we dispose the client ourselves so the closed signal is not reported as a fault.</summary>
         public volatile bool Closing;
 
@@ -1006,7 +1036,13 @@ public class McpConnectorManager : IMcpConnectorManager
         {
             var session = await inner.ConnectAsync(cancellationToken);
             _ = session.MessageReader.Completion.ContinueWith(
-                _ => onClosed(),
+                t =>
+                {
+                    // Observe any faulted transport completion (e.g. HTTP 401 during handshake)
+                    // so finalization never raises TaskScheduler.UnobservedTaskException.
+                    _ = t.Exception;
+                    onClosed();
+                },
                 CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);

@@ -10,7 +10,12 @@ public sealed record CodingTurnRequest
     [System.Text.Json.Serialization.JsonIgnore] public Func<CancellationToken, Task<string?>>? CheckContextCheckoutAsync { get; init; }
     /// <summary>An isolated supplied-context inspection has a private transcript and inherits its owning task's model policy.</summary>
     [System.Text.Json.Serialization.JsonIgnore] internal string? InspectionOwnerTask { get; init; }
-    internal string ModelPolicyTask => ReadOnlyInspection && PlanMode && ReviewOnly && InspectionOwnerTask is { } owner ? owner : ConversationId;
+    /// <summary>An isolated auxiliary turn (such as a side-by-side comparison pane) has a private transcript and inherits its owning session's budget and destination policy.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] internal string? PolicyOwnerTask { get; init; }
+    internal string ModelPolicyTask =>
+        ReadOnlyInspection && PlanMode && ReviewOnly && InspectionOwnerTask is { } owner ? owner
+        : !string.IsNullOrWhiteSpace(PolicyOwnerTask) ? PolicyOwnerTask
+        : ConversationId;
     [System.Text.Json.Serialization.JsonIgnore] public SwarmCore.Agent.Runtime.AgentRouteSwitch? RouteSwitch { get; init; }
     [System.Text.Json.Serialization.JsonIgnore] public CodingSelectionEdit? SelectionEdit { get; init; }
     /// <summary>Host execution fence: retain the selected route without asserting that the user pinned it.</summary>
@@ -56,6 +61,15 @@ public sealed record CodingTurnRequest
 
     /// <summary>Overrides the lane source's <see cref="CodingLaneSet.HandOffOnRefusal"/> for this request when set.</summary>
     public bool? AllowHandOff { get; init; }
+    /// <summary>
+    /// Optional per-turn override for the shared Coding Context Engine (runtime only).
+    /// Enables concurrent side-by-side ON vs. OFF comparisons without mutating global preferences.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool? ContextEngineEnabledOverride { get; init; }
+    /// <summary>Prevents automatic and on-demand context packs from including saved chats for this turn.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool SuppressSavedChatContext { get; init; }
     public bool LocalInferenceOnly { get; init; }
     /// <summary>Prefer admitted on-device alternatives after technical failure; never overrides hand-off or route pins.</summary>
     public bool PreferLocalFallbacks { get; init; }

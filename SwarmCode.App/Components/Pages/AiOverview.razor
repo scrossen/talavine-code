@@ -56,8 +56,9 @@
 
     protected override async Task OnInitializedAsync()
     {
+        var ct = _lifetime.Token;
         await RefreshAsync();
-        _ = PollAsync(_lifetime.Token);
+        if (!ct.IsCancellationRequested) _ = PollAsync(ct);
     }
     private async Task PollAsync(CancellationToken ct)
     {
@@ -110,7 +111,8 @@
     }
     private async Task ImportAsync()
     {
-        if (_importing) return;
+        if (_importing || _lifetime.IsCancellationRequested) return;
+        var ct = _lifetime.Token;
         _importing = true;
         try
         {
@@ -118,13 +120,13 @@
             if (path is null) return;
             await Task.Run(async () =>
             {
-                var report = await HarnessReportReader.ReadFileAsync(path, _lifetime.Token);
-                await new FileHarnessExperimentHistory(State.Paths.HarnessExperimentsDirectory).AppendAsync(report, _lifetime.Token);
-            });
+                var report = await HarnessReportReader.ReadFileAsync(path, ct);
+                await new FileHarnessExperimentHistory(State.Paths.HarnessExperimentsDirectory).AppendAsync(report, ct);
+            }, ct);
             _message = "Experiment evidence imported. No agent configuration was changed.";
             await RefreshAsync();
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or System.Text.Json.JsonException or UnauthorizedAccessException or ArgumentException)
         { _message = "That report could not be imported. Select a complete harness experiment JSON report; existing evidence was preserved."; }
         finally { _importing = false; }

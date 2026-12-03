@@ -44,8 +44,15 @@ public sealed class ContextInjectorRegistry : IContextInjectorRegistry
             {
                 var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 List<ContextSourceView>? staged = request.ObserveSource is null ? null : [];
-                var contribution = staged is null ? request : request with
-                { ObserveSource = source => { if (staged.Count < 128) staged.Add(source); } };
+                List<string>? stagedEphemeral = request.CaptureEphemeralTurnContext is null ? null : [];
+                var contribution = staged is null && stagedEphemeral is null ? request : request with
+                {
+                    ObserveSource = staged is null ? null : source => { if (staged.Count < 128) staged.Add(source); },
+                    CaptureEphemeralTurnContext = stagedEphemeral is null ? null : text =>
+                    {
+                        if (!string.IsNullOrWhiteSpace(text)) stagedEphemeral.Add(text);
+                    }
+                };
                 var buildTask = Task.Run(
                     () => injector.BuildAsync(contribution, timeoutCts.Token),
                     timeoutCts.Token);
@@ -72,15 +79,27 @@ public sealed class ContextInjectorRegistry : IContextInjectorRegistry
                     throw;
                 }
 
+                var contributedChars = 0;
                 if (!string.IsNullOrWhiteSpace(block))
                 {
                     if (sb.Length > 0) sb.Append("\n\n");
                     sb.Append(block);
-                    if (request.ObserveSource is { } observe)
+                    contributedChars += block.Length;
+                }
+
+                if (stagedEphemeral is { Count: > 0 } && request.CaptureEphemeralTurnContext is { } captureEphemeral)
+                {
+                    foreach (var ephemeral in stagedEphemeral)
                     {
-                        observe(new("Injector", null, ContextAttemptObservation.SafeIdentifier(name), "Included", block.Length));
-                        foreach (var row in staged!) observe(row);
+                        captureEphemeral(ephemeral);
+                        contributedChars += ephemeral.Length;
                     }
+                }
+
+                if (contributedChars > 0 && request.ObserveSource is { } observe)
+                {
+                    observe(new("Injector", null, ContextAttemptObservation.SafeIdentifier(name), "Included", contributedChars));
+                    foreach (var row in staged!) observe(row);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

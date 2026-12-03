@@ -204,4 +204,46 @@ public sealed class SetupCardTests
         });
         await card.InvokeAsync(() => Assert.Equal(dispose ? 1 : 2, instance.Reads));
     }
+
+    [Fact]
+    public async Task Empty_setup_can_install_grok_cli_directly_and_reports_sign_in_step()
+    {
+        await using var scratch = TestTempDirectory.Create("code-setup-install-cli");
+        var paths = new SwarmCodeDataPaths(Path.Combine(scratch.Path, "profile"));
+        await using var state = new AppState(paths, new(paths), new(paths), new(paths), NullLoggerFactory.Instance, new EncryptedTestKeyStore());
+        var fakeSetup = new StubCliSetupService();
+        state.SubscriptionCliInstallerOverride = new SubscriptionCliInstaller(fakeSetup, isCliInstalled: _ => false);
+
+        await using var context = new BunitContext();
+        context.Services.AddSingleton(state);
+        var card = context.Render<SetupCard>(p => p.Add(x => x.Initial, new SetupStatus([], [], [], 0)));
+
+        var installButton = card.FindAll("button").Single(b => b.TextContent == "Install Grok Build CLI");
+        await installButton.ClickAsync();
+
+        Assert.Equal("GrokCli", fakeSetup.InstalledProvider);
+        card.WaitForAssertion(() =>
+        {
+            var statusText = card.Find("[role=status]").TextContent;
+            Assert.Contains("Grok Build CLI", statusText);
+            Assert.Contains("grok login", statusText);
+        });
+    }
+
+    private sealed class StubCliSetupService : SwarmCore.LlmRouting.Services.ISubscriptionCliSetupService
+    {
+        public string? InstalledProvider { get; private set; }
+        public Task<SwarmCore.LlmRouting.Services.SubscriptionCliStatus> DetectAsync(string providerName, CancellationToken ct = default)
+            => Task.FromResult(new SwarmCore.LlmRouting.Services.SubscriptionCliStatus(providerName, SwarmCore.LlmRouting.Services.SubscriptionCliStage.NotAuthenticated, @"C:\npm\grok.cmd", "grok 1.0.98", null));
+        public Task<SwarmCore.LlmRouting.Services.SubscriptionCliInstallResult> InstallAsync(string providerName, IProgress<string>? progress = null, CancellationToken ct = default)
+        {
+            InstalledProvider = providerName;
+            progress?.Report("Running: npm install -g @xai-official/grok");
+            return Task.FromResult(new SwarmCore.LlmRouting.Services.SubscriptionCliInstallResult(
+                true,
+                null,
+                new SwarmCore.LlmRouting.Services.SubscriptionCliStatus(providerName, SwarmCore.LlmRouting.Services.SubscriptionCliStage.NotAuthenticated, @"C:\npm\grok.cmd", "grok 1.0.98", null)));
+        }
+        public Task<bool> StartLoginAsync(string providerName, CancellationToken ct = default) => Task.FromResult(true);
+    }
 }

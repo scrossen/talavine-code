@@ -103,6 +103,13 @@ public sealed class CodingOptions
     public Memory.RepoMemoryOptions RepoMemory { get; set; } = new();
 
     /// <summary>
+    /// Shared <see cref="SwarmCore.Knowledge.ContextPackEngine"/> integration for coding turns:
+    /// live-refreshed search across markdown docs, skills, saved chats, and workspace files with
+    /// an explicit On/Off switch for controlled A/B benchmarking.
+    /// </summary>
+    public Context.CodingContextEngineOptions ContextEngine { get; set; } = new();
+
+    /// <summary>
     /// The person's allow and deny rules (<c>Coding:Permissions:Allow</c> / <c>Deny</c>, tool-id globs). A host combines
     /// them with the person's mode into <see cref="Routing.CodingTurnRequest.Permissions"/>; deny rules also withhold
     /// read-only tools from <see cref="CodingProfileResolver"/>'s profile.

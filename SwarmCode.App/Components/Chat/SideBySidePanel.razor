@@ -1,0 +1,261 @@
+@implements IDisposable
+@inject IJSRuntime JS
+@using SwarmCore.Coding.Comparison
+
+@if (Comparison is not null)
+{
+    var (left, right) = Comparison.Snapshot();
+    var running = IsActive(left) || IsActive(right);
+    <section class="sess-split" aria-label="Side-by-side comparison">
+        <header class="sess-split__header">
+            <div class="sess-split__title-group">
+                <span class="sess-split__mode-badge">
+                    @(Comparison.Request.Mode == SideBySideComparisonMode.ContextEngineAb ? "Context Engine test · ON vs. OFF" : "Model vs. Model")
+                </span>
+                @if (Comparison.Request.Mode == SideBySideComparisonMode.ContextEngineAb)
+                {
+                    <span class="sess-split__badge sess-split__badge--ce-on">Left: Context Engine ON</span>
+                    <span class="sess-split__badge sess-split__badge--ce-off">Right: Context Engine OFF</span>
+                }
+                else
+                {
+                    var sharedCe = ResolveContextEngineState(left.ContextEngineEnabled ?? right.ContextEngineEnabled);
+                    <span class="sess-split__badge @(sharedCe == true ? "sess-split__badge--ce-on" : "sess-split__badge--ce-off")">
+                        @(sharedCe is true ? "Same settings · Context Engine: ON" : sharedCe is false ? "Same settings · Context Engine: OFF" : "Same settings")
+                    </span>
+                }
+                <span class="sess-split__prompt" title="@Comparison.Request.Prompt">@Comparison.Request.Prompt</span>
+            </div>
+            <div class="sess-split__actions">
+                <button type="button" class="sess-btn" @onclick="CopyMarkdownAsync">@(_copied ? "Copied!" : "Copy Markdown")</button>
+                @if (running)
+                {
+                    <button type="button" class="sess-btn sess-btn--danger" @onclick="() => Comparison.CancelAll()">Stop both</button>
+                }
+                <button type="button" class="sess-btn" @onclick="OnClose">Close split</button>
+            </div>
+        </header>
+        @if (_copyFailed)
+        {
+            <p class="sess-split__error" role="alert">Could not copy the comparison. Try again.</p>
+        }
+
+        <div class="sess-split__grid">
+            @RenderPane("Left", left, Comparison.CancelLeft)
+            @RenderPane("Right", right, Comparison.CancelRight)
+        </div>
+
+        @if (!running)
+        {
+            <footer class="sess-split__footer" aria-label="Comparison summary">
+                <span><strong>Elapsed:</strong> Left @FormatSeconds(left.Elapsed) vs. Right @FormatSeconds(right.Elapsed)</span>
+                <span><strong>Tools:</strong> Left @left.CompletedToolCalls vs. Right @right.CompletedToolCalls</span>
+                <span><strong>Tokens:</strong> Left @FormatTokens(left.TotalTokens) vs. Right @FormatTokens(right.TotalTokens)
+                    @(left.Status == SideBySidePaneStatus.Completed && right.Status == SideBySidePaneStatus.Completed ? FormatTokenDelta(left.TotalTokens, right.TotalTokens) : "")</span>
+            </footer>
+        }
+    </section>
+}
+
+@code {
+    [Parameter, EditorRequired] public SideBySideComparisonSession? Comparison { get; set; }
+    [Parameter] public bool? DefaultContextEngineEnabled { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private SideBySideComparisonSession? _subscribed;
+    private PeriodicTimer? _ticker;
+    private bool _copied;
+    private bool _copyFailed;
+    private bool _disposed;
+
+    protected override void OnParametersSet()
+    {
+        if (ReferenceEquals(_subscribed, Comparison)) return;
+        Unsubscribe();
+        _copied = _copyFailed = false;
+        _subscribed = Comparison;
+        if (_subscribed is not null)
+        {
+            _subscribed.Changed += OnComparisonChanged;
+            StartTicker();
+        }
+    }
+
+    private void StartTicker()
+    {
+        StopTicker();
+        var comparison = _subscribed!;
+        _ticker = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        _ = TickAsync(_ticker, comparison);
+    }
+
+    private async Task TickAsync(PeriodicTimer timer, SideBySideComparisonSession comparison)
+    {
+        while (await timer.WaitForNextTickAsync() && ReferenceEquals(_subscribed, comparison) && comparison.IsRunning)
+            StateHasChanged();
+    }
+
+    private void StopTicker()
+    {
+        _ticker?.Dispose();
+        _ticker = null;
+    }
+
+    private void OnComparisonChanged()
+    {
+        if (_disposed) return;
+        _ = InvokeAsync(() =>
+        {
+            if (!_disposed) StateHasChanged();
+        });
+    }
+
+    private async Task CopyMarkdownAsync()
+    {
+        var comparison = Comparison;
+        if (comparison is null) return;
+        bool copied;
+        try
+        {
+            copied = await JS.InvokeAsync<bool>("chatComponents.copyText", comparison.ToMarkdownReport());
+        }
+        catch (JSException) { copied = false; }
+        if (_disposed || !ReferenceEquals(comparison, Comparison)) return;
+        _copied = copied;
+        _copyFailed = !copied;
+    }
+
+    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane, Action cancel) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant()">
+        <header class="sess-split__pane-header">
+            <div class="sess-split__pane-heading">
+                <strong class="sess-split__pane-label">@(pane.ModelDisplay ?? pane.Label)</strong>
+                <div class="sess-split__pane-badges">
+                    <span class="sess-split__badge">@sideLabel</span>
+                    @{ var effectiveCe = ResolveContextEngineState(pane.ContextEngineEnabled); }
+                    @if (effectiveCe is true)
+                    {
+                        <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
+                    }
+                    else if (effectiveCe is false)
+                    {
+                        <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
+                    }
+                    else
+                    {
+                        <span class="sess-split__badge">Context Engine: app setting</span>
+                    }
+                    <span class="sess-split__badge sess-split__badge--status">@StatusText(pane.Status)</span>
+                </div>
+            </div>
+            <div class="sess-split__pane-metrics">
+                <span>@FormatSeconds(pane.Elapsed)</span>
+                <span>· @pane.Tools.Count tool@(pane.Tools.Count == 1 ? "" : "s")</span>
+                @if (pane.TotalTokens > 0)
+                {
+                    <span>· @pane.TotalTokens.ToString("N0") tok</span>
+                }
+                @if (pane.ContextSourceCount > 0)
+                {
+                    <span>· @pane.ContextSourceCount context source@(pane.ContextSourceCount == 1 ? "" : "s")</span>
+                }
+                @if (pane.Status is SideBySidePaneStatus.Pending or SideBySidePaneStatus.Running)
+                {
+                    <button type="button" class="sess-btn sess-btn--sm" @onclick="cancel">Stop</button>
+                }
+            </div>
+        </header>
+
+        <div class="sess-split__pane-body" tabindex="0">
+            @if (pane.Tools.Count > 0)
+            {
+                <details class="sess-split__tools" open="@(pane.Status == SideBySidePaneStatus.Running && string.IsNullOrEmpty(pane.Text))">
+                    <summary>Activity · @pane.CompletedToolCalls of @pane.Tools.Count tool@(pane.Tools.Count == 1 ? "" : "s") done</summary>
+                    <ul class="sess-split__tool-list">
+                        @foreach (var tool in pane.Tools)
+                        {
+                            <li>
+                                <span class="sess-split__tool-state">@(tool.IsRunning ? IsActive(pane) ? "Running" : "Interrupted" : tool.Succeeded ? "Done" : "Failed")</span>
+                                <span class="sc-mono">@tool.ToolName</span>
+                                @if (!string.IsNullOrWhiteSpace(tool.Summary))
+                                {
+                                    <span class="sess-split__tool-args">@tool.Summary</span>
+                                }
+                            </li>
+                        }
+                    </ul>
+                </details>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.Notice))
+            {
+                <p class="sess-split__notice">@pane.Notice</p>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.ErrorMessage))
+            {
+                <div class="sess-split__error" role="alert">@pane.ErrorMessage</div>
+            }
+
+            @if (!string.IsNullOrWhiteSpace(pane.Text))
+            {
+                <div class="sess-split__answer">
+                    <MarkdownView Markdown="@pane.Text" />
+                </div>
+            }
+            else if (pane.Status is SideBySidePaneStatus.Pending or SideBySidePaneStatus.Running)
+            {
+                <div class="sess-split__waiting"><span class="sc-spinner"></span> Working…</div>
+            }
+            else if (pane.Status == SideBySidePaneStatus.Stopped)
+            {
+                <p class="sess-muted">Stopped before producing a reply.</p>
+            }
+        </div>
+    </article>;
+
+    private bool? ResolveContextEngineState(bool? paneSetting)
+        => paneSetting ?? DefaultContextEngineEnabled;
+
+    private static string StatusText(SideBySidePaneStatus status) => status switch
+    {
+        SideBySidePaneStatus.Pending => "Starting",
+        SideBySidePaneStatus.Running => "Working…",
+        SideBySidePaneStatus.Completed => "Done",
+        SideBySidePaneStatus.Stopped => "Stopped",
+        SideBySidePaneStatus.Failed => "Error",
+        _ => status.ToString()
+    };
+
+    private static string FormatSeconds(TimeSpan elapsed)
+        => elapsed.TotalSeconds < 60
+            ? $"{elapsed.TotalSeconds:0.0}s"
+            : $"{(int)elapsed.TotalMinutes}m {elapsed.Seconds:00}s";
+
+    private static string FormatTokenDelta(long leftTokens, long rightTokens)
+    {
+        if (leftTokens <= 0 || rightTokens <= 0) return "";
+        var diffPct = (leftTokens - rightTokens) / (double)rightTokens;
+        return $"({diffPct:+0.0%;-0.0%;0.0%} Left vs. Right)";
+    }
+
+    private static bool IsActive(SideBySidePaneSnapshot pane)
+        => pane.Status is SideBySidePaneStatus.Pending or SideBySidePaneStatus.Running;
+
+    private static string FormatTokens(long tokens) => tokens > 0 ? tokens.ToString("N0") : "unavailable";
+
+    private void Unsubscribe()
+    {
+        if (_subscribed is not null)
+        {
+            _subscribed.Changed -= OnComparisonChanged;
+            _subscribed = null;
+        }
+        StopTicker();
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Unsubscribe();
+    }
+}

@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "packId": "talavine.grok-cli",
+  "version": "2026.12.01.1",
+  "providerName": "GrokCli",
+  "modelPrefix": "grok-cli",
+  "executionDialect": "grok-cli-headless-v1",
+  "modelDefaults": { "frontier": "grok-cli:grok-4.7", "balanced": "grok-cli:default", "economy": "grok-cli:grok-code-fast-1" },
+  "subscriptionCli": {
+    "automaticRoutingEnabled": false,
+    "discoveryPriority": 40,
+    "catalogRefreshDays": 7,
+    "command": "grok",
+    "npmPackage": "@xai-official/grok",
+    "environmentVariables": [
+      "SWARMCORE_GROK_CLI",
+      "TALAVINE_GROK_CLI",
+      "GROK_CLI"
+    ],
+    "loginArguments": ["login", "--oauth"],
+    "loginStatusArguments": [],
+    "authenticatedStatusMarkers": [],
+    "recognizedStatusMarkers": [],
+    "defaultModel": "grok-cli:default",
+    "builtInModels": [
+      "grok-cli:grok-4.7",
+      "grok-cli:grok-code-fast-1",
+      "grok-cli:default"
+    ],
+    "relativeCapacityWeights": {
+      "grok-cli:grok-code-fast-1": 1,
+      "grok-cli:default": 3,
+      "grok-cli:grok-4.7": 10
+    },
+    "reasoningEfforts": [],
+    "discoveryReasoningEfforts": [],
+    "helpArguments": ["--help"],
+    "modelConfigPaths": [".grok/config.toml"],
+    "inferenceArguments": ["--deny", "*", "--disable-web-search", "--no-memory", "--no-subagents", "--max-turns", "1", "--output-format", "json", "--prompt-file", "{promptPath}"],
+    "modelArgument": "--model",
+    "reasoningConfigFormat": "",
+    "foundationProviders": ["Grok", "xAI"],
+    "capabilityAliases": {
+      "default": ["grok-4.7"],
+      "fast": ["grok-code-fast-1"]
+    }
+  }
+}

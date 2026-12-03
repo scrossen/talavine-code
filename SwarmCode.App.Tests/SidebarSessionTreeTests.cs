@@ -1,4 +1,5 @@
 using SwarmCode.App.Components.Layout;
+using SwarmCode.App.Services;
 using SwarmCode.Hosting;
 
 namespace SwarmCode.App.Tests;
@@ -40,5 +41,17 @@ public sealed class SidebarSessionTreeTests
     {
         var rows = new SidebarSessionTree().Rows([S("a", "b"), S("b", "a"), S("orphan", "gone")], "a");
         Assert.Equal(3, rows.Select(r => r.Session.Id).Distinct().Count());
+    }
+
+    [Fact]
+    public void Compact_relative_time_keeps_dates_and_shortens_recent_labels()
+    {
+        var now = DateTime.UtcNow;
+        Assert.Equal("now", AppNavigation.CompactRelativeTime(now.AddSeconds(-10)));
+        Assert.Equal("5m", AppNavigation.CompactRelativeTime(now.AddMinutes(-5)));
+        Assert.Equal("3h", AppNavigation.CompactRelativeTime(now.AddHours(-3)));
+        Assert.Equal("2d", AppNavigation.CompactRelativeTime(now.AddDays(-2)));
+        var older = new DateTime(2026, 11, 24, 15, 0, 0, DateTimeKind.Utc);
+        Assert.Equal(older.ToLocalTime().ToString("MMM d"), AppNavigation.CompactRelativeTime(older));
     }
 }

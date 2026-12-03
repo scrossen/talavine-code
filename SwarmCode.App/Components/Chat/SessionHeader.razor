@@ -8,7 +8,7 @@
         }
         else
         {
-            <button type="button" class="sess-header__title" title="@Title" aria-label="Rename session" @onclick="BeginEdit">@(string.IsNullOrWhiteSpace(Title) ? "Session" : Title)</button>
+            <button type="button" class="sess-header__title" title="@TitleTooltip" aria-label="Rename session" @onclick="BeginEdit">@(string.IsNullOrWhiteSpace(Title) ? "Session" : Title)</button>
         }
         </div>
         <div class="sess-header__context">
@@ -21,10 +21,9 @@
         {
             <span class="sess-running" role="status">@DisplayStatus</span>
         }
-        @* The raw model id is for the curious: it lives in the route chip's tooltip. *@
-        @if (CreatedUtc is { } created)
+        @if (Temporary)
         {
-            <span class="sess-chip" title="@($"Started {AppNavigation.FullTime(created)}" + (LastActivityUtc is { } last && last > created.AddMinutes(1) ? $" · last activity {AppNavigation.FullTime(last)}" : ""))">Started @AppNavigation.DateAndTime(created)</span>
+            <span class="sess-chip sess-chip--warn" title="@TemporaryTooltip">Temporary · memory off</span>
         }
         @if (!string.IsNullOrEmpty(ParentId))
         {
@@ -46,11 +45,56 @@
         <button type="button" class="sess-btn @(ChangesOpen ? "sess-btn--active" : "")" aria-pressed="@(ChangesOpen ? "true" : "false")" @onclick="() => OnToggleChanges.InvokeAsync()">
             Changes@(ChangeCount > 0 ? $" ({ChangeCount})" : "")
         </button>
+        @if (ShowWorkspaceRailToggle)
+        {
+            <button type="button" class="sess-btn @(WorkspaceRailOpen ? "sess-btn--active" : "")"
+                    aria-pressed="@(WorkspaceRailOpen ? "true" : "false")"
+                    title="@(WorkspaceRailOpen ? "Hide workspace tools panel" : "Show workspace tools panel")"
+                    @onclick="() => OnToggleWorkspaceRail.InvokeAsync()">Tools</button>
+        }
         <details class="sess-menu" @ref="_menu">
             <summary class="sess-btn sess-menu__toggle" aria-label="More session actions" title="More">⋯</summary>
             <div class="sess-menu__list">
                 <button type="button" class="sess-menu__item" @onclick="NewSessionAsync">New session</button>
                 <button type="button" class="sess-menu__item" disabled="@(IsRunning || ForkUnavailable)" title="Start an independent chat with this conversation's saved history" @onclick="ForkAsync">Fork conversation</button>
+                @if (CanShowProjectCommands || CanShowPreview || CanShowCommands || CanShowTerminal)
+                {
+                    <div class="sess-menu__divider" role="separator"></div>
+                    @if (CanShowProjectCommands)
+                    {
+                        <button type="button" class="sess-menu__item" @onclick="OpenProjectCommandsAsync">Build / Run / Test</button>
+                    }
+                    @if (CanShowPreview)
+                    {
+                        <button type="button" class="sess-menu__item" @onclick="OpenPreviewAsync">Preview</button>
+                    }
+                    @if (CanShowCommands)
+                    {
+                        <button type="button" class="sess-menu__item" @onclick="OpenCommandsAsync">Run command</button>
+                    }
+                    @if (CanShowTerminal)
+                    {
+                        <button type="button" class="sess-menu__item" @onclick="OpenTerminalAsync">Terminal</button>
+                    }
+                }
+                @if (ShowTemporaryControl)
+                {
+                    <div class="sess-menu__divider" role="separator"></div>
+                    <label class="sess-menu__toggle-row" title="@TemporaryTooltip">
+                        <span class="sess-menu__toggle-copy">
+                            <strong>Temporary chat</strong>
+                            <small>Memory off — won’t read or save personal memory for this chat.</small>
+                        </span>
+                        <span class="sc-toggle sc-toggle--compact">
+                            <input type="checkbox" checked="@Temporary" @onchange="OnToggleTemporary" aria-label="Temporary session (memory off)" />
+                            <span class="sc-toggle__track" aria-hidden="true"></span>
+                        </span>
+                    </label>
+                    @if (MemoryGloballyOff)
+                    {
+                        <div class="sess-menu__note">Personal memory is off. <a href="/settings/memory">Settings &gt; Memory</a></div>
+                    }
+                }
             </div>
         </details>
     </div>
@@ -62,6 +106,10 @@
     private async Task CloseMenuAsync() { try { await JS.InvokeVoidAsync("swarmcode.closeDetails", _menu); } catch (Exception ex) when (ex is Microsoft.JSInterop.JSException or InvalidOperationException) { } }
     private async Task NewSessionAsync() { await CloseMenuAsync(); await OnNewSession.InvokeAsync(); }
     private async Task ForkAsync() { await CloseMenuAsync(); await OnFork.InvokeAsync(); }
+    private async Task OpenProjectCommandsAsync() { await CloseMenuAsync(); await OnOpenProjectCommands.InvokeAsync(); }
+    private async Task OpenPreviewAsync() { await CloseMenuAsync(); await OnOpenPreview.InvokeAsync(); }
+    private async Task OpenCommandsAsync() { await CloseMenuAsync(); await OnOpenCommands.InvokeAsync(); }
+    private async Task OpenTerminalAsync() { await CloseMenuAsync(); await OnOpenTerminal.InvokeAsync(); }
 
     [Parameter] public string? Title { get; set; }
     [Parameter] public string? RepositoryName { get; set; }
@@ -86,9 +134,38 @@
     /// <summary>Agents this session started that are still working.</summary>
     [Parameter] public int ActiveAgents { get; set; }
     [Parameter] public int WaitingAgents { get; set; }
-    /// <summary>When the session was created and last active (shown as a chip; both in the tooltip).</summary>
+    /// <summary>When the session was created and last active (shown in the title tooltip and workspace panel).</summary>
     [Parameter] public DateTime? CreatedUtc { get; set; }
     [Parameter] public DateTime? LastActivityUtc { get; set; }
+    [Parameter] public bool ShowTemporaryControl { get; set; }
+    [Parameter] public bool Temporary { get; set; }
+    [Parameter] public bool MemoryGloballyOff { get; set; }
+    [Parameter] public EventCallback<ChangeEventArgs> OnToggleTemporary { get; set; }
+    [Parameter] public bool ShowWorkspaceRailToggle { get; set; }
+    [Parameter] public bool WorkspaceRailOpen { get; set; }
+    [Parameter] public EventCallback OnToggleWorkspaceRail { get; set; }
+    [Parameter] public bool CanShowProjectCommands { get; set; }
+    [Parameter] public bool CanShowPreview { get; set; }
+    [Parameter] public bool CanShowCommands { get; set; }
+    [Parameter] public bool CanShowTerminal { get; set; }
+    [Parameter] public EventCallback OnOpenProjectCommands { get; set; }
+    [Parameter] public EventCallback OnOpenPreview { get; set; }
+    [Parameter] public EventCallback OnOpenCommands { get; set; }
+    [Parameter] public EventCallback OnOpenTerminal { get; set; }
+
+    private string TemporaryTooltip => $"A temporary chat neither uses nor saves to what {DesktopHost.ApplicationTitle} remembers about you.";
+
+    private string TitleTooltip
+    {
+        get
+        {
+            var title = string.IsNullOrWhiteSpace(Title) ? "Session" : Title;
+            if (CreatedUtc is not { } created) return title;
+            var timing = $"Started {AppNavigation.FullTime(created)}"
+                + (LastActivityUtc is { } last && last > created.AddMinutes(1) ? $" · last activity {AppNavigation.FullTime(last)}" : "");
+            return $"{title} — {timing}";
+        }
+    }
 
     private bool _editing;
     private bool _focusPending;

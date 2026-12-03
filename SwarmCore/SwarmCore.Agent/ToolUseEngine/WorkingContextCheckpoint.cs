@@ -64,7 +64,8 @@ public sealed record WorkingContextCheckpoint
 
 public enum WorkingContextLoadStatus { Missing, Available, ReconstructionRequired }
 public sealed record WorkingContextLoadResult(WorkingContextLoadStatus Status,
-    WorkingContextCheckpoint? Checkpoint = null, string? Reason = null, long Generation = 0);
+    WorkingContextCheckpoint? Checkpoint = null, string? Reason = null, long Generation = 0,
+    IReadOnlyList<string>? InvalidatedSources = null);
 
 /// <summary>Expected-generation CAS rejects stale compaction/result/steering writers. Delete retains a
 /// generation tombstone while removing private payload, so a late writer cannot resurrect deleted state.</summary>
@@ -75,7 +76,8 @@ public interface IWorkingContextCheckpointStore
     Task DeleteAsync(WorkingContextIdentity identity, CancellationToken ct = default);
 }
 
-public sealed record WorkingContextValidationResult(bool Valid, string? Reason = null);
+public sealed record WorkingContextValidationResult(bool Valid, string? Reason = null, bool AllowTurnOnlyCompaction = false,
+    IReadOnlyList<string>? InvalidatedSources = null);
 public sealed record WorkingContextLegacyResult(IReadOnlyList<SwarmCore.Abstractions.LlmRouting.ChatMessage> Messages,
     IReadOnlyList<ContextPack> SourcePacks, bool SourceProofComplete, string? Reason = null);
 public interface IWorkingContextSourceValidator

@@ -57,4 +57,15 @@ public sealed class CliOptionsTests
         Assert.Equal("--explain this", parsed.AppendSystemPrompt);
         Assert.Equal("-1 is the input", parsed.Prompt);
     }
+
+    [Fact]
+    public void Install_cli_parses_target_and_rejects_missing_value()
+    {
+        var parsed = CliOptions.Parse(["--install-cli", "grok-build"]);
+        Assert.Null(parsed.Error);
+        Assert.Equal("grok-build", parsed.InstallCli);
+
+        var missing = CliOptions.Parse(["--install-cli"]);
+        Assert.NotNull(missing.Error);
+    }
 }

@@ -150,7 +150,7 @@ public sealed class ChatModelPickerService : IChatModelPickerService
                 models = await ListServedModelsAsync(registered, ct).ConfigureAwait(false);
             }
             else if (_apiKeys is not null && !p.IsLocalProvider
-                     && !SubscriptionCliProviderNames.Contains(p.ProviderName)
+                     && !SubscriptionCliCatalog.IsSubscriptionCliProvider(p.ProviderName)
                      && !await _apiKeys.HasApiKeyAsync(p.ProviderName).ConfigureAwait(false))
             {
                 continue; // a key this workspace does not have; choosing it could only fail
@@ -167,9 +167,6 @@ public sealed class ChatModelPickerService : IChatModelPickerService
 
         return candidates;
     }
-
-    // Signed-in subscription CLIs authenticate themselves; they have no API key to look for.
-    private static readonly HashSet<string> SubscriptionCliProviderNames = new(StringComparer.OrdinalIgnoreCase) { "ClaudeCode", "CodexCli", "GeminiCli" };
 
     private static async Task<IReadOnlyList<string>> ListServedModelsAsync(ILlmProvider provider, CancellationToken ct)
     {

@@ -226,9 +226,9 @@ public class PersonalMemoryHostingTests : TempDirTest
         var injectors = sp.GetRequiredService<IInjectorListProvider>().GetForProfile(Guid.Empty);
         // The agent-role index (SwarmCodeAgentsRegistration) and the skills index (SwarmCodeExtensions) follow the memory blocks;
         // native lanes read their own skills but do get the role index.
-        Assert.Equal(["repoInstructions", "repoMemory", "personal-memory", "codingAgents", "codingSkills"], injectors);
+        Assert.Equal(["repoInstructions", "repoMemory", "personal-memory", "codingContextEngine", "codingAgents", "codingSkills"], injectors);
         var coding = sp.GetRequiredService<IOptions<CodingOptions>>().Value;
-        Assert.Equal(["personal-memory", "repoMemory", "codingAgents"], coding.NativeLaneInjectorNames);
+        Assert.Equal(["personal-memory", "repoMemory", "codingContextEngine", "codingAgents"], coding.NativeLaneInjectorNames);
         Assert.True(coding.MaxNativeHostContextCharacters >= new PersonalMemoryOptions().Digest.TotalCharBudget + new PersonalMemoryOptions().Recall.RelevantCharBudget + coding.RepoMemory.MaxIndexCharacters);
         Assert.Contains(sp.GetServices<IContextInjector>(), i => i.Name == "personal-memory");
         Assert.Contains(sp.GetServices<IContextInjector>(), i => i.Name == "repoMemory");

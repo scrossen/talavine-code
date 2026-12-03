@@ -1,5 +1,6 @@
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
+using SwarmCore.Coding.Actions;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.Planning;
 using SwarmCore.Coding.Tools;
@@ -18,6 +19,20 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
         HarnessDeclineTool.ToolId, CodingSkillTools.ReadToolId,
     };
 
+    private static readonly HashSet<string> ActionIds = new(CodingActionTools.AllToolIds, StringComparer.Ordinal);
+
+    private static bool MentionsActions(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        return text.Contains("action", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("pin ", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("unpin", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("sidebar", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("end of result", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("after-result", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("button", StringComparison.OrdinalIgnoreCase);
+    }
+
     public AgentToolRoutingResult Route(AgentToolRoutingRequest request)
     {
         var candidates = request.CandidateTools;
@@ -28,13 +43,17 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
             && t.EngineRoles.HasFlag(ToolEngineRoles.ToolDiscovery)))
             return AgentToolRoutingResult.Unchanged(candidates, "all profile tools initially available");
 
-        var selected = candidates.Where(t => InitialIds.Contains(t.ToolId)).OrderBy(t => t.ToolId, StringComparer.Ordinal).ToArray();
+        var includeActions = MentionsActions(request.UserMessage);
+        var selected = candidates
+            .Where(t => InitialIds.Contains(t.ToolId) || (includeActions && ActionIds.Contains(t.ToolId)))
+            .OrderBy(t => t.ToolId, StringComparer.Ordinal)
+            .ToArray();
         return new AgentToolRoutingResult
         {
             Tools = selected,
             Metadata = new ToolRoutingMetadata
             {
-                Applied = true, Reason = "additional coding tools available through catalog search",
+                Applied = true, Reason = includeActions ? "coding + actions tools selected" : "additional coding tools available through catalog search",
                 SelectedCount = selected.Length, CandidateCount = candidates.Count,
                 SelectedToolIds = selected.Select(t => t.ToolId).ToArray(),
                 AllowToolResultFinalAnswer = false,

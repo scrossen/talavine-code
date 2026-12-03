@@ -1135,8 +1135,13 @@ public partial class LlmRouter
             if (retryStalledCandidateEvidence && decision is { Selected: null, Failure:
                 ModelScoutRecommendationFailure.CandidateEvidenceStalled or ModelScoutRecommendationFailure.CandidateEvidenceStalledCanRetry })
             {
-                throw new LlmRouteSelectionBlockedException(
-                    "Model Scout model check stopped making progress before a model could be selected.");
+                if (options?.BlockWeakerPolicyFallback == true)
+                {
+                    throw new LlmRouteSelectionBlockedException(
+                        "Model Scout model check stopped making progress before a model could be selected.");
+                }
+
+                return null;
             }
             if (string.IsNullOrWhiteSpace(decision.AuditCorrelationId))
             {

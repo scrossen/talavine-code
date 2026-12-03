@@ -113,3 +113,12 @@ public sealed class QuestionEntry : TranscriptEntry
     public bool? Answered { get; set; }
     public bool IsPending => Answered is null;
 }
+
+/// <summary>
+/// A completed (or closed) side-by-side comparison recorded in the session's response stream
+/// so the person can reopen both full answers and run statistics in a dialog at any time.
+/// </summary>
+public sealed class SideBySideComparisonEntry : TranscriptEntry
+{
+    public required SwarmCore.Coding.Comparison.SideBySideComparisonRecord Comparison { get; set; }
+}

@@ -59,12 +59,16 @@ public partial class Session
         if (_disposed || capturedEditor is null || !ReferenceEquals(capturedEditor, _draftEditor)
             || !capturedEditor.SetFiles(files, expectedRevision))
         { ReadComposerDraft(); return Task.FromResult(false); }
+        var added = files.Count > _attachments.Count;
         _attachments = files;
+        if (added) _focusComposerPending = true;
         return Task.FromResult(true);
     }
     private Task OnAttachmentsChanged(IReadOnlyList<CodingAttachment> files)
     {
+        var added = files.Count > _attachments.Count;
         SetComposerFiles(files);
+        if (added) _focusComposerPending = true;
         return Task.CompletedTask;
     }
 }

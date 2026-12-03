@@ -40,6 +40,7 @@ public static class DesktopHost
 
     public static string? LogPath => _logPath;
     public static string ApplicationTitle { get; private set; } = "Talavine Code";
+    public static string MainWindowTitle { get; private set; } = "Talavine Code";
     public static bool CommunityInvitationsEnabled { get; private set; } = true;
     public static string? WebViewUserDataFolder { get; private set; }
     public static Action<object>? WindowCreated { get; private set; }
@@ -67,6 +68,10 @@ public static class DesktopHost
 
         // Shared data directory with the console (SWARMCODE_HOME overrides it).
         ApplicationTitle = options?.ApplicationTitle ?? "Talavine Code";
+        MainWindowTitle = (options?.NativeRebuild ?? SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code)
+            == SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code
+            ? $"{ApplicationTitle} v{SwarmCodeUpdates.GetInstalledVersion()}"
+            : ApplicationTitle;
         WindowCreated = options?.WindowCreated;
         CommunityInvitationsEnabled = options?.EnableCommunityInvitations ?? true;
         var paths = options?.DataPaths ?? new SwarmCodeDataPaths();

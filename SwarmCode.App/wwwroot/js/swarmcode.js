@@ -117,18 +117,27 @@ window.swarmcode = window.swarmcode || {};
             element.classList.add('sess-attachment-intake--drag');
         };
         const leave = event => { if (!surface.contains(event.relatedTarget)) element.classList.remove('sess-attachment-intake--drag'); };
+        const refocusComposer = () => {
+            requestAnimationFrame(() => {
+                const composer = element.querySelector('.chat-composer__input');
+                if (composer && !composer.disabled && (!document.activeElement || document.activeElement === document.body || document.activeElement === input)) {
+                    composer.focus();
+                }
+            });
+        };
         const drop = event => {
             if (!isFiles(event)) return;
             event.preventDefault();
             element.classList.remove('sess-attachment-intake--drag');
             add(Array.from(event.dataTransfer.files));
+            refocusComposer();
         };
         const paste = event => {
             if (!element.contains(event.target) || !event.target.matches('.chat-composer__input')) return;
             const files = Array.from(event.clipboardData?.files || []);
-            if (files.length) { event.preventDefault(); add(files); }
+            if (files.length) { event.preventDefault(); add(files); refocusComposer(); }
             else if (!event.clipboardData?.getData('text/plain')) {
-                reference.invokeMethodAsync('PasteLocalFilesAsync').catch(() => {});
+                reference.invokeMethodAsync('PasteLocalFilesAsync').catch(() => {}).finally(refocusComposer);
             }
         };
         const preventNavigation = event => { if (isFiles(event)) event.preventDefault(); };
@@ -208,4 +217,175 @@ window.swarmcode = window.swarmcode || {};
         setTimeout(() => window.removeEventListener('message', onReady), 30000);
         post();
     };
+})(window.swarmcode);
+
+// Resizable pane splitters (sidebar on the left; artifacts, changes, and workspace rail on the right).
+// Widths persist in localStorage under swarmcode.pane.<name> and apply via CSS custom properties on :root.
+// Double-click or press Home on a splitter to restore the default width; ArrowLeft/ArrowRight resize by keyboard.
+(function (sc) {
+    const splitters = {
+        sidebar: { cssVar: '--sc-sidebar-width', storageKey: 'swarmcode.pane.sidebar', side: 'left', min: 180, max: 520 },
+        artifacts: { cssVar: '--sc-artifacts-width', storageKey: 'swarmcode.pane.artifacts', side: 'right', min: 280, max: 1400 },
+        changes: { cssVar: '--sc-changes-width', storageKey: 'swarmcode.pane.changes', side: 'right', min: 260, max: 1200 },
+        rail: { cssVar: '--sc-rail-width', storageKey: 'swarmcode.pane.rail', side: 'right', min: 170, max: 380 }
+    };
+
+    const root = () => document.documentElement;
+    const readStored = key => {
+        try {
+            const raw = window.localStorage?.getItem(key);
+            if (!raw) return null;
+            const parsed = Number(raw);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+        } catch { return null; }
+    };
+    const writeStored = (key, value) => {
+        try {
+            if (value === null) window.localStorage?.removeItem(key);
+            else window.localStorage?.setItem(key, String(Math.round(value)));
+        } catch { /* storage may be unavailable */ }
+    };
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+    const targetFor = (cfg, handle) => (cfg.side === 'left' ? handle?.previousElementSibling : handle?.nextElementSibling);
+
+    const maxFor = (key, cfg, handle) => {
+        if (key === 'sidebar') {
+            const viewport = window.innerWidth || 0;
+            if (viewport > 0) return Math.min(cfg.max, Math.max(cfg.min + 80, Math.floor(viewport * 0.45)));
+            return cfg.max;
+        }
+        const container = handle?.closest?.('.sess-page') || handle?.parentElement;
+        const containerWidth = container?.getBoundingClientRect?.().width || 0;
+        if (containerWidth > 0) {
+            const target = targetFor(cfg, handle);
+            const children = container.children ? Array.from(container.children) : [];
+            const otherWidth = children.reduce((sum, el) => {
+                if (el === target) return sum;
+                const cls = el.classList;
+                if (cls?.contains('sess-artifacts') || cls?.contains('sess-changes') || cls?.contains('sess-rail')) {
+                    return sum + (el.getBoundingClientRect?.().width || 0);
+                }
+                return sum;
+            }, 0);
+            const reserve = key === 'rail' ? 320 : 280;
+            return Math.min(cfg.max, Math.max(cfg.min, Math.floor(containerWidth - otherWidth - reserve)));
+        }
+        return cfg.max;
+    };
+
+    const applyWidth = (key, cfg, width, handle, persist) => {
+        const max = maxFor(key, cfg, handle);
+        const clamped = Math.round(clamp(width, cfg.min, max));
+        root().style.setProperty(cfg.cssVar, clamped + 'px');
+        if (handle) {
+            handle.setAttribute('aria-valuemin', String(cfg.min));
+            handle.setAttribute('aria-valuemax', String(max));
+            handle.setAttribute('aria-valuenow', String(clamped));
+        }
+        if (persist) writeStored(cfg.storageKey, clamped);
+        return clamped;
+    };
+
+    const resetWidth = (cfg, handle) => {
+        root().style.removeProperty(cfg.cssVar);
+        writeStored(cfg.storageKey, null);
+        handle?.removeAttribute('aria-valuenow');
+    };
+
+    const restoreAll = () => {
+        for (const cfg of Object.values(splitters)) {
+            const saved = readStored(cfg.storageKey);
+            if (saved !== null) {
+                const clamped = Math.round(clamp(saved, cfg.min, cfg.max));
+                root().style.setProperty(cfg.cssVar, clamped + 'px');
+            }
+        }
+    };
+    restoreAll();
+
+    let active = null;
+    const stopDrag = commit => {
+        if (!active) return;
+        const { handle, cfg, pointerId, lastWidth, moved } = active;
+        active = null;
+        handle.classList?.remove('sc-splitter--dragging');
+        document.body?.classList?.remove('sc-resizing');
+        try { if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId); } catch { /* ignore */ }
+        if (commit && moved && lastWidth !== null) writeStored(cfg.storageKey, lastWidth);
+    };
+
+    document.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        const handle = event.target?.closest?.('[data-sc-splitter]');
+        if (!handle) return;
+        const key = handle.getAttribute('data-sc-splitter');
+        const cfg = key ? splitters[key] : null;
+        if (!cfg) return;
+        const target = targetFor(cfg, handle);
+        const startWidth = target?.getBoundingClientRect?.().width || 0;
+        if (startWidth <= 0) return;
+
+        event.preventDefault();
+        stopDrag(false);
+        handle.classList?.add('sc-splitter--dragging');
+        document.body?.classList?.add('sc-resizing');
+        try { handle.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+        active = { key, cfg, handle, pointerId: event.pointerId, startX: event.clientX, startWidth, lastWidth: null, moved: false };
+    });
+
+    document.addEventListener('pointermove', event => {
+        if (!active || event.pointerId !== active.pointerId) return;
+        const delta = event.clientX - active.startX;
+        if (!active.moved && Math.abs(delta) < 1) return;
+        active.moved = true;
+        const desired = active.cfg.side === 'left' ? active.startWidth + delta : active.startWidth - delta;
+        active.lastWidth = applyWidth(active.key, active.cfg, desired, active.handle, false);
+    });
+
+    document.addEventListener('pointerup', event => {
+        if (active && event.pointerId === active.pointerId) stopDrag(true);
+    });
+    document.addEventListener('pointercancel', event => {
+        if (active && event.pointerId === active.pointerId) stopDrag(false);
+    });
+    window.addEventListener('blur', () => stopDrag(true));
+
+    document.addEventListener('dblclick', event => {
+        const handle = event.target?.closest?.('[data-sc-splitter]');
+        if (!handle) return;
+        const key = handle.getAttribute('data-sc-splitter');
+        const cfg = key ? splitters[key] : null;
+        if (!cfg) return;
+        event.preventDefault();
+        resetWidth(cfg, handle);
+    });
+
+    document.addEventListener('keydown', event => {
+        const handle = event.target?.closest?.('[data-sc-splitter]');
+        if (!handle) return;
+        const key = handle.getAttribute('data-sc-splitter');
+        const cfg = key ? splitters[key] : null;
+        if (!cfg) return;
+
+        if (event.key === 'Home') {
+            event.preventDefault();
+            resetWidth(cfg, handle);
+            return;
+        }
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        const target = targetFor(cfg, handle);
+        const current = target?.getBoundingClientRect?.().width || 0;
+        if (current <= 0) return;
+
+        event.preventDefault();
+        const step = event.shiftKey ? 48 : 16;
+        const direction = event.key === 'ArrowRight' ? 1 : -1;
+        const delta = cfg.side === 'left' ? direction * step : -direction * step;
+        applyWidth(key, cfg, current + delta, handle, true);
+    });
+
+    sc.resetSplitters = () => {
+        for (const cfg of Object.values(splitters)) resetWidth(cfg, null);
+    };
+    sc.restoreSplitters = restoreAll;
 })(window.swarmcode);

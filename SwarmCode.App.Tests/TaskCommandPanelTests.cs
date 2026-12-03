@@ -211,6 +211,27 @@ public sealed class TaskCommandPanelTests
         view.InvokeAsync(() => Assert.Single(CaptureProductionFrames(view.Instance),
             frame => frame.FrameType == RenderTreeFrameType.Element && frame.ElementName == "pre").ElementKey);
 
+    [Fact]
+    public async Task HideEntryWhenClosed_stays_hidden_when_idle_and_opens_from_host_actions()
+    {
+        await using var renderer = new BunitContext();
+        var control = new Commands("task", Path.GetFullPath("compact-worktree"));
+        var panel = renderer.Render<BackgroundShellStrip>(p => p
+            .Add(c => c.Control, control)
+            .Add(c => c.SessionId, control.TaskId)
+            .Add(c => c.AttachmentGeneration, 1)
+            .Add(c => c.HideEntryWhenClosed, true));
+
+        Assert.Empty(panel.FindAll(".sess-command"));
+
+        await panel.InvokeAsync(() => panel.Instance.ToggleCommandFromHost());
+        Assert.Single(panel.FindAll(".sess-command"));
+        Assert.Single(panel.FindAll("[aria-label='Command']"));
+
+        await Click(panel, "×");
+        Assert.Empty(panel.FindAll(".sess-command"));
+    }
+
     private static RenderTreeFrame[] CaptureProductionFrames(BackgroundShellStrip strip)
     {
         using var builder = new RenderTreeBuilder();

@@ -23,8 +23,13 @@ internal static class LocalLlmFairScheduler
         var priority = waiting.Min(Priority);
         var eligible = aged.Length > 0 ? aged : waiting.Where(row => Priority(row) == priority);
         return eligible.GroupBy(OwnerKey, StringComparer.Ordinal)
-            .Select(group => group.OrderBy(row => row.QueuedUtc).ThenBy(row => row.Id, StringComparer.Ordinal).First())
+            .Select(group => group
+                .OrderBy(Priority)
+                .ThenBy(row => row.QueuedUtc)
+                .ThenBy(row => row.Id, StringComparer.Ordinal)
+                .First())
             .OrderBy(row => lastServed.TryGetValue(OwnerKey(row), out var sequence) ? sequence : 0)
+            .ThenBy(Priority)
             .ThenBy(row => row.QueuedUtc)
             .ThenBy(row => row.Id, StringComparer.Ordinal)
             .FirstOrDefault();

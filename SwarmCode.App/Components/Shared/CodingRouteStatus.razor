@@ -18,8 +18,8 @@
     }.Where(route => route.Model is not null && DisplayProvider(route.Lane, route.Provider) != route.Provider).ToArray();
 }
 <details class="sess-route-status">
-    <summary>
-        <span>Abliterated fallback · <strong>@FallbackLabel</strong></span>
+    <summary title="@($"Abliterated fallback · {FallbackLabel}")">
+        <span class="sess-route-status__fallback">Abliterated fallback · <strong>@FallbackLabel</strong></span>
         @if (Status.SelectedRoute is { } route)
         {
             <span class="sess-route-status__selected">@(Status.IsRunning ? "Selected route" : route.Provider is null ? "Saved route" : "Last selected route") · @DisplayRoute(route.Lane, route.Provider, route.Model)</span>

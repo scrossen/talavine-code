@@ -48,6 +48,25 @@
     </section>
 
     <section class="sc-card">
+        <h2 class="sc-card__title">Context engine</h2>
+        <p class="sc-card__copy">
+            Searches your repository's markdown docs (<span class="sc-mono">MEMORY.md</span>, <span class="sc-mono">memory/*.md</span>, <span class="sc-mono">docs/*.md</span>),
+            skills (<span class="sc-mono">SKILL.md</span>), saved chats, and matching workspace files into a compact, cited brief on each turn.
+            Changes to <span class="sc-mono">.md</span> files are picked up automatically on the next turn.
+            Turn this off to run without Context Engine retrieval and compare results side by side.
+        </p>
+        @if (!(State.Workspace?.CodingOptions.ContextEngine.Enabled ?? true))
+        {
+            <div class="sc-notice sc-notice--error" role="alert">Context engine is turned off in configuration (<span class="sc-mono">Coding:ContextEngine:Enabled</span>).</div>
+        }
+        <label class="sc-toggle">
+            <input type="checkbox" checked="@State.Preferences.Current.ContextEngineEnabled" disabled="@_busy" @onchange="ToggleContextEngineAsync" aria-label="Use Context Engine" />
+            <span class="sc-toggle__track"></span><span>Use Context Engine for turns and <span class="sc-mono">context.search</span></span>
+        </label>
+        <p class="sc-muted">Takes effect on the next turn. CLI override: <span class="sc-mono">--context-engine</span> / <span class="sc-mono">--no-context-engine</span>.</p>
+    </section>
+
+    <section class="sc-card">
         <div class="sc-row sc-row--between">
             <h2 class="sc-card__title">What Talavine Code knows about you</h2>
             <div class="sc-row">
@@ -257,6 +276,16 @@
         await Task.Run(() => State.Preferences.Update(p => p.PersonalMemoryEnabled = enabled));
         Show(enabled ? "Memory is on." : "Memory is off: nothing new is learned or recalled. Stored memories remain until you forget them.", false);
         await RefreshAsync();
+    }
+
+    private async Task ToggleContextEngineAsync(ChangeEventArgs e)
+    {
+        var enabled = e.Value is true;
+        await Task.Run(() => State.Preferences.Update(p => p.ContextEngineEnabled = enabled));
+        Show(enabled
+            ? "Context engine is on: markdown files, skills, past chats, and matching files will be searched on each turn."
+            : "Context engine is off: no context packs or scans will run on turns.", false);
+        StateHasChanged();
     }
 
     private void StartEdit(MemoryFact fact) { _editing = fact.Id; _editText = fact.Text; _confirmForget = null; }

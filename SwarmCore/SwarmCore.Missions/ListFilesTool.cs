@@ -64,7 +64,7 @@ public sealed class ListFilesTool
                 }))
                 {
                     var isDir = Directory.Exists(file);
-                    var size = isDir ? 0 : new FileInfo(file).Length;
+                    var size = isDir ? 0 : TryGetFileLength(file);
                     entries.Add(new Entry
                     {
                         Path = Path.IsPathFullyQualified(rel)
@@ -77,4 +77,21 @@ public sealed class ListFilesTool
             }
             return new Output { Root = rel, Entries = entries };
         });
+
+    /// <summary>
+    /// Reads file length without letting a Windows reserved-device name (such as a stray
+    /// <c>nul</c> file, which resolves to <c>\\.\nul</c> and throws <see cref="IOException"/>),
+    /// an inaccessible entry, or a file deleted mid-enumeration fail the whole directory listing.
+    /// </summary>
+    internal static long TryGetFileLength(string filePath)
+    {
+        try
+        {
+            return new FileInfo(filePath).Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
 }

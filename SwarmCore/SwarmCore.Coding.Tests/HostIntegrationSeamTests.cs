@@ -115,7 +115,7 @@ public sealed class HostIntegrationSeamTests
     public void Discovery_offers_native_lanes_first_and_tool_loop_fallbacks_last()
     {
         var native = CodingLaneDiscovery.NativeLanes(_ => true);
-        Assert.Equal(["claude", "codex", "gemini-cli"], native.Select(l => l.Name));
+        Assert.Equal(["claude", "codex", "gemini-cli", "grok-build"], native.Select(l => l.Name));
         Assert.All(native, l => Assert.True(l.IsNative));
         Assert.Equal(ClaudeCodeNativeLaneRunner.ProviderId, CodingLaneDiscovery.NativeProviderFor(SubscriptionCliCatalog.ClaudeCodeProvider));
 

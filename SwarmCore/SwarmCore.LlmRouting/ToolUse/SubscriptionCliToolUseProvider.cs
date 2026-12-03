@@ -670,15 +670,39 @@ public sealed class CodexCliToolUseProvider : SubscriptionCliToolUseProviderBase
     protected override string DefaultModel => SubscriptionCliModels.CodexCliDefault;
 }
 
-public sealed class GeminiCliToolUseProvider : SubscriptionCliToolUseProviderBase
+public sealed class GeminiCliToolUseProvider : SubscriptionCliToolUseProviderBase, IToolUseContextWindowSource
 {
+    private readonly GeminiCliLlmProvider _geminiProvider;
+
     public GeminiCliToolUseProvider(
         GeminiCliLlmProvider provider,
         ILogger<GeminiCliToolUseProvider> logger)
         : base(provider, logger)
     {
+        _geminiProvider = provider;
     }
 
     public override string ProviderName => SubscriptionCliProviders.GeminiCli;
     protected override string DefaultModel => SubscriptionCliModels.GeminiCliDefault;
+
+    public Task<int?> GetContextWindowTokensAsync(string model, CancellationToken ct = default)
+    {
+        var executable = _geminiProvider.TryGetActiveExecutablePath();
+        return Task.FromResult<int?>(AntigravityCliProtocol.IsAntigravityExecutable(executable)
+            ? AntigravityCliProtocol.MaxSinglePromptContextWindowTokens
+            : null);
+    }
+}
+
+public sealed class GrokCliToolUseProvider : SubscriptionCliToolUseProviderBase
+{
+    public GrokCliToolUseProvider(
+        GrokCliLlmProvider provider,
+        ILogger<GrokCliToolUseProvider> logger)
+        : base(provider, logger)
+    {
+    }
+
+    public override string ProviderName => SubscriptionCliProviders.GrokCli;
+    protected override string DefaultModel => SubscriptionCliModels.GrokCliDefault;
 }

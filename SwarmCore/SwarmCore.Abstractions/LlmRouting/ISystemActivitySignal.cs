@@ -28,9 +28,8 @@ public sealed record SystemActivitySnapshot(
 
 /// <summary>
 /// Provides system-activity snapshots for dynamic routing decisions. Default
-/// implementation in <c>SwarmCore.LlmRouting</c> returns "user active, clock = now,
-/// power = unknown"; platform-specific apps (MAUI/Windows) can register a richer
-/// implementation that reads idle time and battery state.
+/// implementation in <c>SwarmCore.LlmRouting</c> reads native desktop power and the clock;
+/// platform-specific hosts can supply richer idle-time signals.
 /// </summary>
 public interface ISystemActivitySignal
 {

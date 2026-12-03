@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -50,6 +51,11 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
     private readonly OllamaLlmProvider _runtime;
     private readonly ILogger _logger;
 
+    private static LlmInteractivity Interactivity(ChatToolUseRequest request)
+        => request.Options?.ExecutionSettings?.ContainsKey(LlmReservedExecutionSettings.RequestInteractivity) == true
+            ? LlmReservedExecutionSettings.GetRequestInteractivity(request.Options.ExecutionSettings)
+            : request.Options?.Interactivity ?? LlmInteractivity.Background;
+
     internal OllamaNativeToolUseProvider(OllamaLlmProvider runtime, ILogger logger)
     {
         _runtime = runtime;
@@ -72,6 +78,8 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
 
     public async Task<ChatToolUseResponse> ChatAsync(ChatToolUseRequest request, CancellationToken ct)
     {
+        using var powerProtection = _runtime.ProtectPower(Interactivity(request), ct, out var powerToken);
+        ct = powerToken;
         var model = RequireModel(request);
         var nameMap = OpenAIStyleToolUseProvider.BuildNameMap(request);
         var turn = BuildTurn(request, model, stream: false);
@@ -107,6 +115,8 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
         ChatToolUseRequest request,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        using var powerProtection = _runtime.ProtectPower(Interactivity(request), ct, out var powerToken);
+        ct = powerToken;
         var model = RequireModel(request);
         var nameMap = OpenAIStyleToolUseProvider.BuildNameMap(request);
         var turn = BuildTurn(request, model, stream: true);
@@ -115,6 +125,10 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
         var toolCalls = new List<ToolUsePart>();
         var evidence = new ToolUseResponseEvidence();
         JsonObject? final = null;
+        var outputUpdates = 0;
+        long lastProgressTimestamp = 0;
+
+        yield return new ModelInferenceProgressEvent("Waiting for Ollama to start responding…");
 
         // The connection is released before the final event, so a consumer
         // acting on the stopped message holds nothing open.
@@ -130,13 +144,29 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
 
                 if (chunk["message"] is JsonObject message)
                 {
-                    if ((string?)message["thinking"] is { Length: > 0 } thought)
+                    var thought = (string?)message["thinking"];
+                    var delta = (string?)message["content"];
+                    var calls = ReadToolCalls(message, nameMap);
+                    if (thought is { Length: > 0 } || delta is { Length: > 0 } || calls.Count > 0)
+                    {
+                        outputUpdates++;
+                        if (lastProgressTimestamp == 0
+                            || Stopwatch.GetElapsedTime(lastProgressTimestamp) >= TimeSpan.FromSeconds(5))
+                        {
+                            lastProgressTimestamp = Stopwatch.GetTimestamp();
+                            yield return new ModelInferenceProgressEvent(outputUpdates == 1
+                                ? "Ollama has started responding…"
+                                : $"Ollama is still responding. Received {outputUpdates:N0} updates.");
+                        }
+                    }
+
+                    if (thought is { Length: > 0 })
                     {
                         reasoning.Append(thought);
                         yield return new ReasoningDeltaEvent(thought);
                     }
 
-                    if ((string?)message["content"] is { Length: > 0 } delta)
+                    if (delta is { Length: > 0 })
                     {
                         text.Append(delta);
                         yield return new TextDeltaEvent(delta);
@@ -144,7 +174,7 @@ public sealed class OllamaNativeToolUseProvider : ILocalInferenceToolUseProvider
 
                     // Ollama parses a tool call from the model's output and
                     // streams it whole, never as argument fragments.
-                    foreach (var call in ReadToolCalls(message, nameMap))
+                    foreach (var call in calls)
                     {
                         toolCalls.Add(call);
                         yield return new ToolUseStartedEvent(call.Id, call.Name);

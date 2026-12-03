@@ -5,13 +5,19 @@ namespace SwarmCore.Abstractions.Processes;
 /// <summary>Resolves physical filesystem aliases before deriving process coordination namespaces.</summary>
 public static class PhysicalPathIdentity
 {
-    public static string Resolve(string profilePath)
+    public static string Resolve(string profilePath) => ResolveCore(profilePath, requireExistingPath: false);
+
+    /// <summary>Resolves an existing location for a scope check and fails if it cannot be inspected.</summary>
+    public static string ResolveExisting(string path) => ResolveCore(path, requireExistingPath: true);
+
+    private static string ResolveCore(string profilePath, bool requireExistingPath)
     {
         var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profilePath));
         var isDirectory = Directory.Exists(fullPath);
         var isFile = File.Exists(fullPath);
         if (!isDirectory && !isFile)
         {
+            if (requireExistingPath) throw new IOException("The physical filesystem location could not be resolved.");
             return NormalizeCanonicalPath(fullPath);
         }
 
@@ -24,11 +30,17 @@ public static class PhysicalPathIdentity
             // of imposing a maximum number of valid path transformations.
             var current = fullPath;
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            while (visited.Add(current))
+            while (true)
             {
+                if (!visited.Add(current))
+                {
+                    if (requireExistingPath) throw new IOException("The filesystem location contains a cyclic alias.");
+                    break;
+                }
                 var root = Path.GetPathRoot(current);
                 if (string.IsNullOrWhiteSpace(root))
                 {
+                    if (requireExistingPath) throw new IOException("The filesystem location has no root.");
                     return NormalizeCanonicalPath(current);
                 }
 
@@ -69,12 +81,14 @@ public static class PhysicalPathIdentity
                 }
             }
 
-            return NormalizeCanonicalPath(current);
+            return requireExistingPath
+                ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(current))
+                : NormalizeCanonicalPath(current);
         }
-        catch (Exception ex) when (ex is IOException
+        catch (Exception ex) when (!requireExistingPath && ex is (IOException
                                    or UnauthorizedAccessException
                                    or System.Security.SecurityException
-                                   or NotSupportedException)
+                                   or NotSupportedException))
         {
             // A path that exists but cannot be inspected still gets a stable,
             // platform-normalized namespace. Normal profile startup requires

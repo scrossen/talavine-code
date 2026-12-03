@@ -121,7 +121,7 @@ builder.Configuration
     .AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.json"), optional: true, reloadOnChange: false)
     .AddJsonFile(dataPaths.UserConfigPath, optional: true, reloadOnChange: false)
     .AddEnvironmentVariables("SWARMCODE_")
-    .AddInMemoryCollection(BuildOverrides(repoRoot, dataPaths));
+    .AddInMemoryCollection(BuildOverrides(repoRoot, dataPaths, cli.ContextEngine));
 
 // Framework and SwarmCore logs go to <data>/logs/swarmcode.log so they never interleave with the chat stream.
 builder.Logging.ClearProviders();
@@ -177,6 +177,46 @@ if (cli.ListLanes)
 }
 
 using var runCts = new CancellationTokenSource();
+if (cli.InstallCli is { } installTarget)
+{
+    if (!CodingLaneDiscovery.TryResolveSubscriptionCli(installTarget, out var descriptor))
+    {
+        Console.Error.WriteLine($"Unknown subscription CLI '{installTarget}'. Available: claude, codex, gemini-cli, grok-build.");
+        return 2;
+    }
+    var installer = host.Services.GetRequiredService<SubscriptionCliInstaller>();
+    ConsoleCancelEventHandler cancelInstall = (_, e) => { e.Cancel = true; runCts.Cancel(); };
+    Console.CancelKeyPress += cancelInstall;
+    try
+    {
+        var progress = new Progress<string>(line =>
+        {
+            if (!string.IsNullOrWhiteSpace(line)) Console.WriteLine(line);
+        });
+        var outcome = await installer.EnsureInstalledAsync(installTarget, progress, runCts.Token);
+        if (!outcome.Succeeded)
+        {
+            Console.Error.WriteLine(outcome.ErrorSummary ?? $"Could not install {descriptor.DisplayName}.");
+            return 1;
+        }
+        var version = string.IsNullOrWhiteSpace(outcome.Status.Version) ? "" : $" ({outcome.Status.Version})";
+        var verb = outcome.AlreadyInstalled ? "already installed" : "installed";
+        Console.WriteLine($"{descriptor.DisplayName} is {verb}{version} at {outcome.Status.ExecutablePath}.");
+        Console.WriteLine($"Lanes: {descriptor.NativeLaneName} (native), {descriptor.ToolLoopLaneName} (fallback).");
+        if (outcome.NeedsLogin)
+            Console.WriteLine($"Sign in before running: `{descriptor.LoginCommandHint}` (or `/login {descriptor.NativeLaneName}` in interactive mode).");
+        else if (outcome.IsReady)
+            Console.WriteLine("Ready to use.");
+        return 0;
+    }
+    catch (OperationCanceledException) when (runCts.IsCancellationRequested)
+    {
+        Console.Error.WriteLine("Install cancelled.");
+        return 130;
+    }
+    finally { Console.CancelKeyPress -= cancelInstall; }
+}
+
 if (cli.ListModels)
 {
     ConsoleCancelEventHandler cancelProbe = (_, e) => { e.Cancel = true; runCts.Cancel(); };
@@ -201,8 +241,53 @@ try
         if (lanes is null) return 1;
         if (lanes.Resolve(cli.Lane) is null)
         {
-            Console.Error.WriteLine($"Unknown lane '{cli.Lane}'. Available: {string.Join(", ", lanes.Lanes.Select(l => l.Name))}");
-            return 2;
+            if (CodingLaneDiscovery.TryResolveSubscriptionCli(cli.Lane, out var missingCli)
+                && !CodingLaneDiscovery.IsCliInstalled(missingCli.ProviderName))
+            {
+                var shouldInstall = autoApprove;
+                if (!shouldInstall && !Console.IsInputRedirected)
+                {
+                    Console.Error.Write($"{missingCli.DisplayName} ({missingCli.NpmPackage}) is not installed yet. Install it now? [Y/n] ");
+                    var reply = Console.ReadLine()?.Trim();
+                    shouldInstall = string.IsNullOrEmpty(reply)
+                        || reply.Equals("y", StringComparison.OrdinalIgnoreCase)
+                        || reply.Equals("yes", StringComparison.OrdinalIgnoreCase);
+                }
+                if (!shouldInstall)
+                {
+                    Console.Error.WriteLine($"{missingCli.DisplayName} is not installed. Run `swarmcode --install-cli {missingCli.NativeLaneName}` to install it.");
+                    return 2;
+                }
+
+                Console.Error.WriteLine($"[setup] Installing {missingCli.DisplayName} ({missingCli.NpmPackage})...");
+                var installer = host.Services.GetRequiredService<SubscriptionCliInstaller>();
+                var progress = new Progress<string>(line =>
+                {
+                    if (!string.IsNullOrWhiteSpace(line)) Console.Error.WriteLine($"[setup] {line}");
+                });
+                var installed = await installer.EnsureInstalledAsync(missingCli.ProviderName, progress);
+                if (!installed.Succeeded)
+                {
+                    Console.Error.WriteLine($"[setup] Could not install {missingCli.DisplayName}: {installed.ErrorSummary}");
+                    return 1;
+                }
+                lanes = await DiscoverLanesAsync(host.Services);
+                if (lanes is null || lanes.Resolve(cli.Lane) is null)
+                {
+                    Console.Error.WriteLine($"[setup] Installed {missingCli.DisplayName}, but lane '{cli.Lane}' is still unavailable in the current lane configuration.");
+                    return 1;
+                }
+                if (installed.NeedsLogin)
+                {
+                    Console.Error.WriteLine($"[setup] Installed {missingCli.DisplayName}. Sign in with `{missingCli.LoginCommandHint}` before running turns on {cli.Lane}.");
+                    if (nonInteractive) return 1;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"Unknown lane '{cli.Lane}'. Available: {string.Join(", ", lanes.Lanes.Select(l => l.Name))}");
+                return 2;
+            }
         }
     }
 
@@ -365,9 +450,14 @@ static async Task<CodingLaneSet?> DiscoverLanesAsync(IServiceProvider services)
 }
 
 /// <summary>Repository root plus the MCP bridge launch: this executable in --mcp-server mode, so native lanes get the vault.</summary>
-static Dictionary<string, string?> BuildOverrides(string repoRoot, SwarmCodeDataPaths dataPaths)
+static Dictionary<string, string?> BuildOverrides(string repoRoot, SwarmCodeDataPaths dataPaths, bool? contextEngineOverride = null)
 {
     var overrides = new Dictionary<string, string?> { ["Coding:RepositoryRoot"] = repoRoot };
+    if (contextEngineOverride is { } enabled)
+    {
+        overrides["Coding:ContextEngine:Enabled"] = enabled ? "true" : "false";
+        overrides[SwarmCode.Hosting.Context.SwarmCodeContextEngineAvailability.OverrideKey] = enabled ? "true" : "false";
+    }
     SwarmCode.Hosting.Mcp.McpBridgeLocator.AddOverrides(overrides, dataPaths);
     return overrides;
 }

@@ -81,6 +81,10 @@ public sealed partial class EvidenceConnectionIndex
                             CultureInfo.InvariantCulture, out var amount)) continue;
                         canonical = match.Value[0] + amount.ToString("0.00", CultureInfo.InvariantCulture);
                     }
+                    else if (!IsMeaningfulIdentifier(canonical))
+                    {
+                        continue;
+                    }
                     var key = kind + ":" + canonical;
                     // Keep a readable excerpt around the match. The exact UTF-16 range
                     // and quote survive even for very long single-line records.
@@ -127,10 +131,76 @@ public sealed partial class EvidenceConnectionIndex
                 return new EvidenceConnection(key, label.Label, label.Kind, origins, rows.Count, deepestPage);
             })
             .Where(item => item.Sources > 1)
-            .OrderBy(item => item.Kind == "Identifier" ? 0 : 1)
-            .ThenBy(item => item.Sources)
+            .OrderByDescending(item => item.Sources)
+            .ThenBy(item => item.Kind == "Identifier" ? 0 : 1)
             .ThenByDescending(item => item.DeepestPage)
             .ThenBy(item => item.Key, StringComparer.Ordinal)
             .ToArray();
+    }
+
+    private static readonly HashSet<string> NoiseIdentifierPrefixes = new(StringComparer.Ordinal)
+    {
+        "DATED", "DATE", "PAGE", "PAGES", "LINE", "LINES", "PHONE", "FAX", "TEL", "EXT",
+        "SUITE", "STE", "BOX", "UNIT", "APT", "FLOOR", "BLDG", "ROOM", "FILE", "COPY",
+        "DRAFT", "ITEM", "PART", "RULE", "CODE", "FORM", "YEAR", "MONTH", "WEEK", "DAYS",
+        "TIME", "TOTAL", "NET", "TAX", "FEE", "CHECK", "PAID", "DUE", "SENT", "FROM",
+        "MAIL", "EMAIL", "COUNTER", "SIGNED", "FILED", "ENTER", "ORDER", "STATE", "COUNTY",
+        "CITY", "ZIP", "USA", "NORTH", "SOUTH", "EAST", "WEST", "ROAD", "AVE", "BLVD",
+        "STREET", "DRIVE", "LANE", "COURT", "HTTP", "HTTPS", "UTF", "ISO", "MIME",
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "SEPT", "OCT", "NOV", "DEC",
+        "JANUARY", "FEBRUARY", "MARCH", "APRIL", "JUNE", "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+        "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN",
+        "ARIZONA", "CALIFORNIA", "COLORADO", "FLORIDA", "GEORGIA", "ILLINOIS", "INDIANA",
+        "MICHIGAN", "MINNESOTA", "NEVADA", "NEWYORK", "OREGON", "TEXAS", "UTAH", "VIRGINIA", "WASHINGTON"
+    };
+
+    /// <summary>
+    /// Reject PDF line-wrap accidents (e.g. "ARIZONA85004", "SANTILLI1220"),
+    /// document header stamps ("DATED/1144", "COUNTER-041726"), and bare year ranges
+    /// while preserving genuine case, account, invoice, policy, and transaction IDs.
+    /// </summary>
+    internal static bool IsMeaningfulIdentifier(string canonical)
+    {
+        if (string.IsNullOrWhiteSpace(canonical) || canonical.Length < 5) return false;
+
+        // Extract leading letters (if any)
+        var letterCount = 0;
+        while (letterCount < canonical.Length && char.IsLetter(canonical[letterCount]))
+            letterCount++;
+
+        var hasSeparator = canonical.IndexOfAny(['-', '/']) >= 0;
+        if (letterCount > 0)
+        {
+            var prefix = canonical[..letterCount];
+            if (NoiseIdentifierPrefixes.Contains(prefix)) return false;
+
+            if (!hasSeparator)
+            {
+                // Unseparated alphanumeric IDs like CV2024002168 or BATES001234
+                // have a compact prefix (<=5 letters) and >=5 trailing digits.
+                // Longer English words glued to 4-5 digit ZIP/street numbers fail this check.
+                var trailingDigits = canonical.Length - letterCount;
+                if (letterCount > 5 || trailingDigits < 5) return false;
+                if (letterCount == 5 && trailingDigits < 6) return false;
+            }
+            else
+            {
+                // Separated IDs like CV2026-001060, TXN-942556, AG-524879 have compact prefixes (<=5 letters).
+                // Words >5 letters before a hyphen/slash (e.g. COUNTER-041726) are prose stamps.
+                if (letterCount > 5) return false;
+                // Slash-separated "WORD/1234" stamps need a short code prefix (<=3 letters)
+                if (canonical.Contains('/') && letterCount > 3 && !canonical.Contains('-')) return false;
+            }
+        }
+        else if (canonical.Length == 9 && (canonical[4] == '-' || canonical[4] == '/'))
+        {
+            // Reject bare year ranges like 2024-2025 or 2025/2026
+            if (int.TryParse(canonical.AsSpan(0, 4), CultureInfo.InvariantCulture, out var y1)
+                && int.TryParse(canonical.AsSpan(5, 4), CultureInfo.InvariantCulture, out var y2)
+                && y1 is >= 1900 and <= 2099 && y2 is >= 1900 and <= 2099)
+                return false;
+        }
+
+        return true;
     }
 }

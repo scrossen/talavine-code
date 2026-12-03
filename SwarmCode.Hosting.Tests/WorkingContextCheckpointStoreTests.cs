@@ -137,4 +137,85 @@ public class WorkingContextCheckpointStoreTests : TempDirTest
         Assert.IsType<CodingWorkingContextSourceValidator>(sp.GetRequiredService<IWorkingContextSourceValidator>());
         Assert.NotNull(sp.GetRequiredService<WorkingContextCheckpointManager>());
     }
+
+    [Fact]
+    public async Task Validator_AcceptsFreshCodingContextPack_AndAllowsTurnOnlyCompactionWhenWorkspaceFileChanges()
+    {
+        var filePath = Path.Combine(Tmp, "notes.md");
+        File.WriteAllText(filePath, "# Architecture\nOriginal content.");
+        var sha = SwarmCore.Coding.Context.CodingMarkdownCache.TryComputeLiveSha256(filePath, 256 * 1024);
+        Assert.False(string.IsNullOrWhiteSpace(sha));
+
+        var pack = new SwarmCore.Abstractions.Context.ContextPack
+        {
+            Purpose = "coding-turn",
+            Audience = "coding-agent",
+            Audit = new SwarmCore.Abstractions.Context.ContextPackAuditResult { Passed = true },
+            Sources =
+            [
+                new SwarmCore.Abstractions.Context.ContextSource
+                {
+                    Id = "md-1",
+                    Kind = "markdown",
+                    Uri = filePath,
+                    Title = "notes.md",
+                    SourceVersion = sha,
+                }
+            ],
+            Items =
+            [
+                new SwarmCore.Abstractions.Context.ContextItem
+                {
+                    Id = "item-1",
+                    Kind = "coding-markdown",
+                    Text = "Original content.",
+                    SourceIds = ["md-1"],
+                }
+            ],
+        };
+
+        var validator = new CodingWorkingContextSourceValidator();
+        var time = new ManualTime();
+        var checkpoint = Checkpoint(1, time) with { SourceProofComplete = true, SourcePacks = [pack] };
+
+        // Fresh coding-turn context pack validates so compaction persists and succeeds.
+        var fresh = await validator.ValidateAsync(checkpoint, checkpoint.Authority);
+        Assert.True(fresh.Valid);
+
+        // Editing the cited file mid-turn invalidates cross-turn replay while allowing turn-only compaction.
+        File.WriteAllText(filePath, "# Architecture\nModified during turn.");
+        var stale = await validator.ValidateAsync(checkpoint, checkpoint.Authority);
+        Assert.False(stale.Valid);
+        Assert.Equal("checkpoint-source-changed-or-unavailable", stale.Reason);
+        Assert.True(stale.AllowTurnOnlyCompaction);
+
+        // Account-scoped packs still fail closed without turn-only fallback.
+        var mailPack = new SwarmCore.Abstractions.Context.ContextPack { Purpose = "mail", Audience = "agent" };
+        var rejected = await validator.ValidateAsync(checkpoint with { SourcePacks = [mailPack] }, checkpoint.Authority);
+        Assert.False(rejected.Valid);
+        Assert.Equal("checkpoint-source-revalidation-unavailable", rejected.Reason);
+        Assert.False(rejected.AllowTurnOnlyCompaction);
+
+        // WorkingContextCheckpointManager marks LastPublicationWasTurnOnly without persisting stale disk state.
+        var store = new FileWorkingContextCheckpointStore(Paths, time: time);
+        var manager = new WorkingContextCheckpointManager(store, validator);
+        var state = new WorkingContextState(Identity, checkpoint.Authority);
+        state.SourcePacks.Add(pack);
+        var compacted = new WorkingContextCompactionResult(
+            [SwarmCore.Abstractions.LlmRouting.ChatMessage.Text(SwarmCore.Abstractions.LlmRouting.ChatRole.User, "short")],
+            new WorkingContextSnapshot([], [], [], [], [], []),
+            OriginalCharacters: 500,
+            CompactedCharacters: 50,
+            CompactedMessageCount: 2,
+            UsedDeterministicFallback: true);
+        var published = await manager.PublishAsync(
+            state,
+            compacted,
+            [SwarmCore.Abstractions.LlmRouting.ChatMessage.Text(SwarmCore.Abstractions.LlmRouting.ChatRole.User, new string('x', 500))],
+            CancellationToken.None,
+            isCompaction: true);
+        Assert.False(published);
+        Assert.True(state.LastPublicationWasTurnOnly);
+        Assert.Equal(WorkingContextLoadStatus.Missing, (await store.LoadAsync(Identity)).Status);
+    }
 }

@@ -120,16 +120,19 @@ public class LaneSeederTests
     public void Both_clis_installed_seed_native_lanes_first_and_tool_fallbacks_last()
     {
         var lanes = Seed(_ => true);
-        Assert.Equal(["claude", "codex", "gemini-cli", "openai", "claude-tools", "codex-tools", "gemini-tools"], lanes.Select(l => l.Name));
-        Assert.Equal(GeminiCliNativeLaneRunner.ProviderId, lanes[2].Provider);
+        Assert.Equal(["claude", "codex", "gemini-cli", "grok-build", "openai", "claude-tools", "codex-tools", "gemini-tools", "grok-tools"], lanes.Select(l => l.Name));
         Assert.Equal(ClaudeCodeNativeLaneRunner.ProviderId, lanes[0].Provider);
         Assert.Equal(CodexNativeLaneRunner.ProviderId, lanes[1].Provider);
-        Assert.True(lanes[0].IsNative && lanes[1].IsNative);
-        Assert.Equal(SubscriptionCliCatalog.ClaudeCodeProvider, lanes[4].Provider);
-        Assert.Equal(SubscriptionCliCatalog.CodexCliProvider, lanes[5].Provider);
-        Assert.Equal(SubscriptionCliCatalog.GeminiCliProvider, lanes[6].Provider);
-        Assert.False(lanes[4].IsNative);
-        Assert.False(lanes[6].IsNative);
+        Assert.Equal(GeminiCliNativeLaneRunner.ProviderId, lanes[2].Provider);
+        Assert.Equal(GrokBuildNativeLaneRunner.ProviderId, lanes[3].Provider);
+        Assert.True(lanes[0].IsNative && lanes[1].IsNative && lanes[2].IsNative && lanes[3].IsNative);
+        Assert.Equal(SubscriptionCliCatalog.ClaudeCodeProvider, lanes[5].Provider);
+        Assert.Equal(SubscriptionCliCatalog.CodexCliProvider, lanes[6].Provider);
+        Assert.Equal(SubscriptionCliCatalog.GeminiCliProvider, lanes[7].Provider);
+        Assert.Equal(SubscriptionCliCatalog.GrokCliProvider, lanes[8].Provider);
+        Assert.False(lanes[5].IsNative);
+        Assert.False(lanes[7].IsNative);
+        Assert.False(lanes[8].IsNative);
     }
 
     [Fact]
@@ -146,5 +149,42 @@ public class LaneSeederTests
         var options = new CodingLaneOptions { Lanes = [new("mine", "OpenRouter", "x")] };
         new DefaultLaneSeeder(new NoKeys(), new LlmProvidersOptions(), _ => true).PostConfigure(null, options);
         Assert.Single(options.Lanes);
+    }
+
+    private sealed class MultiKeys(params string[] providers) : ILlmApiKeyProvider
+    {
+        private readonly HashSet<string> _providers = new(providers, StringComparer.OrdinalIgnoreCase);
+        public Task<string?> GetApiKeyAsync(string providerName) => Task.FromResult<string?>(_providers.Contains(providerName) ? "sk-test" : null);
+        public Task SetApiKeyAsync(string providerName, string apiKey) => Task.CompletedTask;
+        public Task<bool> HasApiKeyAsync(string providerName) => Task.FromResult(_providers.Contains(providerName));
+    }
+
+    [Fact]
+    public void Provider_picker_shows_top_level_providers_and_hides_tool_and_decline_fallback_lanes()
+    {
+        var options = new CodingLaneOptions();
+        new DefaultLaneSeeder(
+            new MultiKeys("OpenAI", "Gemini", "OpenRouter", "Venice"),
+            new LlmProvidersOptions(),
+            _ => true).PostConfigure(null, options);
+
+        var picker = CodingLaneSelections.ForPicker(options.Lanes.OrderBy(l => l.Priority).ToArray());
+
+        Assert.Equal(
+            ["Claude", "ChatGPT", "Gemini", "Grok", "OpenAI", "Gemini API", "OpenRouter", "Venice"],
+            picker.Select(l => l.SelectionLabel).ToArray());
+        Assert.Equal(
+            ["claude", "codex", "gemini-cli", "grok-build", "openai", "gemini", "openrouter", "venice"],
+            picker.Select(l => l.Name).ToArray());
+
+        // Without CLI installed, the BYOK Gemini lane keeps the clean top-level "Gemini" label.
+        var apiOnly = new CodingLaneOptions();
+        new DefaultLaneSeeder(
+            new MultiKeys("Gemini", "Venice"),
+            new LlmProvidersOptions(),
+            _ => false).PostConfigure(null, apiOnly);
+        Assert.Equal(
+            ["Gemini", "Venice"],
+            CodingLaneSelections.ForPicker(apiOnly.Lanes.OrderBy(l => l.Priority).ToArray()).Select(l => l.SelectionLabel).ToArray());
     }
 }

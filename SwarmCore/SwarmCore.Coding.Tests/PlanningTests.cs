@@ -218,11 +218,12 @@ public sealed class PlanningTests
     }
 
     [Fact]
-    public void Only_claude_code_claims_a_verified_plan_mode()
+    public void Verified_plan_mode_support_matches_native_runner_capabilities()
     {
         var options = Options.Create(new CodingOptions());
         Assert.True(((INativeLaneRunner)new ClaudeCodeNativeLaneRunner(null!, null!, options, NullLogger<ClaudeCodeNativeLaneRunner>.Instance)).SupportsPlanMode);
-        Assert.False(((INativeLaneRunner)new GeminiCliNativeLaneRunner(null!, null!, options, NullLogger<GeminiCliNativeLaneRunner>.Instance)).SupportsPlanMode);
+        Assert.True(((INativeLaneRunner)new GeminiCliNativeLaneRunner(null!, null!, options, NullLogger<GeminiCliNativeLaneRunner>.Instance)).SupportsPlanMode);
+        Assert.True(((INativeLaneRunner)new GrokBuildNativeLaneRunner(null!, null!, options, NullLogger<GrokBuildNativeLaneRunner>.Instance)).SupportsPlanMode);
         Assert.False(((INativeLaneRunner)new CodexNativeLaneRunner(null!, null!, options, NullLogger<CodexNativeLaneRunner>.Instance)).SupportsPlanMode);
     }
 

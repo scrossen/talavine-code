@@ -69,8 +69,6 @@ public partial class LlmRouter
         var selected = await TryGetModelScoutDefaultAsync(
             functionType, prompt, context, requiresVision, constrained,
             retryStalledCandidateEvidence: context.Interactivity == LlmInteractivity.UserWaiting
-                && constrained.RequireCurrentFunctionEvidence
-                && constrained.BlockWeakerPolicyFallback
                 && constrained.ModelRequest is null
                 && string.IsNullOrWhiteSpace(constrained.OverrideProvider)
                 && string.IsNullOrWhiteSpace(constrained.OverrideModel)).ConfigureAwait(false);

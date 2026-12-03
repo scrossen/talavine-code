@@ -37,7 +37,8 @@ public sealed class OllamaCodingLaneSource(IOptions<CodingLaneOptions> options, 
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var baseline = CodingLaneSet.From(options.Value);
+            var mergedCliLanes = CodingLaneDiscovery.MergeInstalledCliLanes(options.Value.Lanes, options.Value.AutoSeeded);
+            var baseline = CodingLaneSet.From(options.Value) with { Lanes = mergedCliLanes };
             var document = store.Read();
             var configured = document.Sources.FirstOrDefault(s => s.Kind == "Ollama");
             var endpoint = ollama.Value.Endpoint;

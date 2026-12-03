@@ -45,6 +45,7 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
     private long _nextActivityId;
     private long _nextExclusiveSessionId;
     private ExclusiveSession? _exclusiveSession;
+    internal LocalInferencePowerPolicy PowerPolicy { get; set; } = LocalInferencePowerPolicy.Default;
 
     public LocalLlmRuntimeManager(
         ILogger<LocalLlmRuntimeManager>? logger = null,
@@ -63,6 +64,7 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
 
     public void ApplyExecutionPolicy(LocalLlmRuntimeRequest request, IDictionary<string, object> executionSettings)
     {
+        executionSettings[LlmReservedExecutionSettings.RequestInteractivity] = request.Interactivity;
         if (executionSettings.ContainsKey("keep_alive")) return;
         if (!OllamaProviderFamily.IsOllamaFamily(request.ProviderName)) return;
 
@@ -74,6 +76,7 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
     public async Task<IDisposable> AcquireAsync(LocalLlmRuntimeRequest request, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        PowerPolicy.CheckAdmission(request.Interactivity);
         if (TryAcquireNestedExclusive(request, out var nestedLease)) return nestedLease;
         if (!Enum.IsDefined(request.SchedulingClass)) throw new ArgumentOutOfRangeException(nameof(request));
         // The caller owns its deadline. A foreground request may need to wait
@@ -149,6 +152,7 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            PowerPolicy.CheckAdmission(request.Interactivity);
             // Publish all waiters before selecting a process contender. A queued background
             // request must not keep the process semaphore ahead of a later routing decision.
             if (!IsSelected(entry))
@@ -168,6 +172,7 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
                     admitted: () => _queueJournal.RecordService(entry.Read()
                         ?? throw new OperationCanceledException(ct))).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
+                PowerPolicy.CheckAdmission(request.Interactivity);
                 Interlocked.Increment(ref _activeRequests);
                 return new CompositeLease(new Releaser(this, high), machine);
             }

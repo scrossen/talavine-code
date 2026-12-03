@@ -55,6 +55,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
     /// on the user's consent, which is not the tool being silent.
     /// </summary>
     internal TimeSpan ToolSilenceBudget { get; init; } = DefaultToolSilenceBudget;
+    internal SwarmCore.LlmRouting.Services.LocalInferencePowerPolicy PowerPolicy { get; init; }
+        = SwarmCore.LlmRouting.Services.LocalInferencePowerPolicy.Default;
 
     // Per-turn budget for waiting on a temporarily unavailable Model Scout
     // route. Route proof/installation normally recovers in seconds; without a
@@ -254,9 +256,10 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             {
                 var legacy = await _contextCheckpoints.RevalidateLegacyAsync(contextState, durableHistory, ct).ConfigureAwait(false);
                 providerTranscript = [.. legacy.Messages, userMessage];
-                contextState.SourcePacks.AddRange(legacy.SourcePacks);
+                contextState.MergeSourcePacks(legacy.SourcePacks, incomingIsOlder: true);
                 contextState.SourceProofComplete &= legacy.SourceProofComplete;
-                contextState.ReconstructionReason = legacy.Reason;
+                if (!string.IsNullOrWhiteSpace(legacy.Reason))
+                    contextState.ReconstructionReason = legacy.Reason;
             }
             yield return new WorkingContextContinuationEvent(contextState.Generation,
                 restored.Status == WorkingContextLoadStatus.Available ? "durable-checkpoint" : "reconstruction", restored.Reason);
@@ -350,7 +353,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             {
                 IrreducibleInputTokens = (int)Math.Min(
                     int.MaxValue,
-                    ((long)(session.Profile.SystemPrompt?.Length ?? 0) + routingUserRequest.Length + 3) / 4),
+                    ((long)(session.Profile.SystemPrompt?.Length ?? 0)
+                     + (session.WorkingContext?.EphemeralTurnContextBlock?.Length ?? 0)
+                     + routingUserRequest.Length + 3) / 4),
                 ExpectedToolResultTokens = toolsOffered ? ExpectedToolRoundTokens : null,
             });
         yield return new UserMessageAppendedEvent(userTextPreview);
@@ -378,12 +383,22 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             IReadOnlyList<ChatMessage> summaryInput = canonicalPrefix >= 0 && session.WorkingContext?.NeutralProjection is { } neutralPrefix
                 ? [..neutralPrefix, ..providerTranscript.Skip(canonicalPrefix + 1)] : providerTranscript;
             if (computerBinding is not null) summaryInput = ComputerToolProjection.ToFunctionMessages(summaryInput);
+            var routeProvider = contextRequest?.Options?.OverrideProvider ?? session.Profile.Provider;
+            var routeModel = contextRequest?.Options?.OverrideModel ?? session.Profile.Model;
+            var isLocalInferenceRoute = activeLocalRoute is not null
+                || (LlmProviderLocalityPolicy.IsLocalProviderName(routeProvider)
+                    && !OllamaModelLocalityPolicy.IsCloudBacked(routeModel));
+            var isSubscriptionCliRoute = !string.IsNullOrWhiteSpace(routeProvider)
+                && SubscriptionCliCatalog.IsSubscriptionCliProvider(routeProvider);
             var semantic = await _workingContextCompactor!.CompactAsync(
                 new WorkingContextCompactionRequest(summaryInput, reason,
                     PreserveFromIndex: Math.Max(Math.Min(currentTurnProviderStart, summaryInput.Count - 1), summaryInput.Count - 4),
                     // The last routed request lets a summarizer replay the exact cached prefix.
                     LastRequest: contextRequest,
-                    AllowModelSummary: activeLocalRoute is null), cancellationToken).ConfigureAwait(false);
+                    // Local runtimes share one GPU/CPU slot with the turn itself, and subscription CLIs
+                    // spawn a fresh process per call without cross-process prefix caching; a model-backed
+                    // summary side call routinely hits the 45s timeout and falls back deterministically.
+                    AllowModelSummary: !isLocalInferenceRoute && !isSubscriptionCliRoute), cancellationToken).ConfigureAwait(false);
             if (semantic is null) return null;
             var applicationCandidate = semantic;
             // Rebuild server history only at an acknowledged response boundary. Unsent
@@ -840,6 +855,24 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             toolsById.Clear(); discoverableToolsById.Clear(); toolDefs.Clear();
         }
 
+        int CurrentTurnIndexIn(IReadOnlyList<ChatMessage> messages)
+        {
+            for (var i = messages.Count - 1; i >= 0; i--)
+                if (ReferenceEquals(messages[i], userMessage)) return i;
+            var candidate = messages.Count - CurrentTurnMessageCount();
+            if (candidate >= 0 && candidate < messages.Count && messages[candidate].Role == ChatRole.User)
+                return candidate;
+            return -1;
+        }
+        IReadOnlyList<ChatMessage> BuildOutboundMessages()
+        {
+            var trimmed = TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit));
+            var withFreshness = BuildRequestMessagesWithTurnFreshness(trimmed, session.WorkingContext, CurrentTurnIndexIn(trimmed));
+            return hasRequiredEvidenceForSynthesis && !string.IsNullOrWhiteSpace(requiredEvidenceResultForSynthesis)
+                ? BuildRequiredEvidenceSynthesisMessages(userMessage, requiredEvidenceResultForSynthesis, withFreshness)
+                : withFreshness;
+        }
+
         // The host-required first tool must be the first EFFECTFUL call. An admitted read-only
         // call before it (for example reading existing drafts) has no effect and is allowed;
         // the requirement stays pending until the required tool itself is dispatched.
@@ -1147,19 +1180,16 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     // user data so synthesis cannot honestly claim it was absent.
                     Messages = nativePreviousResponseId is not null && (nativeProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent || steeringSession?.Transport is not null || computerDescriptor is not null)
                         ? nativeContinuationInput.ToArray()
-                        : hasRequiredEvidenceForSynthesis
-                               && !string.IsNullOrWhiteSpace(requiredEvidenceResultForSynthesis)
-                        ? BuildRequiredEvidenceSynthesisMessages(
-                            userMessage,
-                            requiredEvidenceResultForSynthesis,
-                            TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit)))
-                        : TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit)),
+                        : BuildOutboundMessages(),
                     // Snapshot the active schema set for this physical call.
                     // Later same-turn discovery must not mutate a request that
                     // a provider, audit sink, or test is still observing.
                     Tools = isWrapUpIteration && computerDescriptor is null ? [] : toolDefs.ToList(),
                     RequireToolCall = !isWrapUpIteration
-                                      && (requiredFirstPending || iter == 0 && (session.RequireFirstToolCall || session.RequiredFirstToolId is not null))
+                                      && (requiredFirstPending
+                                          || iter == 0 && (session.RequireFirstToolCall
+                                                           || session.RequiredFirstToolId is not null
+                                                           || (!toolsWithheld && !wrapUpNoticeSent && HasUncoveredInvalidatedSource(session.WorkingContext))))
                                       && toolDefs.Count > 0,
                     SystemPrompt = session.Profile.SystemPrompt + (session.RepairAuthority is not null && !session.UserRequestAuthorized
                         ? "\nUnattended repair: call registered native tools directly by their exact tool names. "
@@ -1287,12 +1317,12 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             if (nativeComputerDetached)
                             {
                                 request = request with { Computer = null, PreviousResponseId = null,
-                                    Messages = TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit)) };
+                                    Messages = BuildOutboundMessages() };
                                 request.Options!.RequiresVision = TranscriptContainsImage(providerTranscript);
                             }
                             var afterSemanticSize = EstimateRequestSize(request with
                             {
-                                Messages = TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit))
+                                Messages = BuildOutboundMessages()
                             });
                             _logger.LogInformation(
                                 "Semantically compacted older working context before the pre-send size fallback ({Before} -> {After} chars).",
@@ -1322,7 +1352,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         ? 0 : CompactToolResultsInPlace(providerTranscript);
                     var afterCompactSize = EstimateRequestSize(request with
                     {
-                        Messages = TrimTranscript(providerTranscript, EffectiveTranscriptWindow(adaptiveTranscriptMessageLimit))
+                        Messages = BuildOutboundMessages()
                     });
                     _logger.LogWarning(
                         "Pre-send size guard tripped on iteration {Iter}: estimated {Estimated} bytes (cap {Cap}, route context window {Window} tokens); compacted {Reclaimed} chars (now ~{After} bytes).",
@@ -1420,7 +1450,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Tool-use stream open failed on iteration {Iter}.", iter);
+                    if (ex is not LocalInferenceBatteryPausedException)
+                        _logger.LogError(ex, "Tool-use stream open failed on iteration {Iter}.", iter);
                     streamFailure = ex;
                     errorEvent = FormatUserFacingError(ex);
                 }
@@ -1457,7 +1488,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                                 if (IsContextOverflow(ex))
                                     _logger.LogWarning("Tool-use request overflowed the route's context window on iteration {Iter}: {Failure}",
                                         iter, FormatUserFacingError(ex));
-                                else if (!IsRouteRecoveryPending(ex))
+                                else if (ex is not LocalInferenceBatteryPausedException && !IsRouteRecoveryPending(ex))
                                     _logger.LogError(ex, "Tool-use stream failed mid-turn on iteration {Iter}.", iter);
                                 streamFailure = ex;
                                 errorEvent = FormatUserFacingError(ex);
@@ -1466,6 +1497,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             if (!hasNext) break;
 
                             var streamEvent = enumerator.Current;
+                            if (streamEvent is ModelInferenceProgressEvent inferenceProgress)
+                            {
+                                yield return new AgentStatusEvent(inferenceProgress.Message);
+                                continue;
+                            }
                             if (streamEvent is ModelRecoveryStartedEvent modelRecovery)
                             {
                                 attemptText.Clear();
@@ -1560,6 +1596,16 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     {
                         await enumerator.DisposeAsync();
                     }
+                }
+
+                if (streamFailure is LocalInferenceBatteryPausedException && !hardCancelled)
+                {
+                    // Admission paused before provider execution. Keep the exact
+                    // route, transcript and tool receipts; do not report a provider
+                    // failure, request Scout recovery, or replay completed actions.
+                    yield return new AgentStatusEvent("Background local AI is paused on battery. It will continue when external power returns.");
+                    await PowerPolicy.WaitForExternalPowerAsync(llmToken).ConfigureAwait(false);
+                    continue;
                 }
 
                 // Success path — break out of recovery loop.
@@ -4559,6 +4605,289 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         return messages;
     }
 
+    private const string SupersededSnapshotPrefix =
+        "[SUPERSEDED SNAPSHOT — workspace source changed or removed on disk after this read; do not reuse old values from this result]\n";
+
+    internal static bool HasUncoveredInvalidatedSource(WorkingContextState? workingContext)
+    {
+        if (workingContext?.InvalidatedSources is not { Count: > 0 } invalidated)
+            return false;
+
+        var freshValidatedRecordIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pack in workingContext.SourcePacks)
+        {
+            foreach (var source in pack.Sources)
+            {
+                if (!string.IsNullOrWhiteSpace(source.SourceVersion)
+                    && !string.IsNullOrWhiteSpace(source.RecordId))
+                {
+                    freshValidatedRecordIds.Add(NormalizeSourcePath(source.RecordId));
+                }
+            }
+        }
+
+        foreach (var path in invalidated)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                continue;
+            if (!freshValidatedRecordIds.Contains(NormalizeSourcePath(path)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Pure outbound-only projection that delivers turn-boundary freshness notices and ephemeral
+    /// per-turn context blocks without mutating <c>session.Transcript</c>, <c>providerTranscript</c>,
+    /// or any persisted checkpoint projection.
+    /// </summary>
+    internal static IReadOnlyList<ChatMessage> BuildRequestMessagesWithTurnFreshness(
+        IReadOnlyList<ChatMessage> messages,
+        WorkingContextState? workingContext,
+        int currentTurnProviderStart)
+    {
+        if (workingContext is null || messages.Count == 0)
+            return messages;
+
+        var invalidated = workingContext.InvalidatedSources;
+        var hasInvalidated = invalidated is { Count: > 0 };
+        var ephemeralBlock = string.IsNullOrWhiteSpace(workingContext.EphemeralTurnContextBlock)
+            ? null
+            : workingContext.EphemeralTurnContextBlock.Trim();
+
+        if (!hasInvalidated && ephemeralBlock is null)
+            return messages;
+
+        var hasValidTurnStart = currentTurnProviderStart >= 0
+            && currentTurnProviderStart < messages.Count
+            && messages[currentTurnProviderStart].Role == ChatRole.User;
+        var preTurnEnd = hasValidTurnStart ? currentTurnProviderStart : 0;
+
+        List<string>? matchTokens = null;
+        HashSet<string>? matchingToolUseIds = null;
+        var lastPreTurnAssistantTextIndex = -1;
+
+        if (hasInvalidated && preTurnEnd > 0)
+        {
+            matchTokens = BuildInvalidatedSourceMatchTokens(invalidated);
+            matchingToolUseIds = new HashSet<string>(StringComparer.Ordinal);
+
+            for (var i = 0; i < preTurnEnd; i++)
+            {
+                var msg = messages[i];
+                if (msg.Role == ChatRole.Assistant
+                    && msg.Parts.Any(static p => p is TextPart t && !string.IsNullOrWhiteSpace(t.Text)))
+                {
+                    lastPreTurnAssistantTextIndex = i;
+                }
+
+                foreach (var part in msg.Parts)
+                {
+                    if (part is ToolUsePart call
+                        && !string.IsNullOrWhiteSpace(call.Id)
+                        && ReferencesAnyInvalidatedSource(call.Input.ToJsonString(), matchTokens))
+                    {
+                        matchingToolUseIds.Add(call.Id);
+                    }
+                }
+            }
+        }
+
+        string? transientUserPrefix = null;
+        if (hasValidTurnStart)
+        {
+            var blocks = new List<string>(2);
+            if (hasInvalidated)
+            {
+                var pathList = string.Join(", ", invalidated);
+                blocks.Add(
+                    "<workspace-source-updates>\n"
+                    + $"The following workspace source(s) changed or were removed on disk since an earlier turn in this conversation: {pathList}. "
+                    + "Earlier assistant replies and earlier tool outputs in this chat for these sources are STALE and superseded. "
+                    + "Do not repeat prior values from chat history. Use the fresh disk-validated <coding-context-pack> below and/or re-read current workspace files with tools before stating current state. "
+                    + "If a previously cited file no longer exists, search for its current location or report that it is unavailable/UNKNOWN.\n"
+                    + "</workspace-source-updates>");
+            }
+            if (ephemeralBlock is not null)
+                blocks.Add(ephemeralBlock);
+            transientUserPrefix = string.Join("\n\n", blocks);
+        }
+
+        var result = new List<ChatMessage>(messages.Count);
+        var changed = false;
+
+        for (var i = 0; i < messages.Count; i++)
+        {
+            var message = messages[i];
+
+            if (i < preTurnEnd && hasInvalidated)
+            {
+                if (message.Parts.Any(static p => p is ToolResultPart))
+                {
+                    List<ChatContentPart>? updatedParts = null;
+                    for (var p = 0; p < message.Parts.Count; p++)
+                    {
+                        if (message.Parts[p] is ToolResultPart toolResult
+                            && !toolResult.Content.StartsWith(SupersededSnapshotPrefix, StringComparison.Ordinal)
+                            && ((matchingToolUseIds is not null && matchingToolUseIds.Contains(toolResult.ToolUseId))
+                                || (matchTokens is not null && ReferencesAnyInvalidatedSource(toolResult.Content, matchTokens))))
+                        {
+                            updatedParts ??= message.Parts.ToList();
+                            updatedParts[p] = toolResult with { Content = SupersededSnapshotPrefix + toolResult.Content };
+                        }
+                    }
+
+                    if (updatedParts is not null)
+                    {
+                        result.Add(new ChatMessage(message.Role, updatedParts));
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                if (i == lastPreTurnAssistantTextIndex)
+                {
+                    var lastTextIndex = -1;
+                    for (var p = message.Parts.Count - 1; p >= 0; p--)
+                    {
+                        if (message.Parts[p] is TextPart t && !string.IsNullOrWhiteSpace(t.Text))
+                        {
+                            lastTextIndex = p;
+                            break;
+                        }
+                    }
+
+                    if (lastTextIndex >= 0)
+                    {
+                        var updatedParts = message.Parts.ToList();
+                        var existingText = ((TextPart)updatedParts[lastTextIndex]).Text;
+                        var notice = $"\n\n[HOST FRESHNESS NOTICE: Workspace source(s) changed or were removed on disk after this reply ({string.Join(", ", invalidated)}). Treat statements in this earlier reply about those sources as superseded.]";
+                        updatedParts[lastTextIndex] = new TextPart(existingText + notice);
+                        result.Add(new ChatMessage(message.Role, updatedParts));
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            if (i == currentTurnProviderStart && transientUserPrefix is not null)
+            {
+                var firstTextIndex = -1;
+                for (var p = 0; p < message.Parts.Count; p++)
+                {
+                    if (message.Parts[p] is TextPart)
+                    {
+                        firstTextIndex = p;
+                        break;
+                    }
+                }
+
+                List<ChatContentPart> updatedParts;
+                if (firstTextIndex >= 0)
+                {
+                    updatedParts = message.Parts.ToList();
+                    var existing = ((TextPart)updatedParts[firstTextIndex]).Text;
+                    updatedParts[firstTextIndex] = new TextPart(
+                        string.IsNullOrEmpty(existing) ? transientUserPrefix : transientUserPrefix + "\n\n" + existing);
+                }
+                else
+                {
+                    updatedParts = new List<ChatContentPart>(message.Parts.Count + 1)
+                    {
+                        new TextPart(transientUserPrefix)
+                    };
+                    updatedParts.AddRange(message.Parts);
+                }
+
+                result.Add(new ChatMessage(message.Role, updatedParts));
+                changed = true;
+                continue;
+            }
+
+            result.Add(message);
+        }
+
+        return changed ? result : messages;
+    }
+
+    private static string NormalizeSourcePath(string path)
+    {
+        var trimmed = path.Trim();
+        if (!trimmed.Contains('\\'))
+            return trimmed;
+        return trimmed.Replace("\\\\", "/", StringComparison.Ordinal).Replace('\\', '/');
+    }
+
+    private static List<string> BuildInvalidatedSourceMatchTokens(IReadOnlyList<string> invalidated)
+    {
+        var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in invalidated)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+            var normalized = NormalizeSourcePath(raw);
+            if (normalized.Length > 0)
+                tokens.Add(normalized);
+            var slash = normalized.LastIndexOf('/');
+            if (slash >= 0 && slash + 1 < normalized.Length)
+            {
+                var fileName = normalized[(slash + 1)..];
+                if (fileName.Length > 0)
+                    tokens.Add(fileName);
+            }
+        }
+        return tokens.ToList();
+    }
+
+    private static bool ReferencesAnyInvalidatedSource(string? text, IReadOnlyList<string> matchTokens)
+    {
+        if (string.IsNullOrWhiteSpace(text) || matchTokens.Count == 0)
+            return false;
+        var normalized = NormalizeSourcePath(text);
+        foreach (var token in matchTokens)
+        {
+            if (ContainsBoundedPathToken(normalized, token))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsBoundedPathToken(string normalizedText, string token)
+    {
+        var searchIndex = 0;
+        while (searchIndex <= normalizedText.Length - token.Length)
+        {
+            var idx = normalizedText.IndexOf(token, searchIndex, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+                return false;
+
+            var leadingOk = idx == 0 || IsLeadingPathBoundary(normalizedText[idx - 1]);
+            var end = idx + token.Length;
+            var trailingOk = end >= normalizedText.Length || IsTrailingPathBoundary(normalizedText, end);
+            if (leadingOk && trailingOk)
+                return true;
+
+            searchIndex = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool IsLeadingPathBoundary(char c)
+        => char.IsWhiteSpace(c)
+           || c is '/' or '\\' or '"' or '\'' or '`' or ':' or '(' or '[' or '{' or ',' or ';' or '=' or '<' or '>';
+
+    private static bool IsTrailingPathBoundary(string text, int endIndex)
+    {
+        var c = text[endIndex];
+        if (char.IsWhiteSpace(c)
+            || c is '/' or '\\' or '"' or '\'' or '`' or ':' or ')' or ']' or '}' or ',' or ';' or '!' or '?' or '>')
+        {
+            return true;
+        }
+        // Sentence-ending period (e.g. "See config.md.") is a boundary, whereas ".bak" is an extension.
+        return c == '.' && (endIndex + 1 >= text.Length || !char.IsLetterOrDigit(text[endIndex + 1]));
+    }
+
     /// <summary>
     /// Cap the messages sent to the model at the most recent
     /// <paramref name="max"/>. The system prompt is carried separately and
@@ -4730,8 +5059,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         var providerName = ExtractProviderName(prefix);
         var providerLabel = string.IsNullOrEmpty(providerName) ? "The AI provider" : providerName;
 
-        // Match a numeric HTTP status code (e.g. "400", "429", "503").
-        var statusMatch = System.Text.RegularExpressions.Regex.Match(prefix, @"\b([4-5]\d{2})\b");
+        // Match a numeric HTTP status code (e.g. "400", "429", "503"), excluding
+        // three-digit groups inside comma-formatted numbers like "201,551 bytes".
+        var statusMatch = System.Text.RegularExpressions.Regex.Match(prefix, @"(?<![,\d])([4-5]\d{2})(?![,\d])");
         if (statusMatch.Success)
         {
             var code = statusMatch.Groups[1].Value;
@@ -4945,7 +5275,42 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         if (_guard is null) return null;
 
         var effectiveSideEffect = descriptor.EffectiveSideEffect(typedInput);
-        if (!descriptor.RequiresInvocationGuard(typedInput, effectiveSideEffect)) return null;
+        if (!descriptor.RequiresInvocationGuard(typedInput, effectiveSideEffect))
+        {
+            if (!_guard.InspectsReadOnlyCalls) return null;
+            try
+            {
+                var readOnlyDecision = await _guard.InspectAsync(
+                    new ToolInvocationRequest(
+                        descriptor.ToolId,
+                        effectiveSideEffect,
+                        typedInput,
+                        session.ConversationId,
+                        session.Transcript,
+                        session.Profile.SystemPrompt)
+                    {
+                        ReadOnlyLoopCheckOnly = true
+                    },
+                    ct).ConfigureAwait(false);
+                // Plain reads never trigger approval escalations or hard safety blocks;
+                // honor only recovery redirects from opt-in loop guards.
+                return readOnlyDecision is { Allowed: false, IsRecoveryRedirect: true }
+                    ? readOnlyDecision
+                    : null;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Opt-in read-only tool invocation guard threw for '{Tool}' (conversation {Conversation}, guard {Guard}); failing open.",
+                    descriptor.ToolId, session.ConversationId ?? "(none)", _guard.GetType().Name);
+                return null;
+            }
+        }
 
         try
         {

@@ -190,7 +190,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogDebug(
                 ex,
@@ -231,7 +231,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(
                 ex,
@@ -389,7 +389,7 @@ public partial class LlmRouter
 
         // Cooldowns are channel-specific. In particular, an exhausted direct API
         // route does not make its subscription CLI sibling unavailable, or vice versa.
-        if (_cooldownTracker is not null && !_cooldownTracker.IsAvailable(providerName))
+        if (_cooldownTracker?.IsAvailable(providerName) == false)
         {
             return true;
         }
@@ -412,7 +412,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             // Failure to prove that a preceding route is unavailable must not
             // authorize skipping it. Reject the suffix and leave routing closed.
@@ -608,7 +608,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(
                 ex,
@@ -848,7 +848,7 @@ public partial class LlmRouter
                 .ConfigureAwait(false);
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (ex is not RoutingAuditPersistenceException))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (ex is not RoutingAuditPersistenceException))
         {
             await AppendSurvivalDispatchAbortedAuditAsync(
                     session.FunctionType,
@@ -892,7 +892,7 @@ public partial class LlmRouter
                 Error = "survival_authority_changed_before_dispatch",
             }).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogError(
                 ex,
@@ -1060,7 +1060,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogError(
                 ex,
@@ -1105,32 +1105,19 @@ public partial class LlmRouter
             attempts: session.Attempts.ToArray());
     }
 
-    private async Task RecordSurvivalCooldownAsync(
+    private Task RecordSurvivalCooldownAsync(
         LlmModelSelection selection,
         LlmFailureCategory category,
-        string diagnostic)
+        string diagnostic,
+        int? httpStatusCode = null)
     {
-        if (category is LlmFailureCategory.RateLimit or LlmFailureCategory.QuotaExhausted)
-        {
-            await RecordFailedResponseCooldownAsync(selection.Provider, "rate_limit", diagnostic, failureCategory: category)
-                .ConfigureAwait(false);
-            return;
-        }
-
-        if (category == LlmFailureCategory.Timeout)
-        {
-            await RecordFailedResponseCooldownAsync(selection.Provider, "timeout", diagnostic, failureCategory: category)
-                .ConfigureAwait(false);
-            return;
-        }
-
         var reason = LlmErrorPolicy.Resolve(
                 category,
                 Configuration.SubscriptionCliProviders.IsSubscriptionCliProvider(selection.Provider),
                 diagnostic)
             .LegacyReason;
-        await RecordFailedResponseCooldownAsync(selection.Provider, reason, diagnostic, failureCategory: category)
-            .ConfigureAwait(false);
+        return RecordFailedResponseCooldownAsync(
+            selection.Provider, reason, diagnostic, httpStatusCode, category);
     }
 
     private async Task<SurvivalResponseExecution?> TryExecuteResponseSurvivalSetAsync(
@@ -1220,7 +1207,7 @@ public partial class LlmRouter
                 if (!response.WasSuccessful)
                 {
                     var diagnostic = response.ErrorMessage ?? "survival_provider_failure";
-                    var failedCategory = ResolveSurvivalFailureCategory(null, diagnostic);
+                    var failedCategory = ResolveSurvivalFailureCategory(response.FailureCategory, diagnostic);
                     await TrackErrorAsync(
                         functionType,
                         selection,
@@ -1229,7 +1216,7 @@ public partial class LlmRouter
                         options,
                         diagnostic,
                         fallbackUsed: true).ConfigureAwait(false);
-                    await RecordSurvivalCooldownAsync(selection, failedCategory, diagnostic)
+                    await RecordSurvivalCooldownAsync(selection, failedCategory, diagnostic, response.HttpStatusCode)
                         .ConfigureAwait(false);
                     RecordSurvivalFailure(session, selection, failedCategory, diagnostic);
                     if (!IsSurvivalFailoverCategory(failedCategory))
@@ -1312,10 +1299,12 @@ public partial class LlmRouter
             {
                 throw;
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 stopwatch.Stop();
-                var failedCategory = ResolveSurvivalFailureCategory(null, ex.Message);
+                var failedCategory = ex is OperationCanceledException or TimeoutException
+                    ? LlmFailureCategory.Timeout
+                    : ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(ex), ex.Message);
                 if (executionStarted)
                 {
                     await TrackErrorAsync(
@@ -1327,7 +1316,8 @@ public partial class LlmRouter
                         ex.Message,
                         fallbackUsed: true).ConfigureAwait(false);
                 }
-                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message)
+                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message,
+                        LlmErrorPolicy.TryGetHttpStatusCode(ex))
                     .ConfigureAwait(false);
                 RecordSurvivalFailure(session, selection, failedCategory, ex.Message, executionStarted);
                 if (!IsSurvivalFailoverCategory(failedCategory))
@@ -1500,7 +1490,7 @@ public partial class LlmRouter
                 if (!response.WasSuccessful)
                 {
                     var diagnostic = response.ErrorMessage ?? "streaming_survival_provider_failure";
-                    var failedCategory = ResolveSurvivalFailureCategory(null, diagnostic);
+                    var failedCategory = ResolveSurvivalFailureCategory(response.FailureCategory, diagnostic);
                     await TrackErrorAsync(
                         functionType,
                         selection,
@@ -1509,7 +1499,7 @@ public partial class LlmRouter
                         options,
                         diagnostic,
                         fallbackUsed: true).ConfigureAwait(false);
-                    await RecordSurvivalCooldownAsync(selection, failedCategory, diagnostic)
+                    await RecordSurvivalCooldownAsync(selection, failedCategory, diagnostic, response.HttpStatusCode)
                         .ConfigureAwait(false);
                     RecordSurvivalFailure(session, selection, failedCategory, diagnostic);
                     if (!IsSurvivalFailoverCategory(failedCategory))
@@ -1572,7 +1562,7 @@ public partial class LlmRouter
                         await onChunk(chunk).ConfigureAwait(false);
                     }
                 }
-                catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     // The provider route has already succeeded and a callback may
                     // have made one or more chunks visible. A consumer failure is
@@ -1630,10 +1620,12 @@ public partial class LlmRouter
             {
                 throw;
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 stopwatch.Stop();
-                var failedCategory = ResolveSurvivalFailureCategory(null, ex.Message);
+                var failedCategory = ex is OperationCanceledException or TimeoutException
+                    ? LlmFailureCategory.Timeout
+                    : ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(ex), ex.Message);
                 if (executionStarted)
                 {
                     await TrackErrorAsync(
@@ -1645,7 +1637,8 @@ public partial class LlmRouter
                         ex.Message,
                         fallbackUsed: true).ConfigureAwait(false);
                 }
-                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message)
+                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message,
+                        LlmErrorPolicy.TryGetHttpStatusCode(ex))
                     .ConfigureAwait(false);
                 RecordSurvivalFailure(session, selection, failedCategory, ex.Message, executionStarted);
                 if (!IsSurvivalFailoverCategory(failedCategory))
@@ -1841,10 +1834,12 @@ public partial class LlmRouter
             {
                 throw;
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 stopwatch.Stop();
-                var failedCategory = ResolveSurvivalFailureCategory(null, ex.Message);
+                var failedCategory = ex is OperationCanceledException or TimeoutException
+                    ? LlmFailureCategory.Timeout
+                    : ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(ex), ex.Message);
                 if (executionStarted)
                 {
                     await TrackToolUseErrorAsync(
@@ -1855,7 +1850,8 @@ public partial class LlmRouter
                         ex.Message,
                         fallbackUsed: true).ConfigureAwait(false);
                 }
-                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message)
+                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message,
+                        LlmErrorPolicy.TryGetHttpStatusCode(ex))
                     .ConfigureAwait(false);
                 RecordSurvivalFailure(session, selection, failedCategory, ex.Message, executionStarted);
                 if (!IsSurvivalFailoverCategory(failedCategory))
@@ -1879,6 +1875,7 @@ public partial class LlmRouter
         Exception primaryException,
         string promptSummary,
         string requestId,
+        Action<ModelInferenceProgressEvent> reportProgress,
         CancellationToken cancellationToken)
     {
         var category = ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(primaryException), primaryException.Message);
@@ -1932,6 +1929,8 @@ public partial class LlmRouter
                     request.Options,
                     "survival-set:tool-use-stream",
                     requiresToolUse: true).ConfigureAwait(false);
+                if (_localRuntimeManager is not null && OllamaProviderFamily.IsLocalDaemon(selection.Provider))
+                    reportProgress(new ModelInferenceProgressEvent("Waiting for a turn on this computer’s AI runtime…"));
                 using var localSlot = await AcquireLocalSlotAsync(
                     selection.Provider,
                     selection.Model,
@@ -1963,6 +1962,11 @@ public partial class LlmRouter
                                    .WithCancellation(cancellationToken)
                                    .ConfigureAwait(false))
                 {
+                    if (streamEvent is ModelInferenceProgressEvent progress)
+                    {
+                        reportProgress(progress);
+                        continue;
+                    }
                     events.Add(streamEvent);
                     if (streamEvent is MessageStoppedEvent stopped)
                     {
@@ -2049,10 +2053,12 @@ public partial class LlmRouter
             {
                 throw;
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 stopwatch.Stop();
-                var failedCategory = ResolveSurvivalFailureCategory(null, ex.Message);
+                var failedCategory = ex is OperationCanceledException or TimeoutException
+                    ? LlmFailureCategory.Timeout
+                    : ResolveSurvivalFailureCategory(LlmErrorPolicy.Classify(ex), ex.Message);
                 if (executionStarted)
                 {
                     await TrackToolUseErrorAsync(
@@ -2063,7 +2069,8 @@ public partial class LlmRouter
                         ex.Message,
                         fallbackUsed: true).ConfigureAwait(false);
                 }
-                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message)
+                await RecordSurvivalCooldownAsync(selection, failedCategory, ex.Message,
+                        LlmErrorPolicy.TryGetHttpStatusCode(ex))
                     .ConfigureAwait(false);
                 RecordSurvivalFailure(session, selection, failedCategory, ex.Message, executionStarted);
                 if (!IsSurvivalFailoverCategory(failedCategory))

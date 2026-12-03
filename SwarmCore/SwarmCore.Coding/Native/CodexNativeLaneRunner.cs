@@ -29,7 +29,8 @@ public sealed partial class CodexNativeLaneRunner(
     IConversationStore conversations,
     IAgentSessionStore sessions,
     IOptions<CodingOptions> coding,
-    ILogger<CodexNativeLaneRunner> logger, SwarmCore.Secrets.ISecretVault? vault = null) : INativeLaneRunner
+    ILogger<CodexNativeLaneRunner> logger, SwarmCore.Secrets.ISecretVault? vault = null,
+    Planning.IConversationPlanStore? plans = null) : INativeLaneRunner
 {
     public const string ProviderId = "CodexNative";
     public const string ThreadStateKey = "codex.threadId";
@@ -275,6 +276,15 @@ public sealed partial class CodexNativeLaneRunner(
                         if (!channel.Reader.TryRead(out evt)) continue;
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    if (plans is not null && evt is ToolCallStarted toolStarted
+                        && Planning.PlanTools.FromNativeTodoCall(toolStarted.ToolName, toolStarted.Input) is { } todo)
+                    {
+                        try { await plans.SetAsync(turn.ConversationId, todo, ct).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+                        {
+                            logger.LogWarning("Could not mirror the Codex task list for {Conversation} ({Error}).", turn.ConversationId, ex.GetType().Name);
+                        }
+                    }
                     yield return evt!;
                 }
                 readerCompleted = true;

@@ -82,6 +82,7 @@ public sealed record SetupStatus(IReadOnlyList<string> Clis, IReadOnlyList<strin
         SubscriptionCliCatalog.ClaudeCodeProvider => "Claude Code",
         SubscriptionCliCatalog.CodexCliProvider => "Codex",
         SubscriptionCliCatalog.GeminiCliProvider => "Gemini CLI",
+        SubscriptionCliCatalog.GrokCliProvider => "Grok Build CLI",
         _ => provider,
     };
 }

@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using SwarmCode.App.Services;
 using SwarmCode.Hosting;
 using SwarmCore.Chat.Components;
+using SwarmCore.Coding.Comparison;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.Goals;
@@ -35,6 +36,8 @@ public partial class Session
         new("plan", "Toggle plan first: investigate read-only and propose a plan"),
         new(CodingGoalCommand.Name, CodingGoalCommand.Description),
         new("compare", "Send one prompt to two or more models you pick; they review each other and a judge settles disagreements: /compare [prompt]"),
+        new("versus", "Compare two models side by side with identical settings: /versus gemini-cli vs codex: <prompt>"),
+        new(SideBySideComparisonParser.ContextEngineCommandName, "Compare Context Engine ON vs. OFF on the same model and prompt"),
         new("review", "Same as /compare"),
         new("diff", "Open the Changes panel"),
         new("status", "Refresh git status"),
@@ -45,6 +48,8 @@ public partial class Session
         new("export", "Save this session's transcript as Markdown: /export [file]"),
         new("init", "Write or improve the repository's AGENTS.md"),
         new("agents", "Open the agents this session started"),
+        new("actions", "Open Actions (reusable commands and C# scripts)"),
+        new("action", "Fast-create, edit, or pin an Action in plain English: /action <request>"),
         new("schedules", "Open scheduled runs"),
         new("self-improvement", "Open Talavine Code's own defect and feature backlog"),
         new("mcp", "Open the connected data (MCP servers) settings"),
@@ -77,7 +82,7 @@ public partial class Session
             _customCommands = [];
             DesktopHost.LogToFile($"Could not read custom commands: {ex.Message}");
         }
-        _slashCommands = BuiltInSlashCommands.Concat(_customCommands.Select(c => new SlashCommand(c.Name, c.Description))).ToList();
+        RebuildSlashCommandList();
     }
 
     /// <summary>The message a custom <c>/name args</c> expands to, or null when the text names no custom command.</summary>
@@ -144,21 +149,78 @@ public partial class Session
     private ChatScrollRegion? _scroll;
     private ChatComposer? _composer;
     private Components.Shared.ComposerModelPicker? _runtimeModelPicker;
+    private Components.Chat.TaskPreviewPanel? _previewPanel;
+    private Components.Chat.BackgroundShellStrip? _commandStrip;
     private string? _localRuntimeStatus;
+    private bool _railHidden;
+    private bool _focusComposerPending;
     private Task OpenRuntimeModelChoicesAsync() => _runtimeModelPicker?.OpenAsync() ?? Task.CompletedTask;
     private Components.Chat.AttachmentIntake? _attachmentIntake;
+
+    private bool CanShowPreview => DisplayedTaskSession is { } s && !App.Paths.IsChatWorkspace(s.RepositoryRoot)
+        && _workingRoot is not null && TaskPreviewService is not null;
+    private bool CanShowCommands => DisplayedTaskSession is not null && _runner?.CommandControl is not null;
+    private bool CanShowProjectCommands => DisplayedTaskSession is not null && _runner?.CommandControl is SwarmCore.Coding.Commands.ITaskProjectCommandControl;
+    private bool CanShowTerminal => DisplayedTaskSession is not null && _runner?.CommandControl is SwarmCore.Coding.Tools.BackgroundShell.ITaskTerminalControl
+        && SwarmCore.Abstractions.Processes.WindowsPseudoConsole.IsSupported;
+    private bool HasPostWorkChanges => _runner is { IsRunning: false } runner
+        && (_changeCount > 0 || runner.LiveFiles.Count > 0 || runner.Entries.Any(entry => entry is TurnChangesEntry { Undone: false }));
+    private bool ShowWorkspaceRail => !_showArtifacts && !_showChanges && !_railHidden;
+    private bool MemoryGloballyOff => !App.Preferences.Current.PersonalMemoryEnabled || !App.MemoryOptions.Enabled;
+
+    private void ToggleWorkspaceRail()
+    {
+        if (_showArtifacts || _showChanges)
+        {
+            _showArtifacts = false;
+            _showChanges = false;
+            _railHidden = false;
+        }
+        else
+        {
+            _railHidden = !_railHidden;
+        }
+    }
+
+    private void HideWorkspaceRail() => _railHidden = true;
+
+    private async Task TogglePreviewFromHostAsync()
+    {
+        if (_previewPanel is not null) await _previewPanel.ToggleOpenAsync();
+    }
+
+    private void OnPreviewOpenChanged(bool _) { }
+    private void ToggleProjectCommandsFromHost() => _commandStrip?.ToggleProjectCommandsFromHost();
+    private void OpenProjectCommandsFromHost() => _commandStrip?.OpenProjectCommandsFromHost();
+    private void ToggleCommandsFromHost() => _commandStrip?.ToggleCommandFromHost();
+    private void ToggleTerminalFromHost() => _commandStrip?.ToggleTerminalFromHost();
+    private void OnCommandStripStateChanged() { }
+
+    private void OnAttachmentsBusyChanged(bool busy)
+    {
+        var finished = _attachmentsBusy && !busy;
+        _attachmentsBusy = busy;
+        if (finished) _focusComposerPending = true;
+    }
+
+    private static string ShortFileName(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        var slash = normalized.LastIndexOf('/');
+        return slash >= 0 && slash < normalized.Length - 1 ? normalized[(slash + 1)..] : normalized;
+    }
 
     [Parameter] public string SessionId { get; set; } = "";
 
     private bool DestinationDeliveryBlocked => _destinationDeliveryBlocks.ContainsKey(SessionId);
-    private bool ComparisonInProgress => _activeComparisons.Contains(SessionId);
+    private bool ComparisonInProgress => _activeComparisons.Contains(SessionId) || _sideBySide?.IsRunning == true;
     private WorkspaceSessionInfo? DisplayedTaskSession => _runner?.ConversationId == SessionId && _session?.Id == SessionId
         ? _session : null;
 
     private Action<bool>? BeginDestinationSave(string sessionId)
     {
         if (_disposed || DisplayedTaskSession?.Id != sessionId || _runner is not { IsRunning: false }
-            || _activeComparisons.Contains(sessionId)
+            || ComparisonInProgress
             || !_destinationDeliveryBlocks.TryAdd(sessionId, true)) return null;
         StateHasChanged();
         return confirmed =>
@@ -232,6 +294,7 @@ public partial class Session
     {
         App.Changed += OnAppChanged;
         App.ComposerDrafts.Store.Changed += OnComposerDraftChanged;
+        AttachActionsSubscription();
         AttachIde();
     }
 
@@ -256,6 +319,8 @@ public partial class Session
             Detach(preserveComposer);
             if (_attachedSessionId != sessionId)
             {
+                CloseSideBySide();
+                _sideBySideResults = null;
                 _showChanges = false;
                 _showArtifacts = false;
                 _artifactPath = null;
@@ -311,10 +376,14 @@ public partial class Session
                     runner.Changed += OnRunnerChanged;
                     runner.TurnFinished += OnTurnFinished;
                     _lane = ResolveLane(_session.LaneName);
+                    RegisterSessionBuiltInActionHost();
                     await LoadCustomCommandsAsync(_session.RepositoryRoot);
+                    await LoadSessionActionsAsync(_session.RepositoryRoot);
+                    SyncSessionActionRun();
                     await LoadModelsAsync();
                     _forceScroll = true;
                     TakeIdeSelection(); // a selection the VS Code extension routed here before the page attached
+                    TakePendingActionPrompt();
                 }
             }
         }
@@ -472,6 +541,11 @@ public partial class Session
             _forceScroll = false;
             try { await _scroll.ScrollToBottomAsync(force); } catch { }
         }
+        if (_focusComposerPending && !_attachmentsBusy && !DestinationDeliveryBlocked && _composer is not null)
+        {
+            _focusComposerPending = false;
+            await FocusComposerAsync();
+        }
     }
 
     private void OnTurnFinished(TurnResult result)
@@ -483,6 +557,8 @@ public partial class Session
             if (result.WorkspaceChanged) _refreshToken++;
             if (!await RefreshSessionRecordAsync(SessionId)) return;
             _lane = ResolveLane(_session?.LaneName);
+            await LoadSessionActionsAsync(_session?.RepositoryRoot ?? App.RepositoryRoot);
+            App.NotifyActionsMayHaveChangedOnDisk();
             await LoadModelsAsync();
             StateHasChanged();
         });
@@ -567,7 +643,8 @@ public partial class Session
             return;
         }
 
-        if (runner is null || !CanDeliverTo(runner)) { draftSend?.Complete(false); return; }
+        if (runner is null || !CanDeliverTo(runner) || _sideBySide?.IsRunning == true) { draftSend?.Complete(false); return; }
+        CloseSideBySide();
         if (text.Length == 0) text = "Inspect the attached files.";
         var leadingFile = false;
         if (!text.StartsWith('/') && await TrySendGoalMessageAsync(text, attachments, draftSend, async () =>
@@ -577,6 +654,11 @@ public partial class Session
         if (draftSend is not null) { draftSend.TryClearText(); ReadComposerDraft(); }
         else if (draftRevision == _draftRevision) SetComposerText("", userEdit: false);
 
+        if (text.StartsWith('/') && attachments.Length == 0 && await TryRunSlashActionAsync(text))
+        {
+            draftSend?.Complete(true, retireFiles: false);
+            return;
+        }
         if (text.StartsWith('/') && ExpandCustomCommand(text) is { Length: > 0 } expanded) text = expanded;
         // Vault commands always run here, attachments or not: sent as prose, "/secret name value" would carry the
         // typed credential to the lane, the journal and the transcript.
@@ -589,6 +671,19 @@ public partial class Session
         }
 
         var lane = string.IsNullOrEmpty(_lane) ? null : _lane;
+        if (!leadingFile && !text.StartsWith('@') && !runner.IsRunning
+            && SwarmCore.Coding.Comparison.SideBySideComparisonParser.TryParseNaturalLanguage(text, Lanes, _lane, _model, out var sbsRequest, out var sbsError))
+        {
+            draftSend?.Complete(true, retireFiles: false);
+            if (sbsError is not null)
+            {
+                AddNote("warn", sbsError);
+                StateHasChanged();
+                return;
+            }
+            StartSideBySide(sbsRequest!);
+            return;
+        }
         if (!leadingFile && text.StartsWith('@'))
         {
             var split = text.IndexOfAny([' ', '\t', '\n']);
@@ -837,6 +932,20 @@ public partial class Session
                 if (Lanes.Count(l => !l.IsNative) < 2) { AddNote("warn", "Comparing models needs at least two API model lanes (native CLI lanes cannot answer a plain prompt). Add provider keys in Settings."); break; }
                 if (_compare is not null) await _compare.OpenAsync(arg);
                 break;
+            case "versus":
+            case SideBySideComparisonParser.ContextEngineCommandName:
+                if (string.IsNullOrWhiteSpace(arg))
+                {
+                    _sideBySideDialog?.Open(mode: command == "versus"
+                        ? SideBySideComparisonMode.ModelVersus
+                        : SideBySideComparisonMode.ContextEngineAb);
+                }
+                else if (SideBySideComparisonParser.TryParseSlashCommand(command, arg, Lanes, _lane, _model, out var slashSbs, out var slashSbsErr))
+                {
+                    if (slashSbsErr is not null) AddNote("warn", slashSbsErr);
+                    else StartSideBySide(slashSbs!);
+                }
+                break;
             case "diff":
                 _showChanges = true;
                 _refreshToken++;
@@ -862,6 +971,12 @@ public partial class Session
                 break;
             case "agents":
                 Nav.NavigateTo("/agents");
+                break;
+            case "actions":
+                Nav.NavigateTo("/actions");
+                break;
+            case "action":
+                await RunFastActionAuthoringAsync(arg);
                 break;
             case "schedules":
                 Nav.NavigateTo("/schedules");
@@ -1013,6 +1128,122 @@ public partial class Session
     }
 
     private SwarmCode.App.Components.Shared.ModelCompareDialog? _compare;
+    private SwarmCode.App.Components.Shared.SideBySideDialog? _sideBySideDialog;
+    private SwarmCore.Coding.Comparison.SideBySideComparisonSession? _sideBySide;
+    private ConversationRunner? _sideBySideRunner;
+    private SwarmCore.Coding.Comparison.SideBySideComparisonRecord? _sideBySideResults;
+
+    private bool EffectiveContextEngineEnabled
+        => App.Preferences.Current.ContextEngineEnabled
+           && (App.Workspace?.CodingOptions.ContextEngine.Enabled ?? true);
+
+    private void OpenSideBySide()
+    {
+        if (CanDeliverTo(_runner) && !ComparisonInProgress && _runner?.IsRunning == false)
+            _sideBySideDialog?.Open(_draft, SwarmCore.Coding.Comparison.SideBySideComparisonMode.ModelVersus);
+    }
+
+    private void OpenSideBySideResults(SwarmCore.Coding.Comparison.SideBySideComparisonRecord record)
+        => _sideBySideResults = record;
+
+    private void CloseSideBySideResults()
+        => _sideBySideResults = null;
+
+    private void StartSideBySide(SwarmCore.Coding.Comparison.SideBySideComparisonRequest request)
+    {
+        if (!CanDeliverTo(_runner) || ComparisonInProgress || _runner?.IsRunning != false)
+        {
+            AddNote("warn", "Wait for the current run or settings change to finish before comparing models.");
+            return;
+        }
+        if (App.Workspace is not { } host || DisplayedTaskSession is not { } owner || _workingRoot is not { } root
+            || host.Services.GetService<ICodingTurnOrchestrator>() is not { } orchestrator)
+        {
+            AddNote("warn", "The coding orchestrator is unavailable in this workspace.");
+            return;
+        }
+
+        // Model comparisons must always run with identical Context Engine settings on both sides
+        // and carry the resolved ON/OFF state explicitly so the panel displays it clearly.
+        if (request.Mode == SwarmCore.Coding.Comparison.SideBySideComparisonMode.ModelVersus)
+        {
+            var sharedContextEngine = EffectiveContextEngineEnabled;
+            request = request with
+            {
+                Left = request.Left with { ContextEngineEnabled = sharedContextEngine },
+                Right = request.Right with { ContextEngineEnabled = sharedContextEngine }
+            };
+        }
+
+        CloseSideBySide();
+        var session = new SwarmCore.Coding.Comparison.SideBySideComparisonSession(request);
+        _sideBySide = session;
+        _sideBySideRunner = _runner;
+        session.Changed += OnSplitChanged;
+        var mode = App.Preferences.Current.Mode;
+        var workspace = new SwarmCore.Coding.CodingWorkspace { RepositoryRoot = root, TaskWorktree = owner.TaskWorktree };
+        session.Start(orchestrator, workspace, permissions: null, localInferenceOnly: owner.LocalInferenceOnly || owner.InheritedLocalInferenceOnly,
+            ownerSessionId: owner.Id, suppressSavedChats: owner.Temporary,
+            bindTurn: (turn, ct) => SwarmCodePermissions.BindComparisonTurnAsync(turn, mode, host.Services, owner, ct),
+            releasePane: async id =>
+            {
+                await using var scope = host.Services.CreateAsyncScope();
+                var services = scope.ServiceProvider;
+                await services.GetRequiredService<IConversationStore>().DeleteAsync(id).ConfigureAwait(false);
+                await services.GetRequiredService<FileAgentSessionStore>().ClearAsync(id).ConfigureAwait(false);
+                await services.GetRequiredService<SwarmCore.Agent.ToolUseEngine.IPendingToolCallJournal>().ClearAsync(id).ConfigureAwait(false);
+            });
+    }
+
+    private void OnSplitChanged()
+    {
+        var split = _sideBySide;
+        if (split is null || split.IsRunning || _disposed) return;
+        PersistSideBySide(split, _sideBySideRunner);
+        _ = InvokeAsync(() => { if (!_disposed) StateHasChanged(); });
+    }
+
+    private void CloseSideBySide()
+    {
+        if (_sideBySide is { } split)
+        {
+            split.Changed -= OnSplitChanged;
+            PersistSideBySide(split, _sideBySideRunner);
+            split.Dispose();
+        }
+        _sideBySide = null;
+        _sideBySideRunner = null;
+    }
+
+    private static void PersistSideBySide(SwarmCore.Coding.Comparison.SideBySideComparisonSession split, ConversationRunner? runner)
+    {
+        if (runner is null) return;
+        var record = split.ToRecord();
+        if (record.Left.Status == SwarmCore.Coding.Comparison.SideBySidePaneStatus.Pending
+            && record.Right.Status == SwarmCore.Coding.Comparison.SideBySidePaneStatus.Pending)
+            return;
+        runner.RecordSideBySideComparison(record);
+    }
+
+    private static string FormatSideBySideCardSummary(SwarmCore.Coding.Comparison.SideBySideComparisonRecord rec)
+    {
+        static string SideBrief(string side, SwarmCore.Coding.Comparison.SideBySidePaneSnapshot p)
+        {
+            var elapsed = p.Elapsed.TotalSeconds < 60
+                ? $"{p.Elapsed.TotalSeconds:0.0}s"
+                : $"{(int)p.Elapsed.TotalMinutes}m {p.Elapsed.Seconds:00}s";
+            var tok = p.TotalTokens > 0 ? $" · {p.TotalTokens:N0} tok" : "";
+            return $"{side}: {p.Label} ({elapsed} · {p.CompletedToolCalls} tool{(p.CompletedToolCalls == 1 ? "" : "s")}{tok})";
+        }
+
+        var summary = $"{SideBrief("Left", rec.Left)}  vs.  {SideBrief("Right", rec.Right)}";
+        if (rec.Left.TotalTokens > 0 && rec.Right.TotalTokens > 0)
+        {
+            var pct = (rec.Left.TotalTokens - rec.Right.TotalTokens) / (double)rec.Right.TotalTokens;
+            summary += $" ({pct:+0.0%;-0.0%;0.0%} tokens)";
+        }
+        return summary;
+    }
 
     /// <summary>/compare: the picked models answer and debate off the renderer; the notice is replaced when the verdict arrives.</summary>
     private async Task RunComparisonAsync(ConversationRunner runner, ModelCompareStart start)
@@ -1255,16 +1486,23 @@ public partial class Session
     public void Dispose()
     {
         _disposed = true;
+        CloseSideBySide();
         App.Changed -= OnAppChanged;
         App.ComposerDrafts.Store.Changed -= OnComposerDraftChanged;
+        DetachActionsSubscription();
         DetachIde();
         Detach();
     }
 
     /// <summary>Temporary session: personal memory is neither read nor written for its next turns.</summary>
-    private async Task ToggleTemporaryAsync(ChangeEventArgs e)
+    private Task ToggleTemporaryAsync(ChangeEventArgs e)
     {
         var temporary = e.Value is true || string.Equals(e.Value?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        return SetTemporaryAsync(temporary);
+    }
+
+    private async Task SetTemporaryAsync(bool temporary)
+    {
         var sessionId = SessionId;
         try
         {

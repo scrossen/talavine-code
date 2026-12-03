@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Abstractions.LlmRouting;
@@ -19,9 +20,52 @@ public sealed class CandidateSourceModelScout(
     IRoutingPolicyStore? routingPolicyStore = null,
     ILogger<CandidateSourceModelScout>? logger = null,
     ISubscriptionQuotaTracker? subscriptionQuotaTracker = null,
-    ILlmRouteLoadTracker? routeLoadTracker = null) : IModelScout
+    ILlmRouteLoadTracker? routeLoadTracker = null,
+    TimeSpan? candidateLoadTimeout = null,
+    IModelScoutRoutingSnapshotStore? snapshotStore = null,
+    IProviderReadinessStore? readinessStore = null) : IModelScout
 {
     private const int MaxAuditedCandidates = 10;
+    private const int MaxLastKnownGoodEntries = 64;
+    private static readonly TimeSpan LastKnownGoodTtl = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PublishedSnapshotTtl = TimeSpan.FromMinutes(15);
+    private readonly TimeSpan _candidateLoadTimeout = candidateLoadTimeout is { } timeout && timeout > TimeSpan.Zero
+        ? timeout
+        : ModelScoutProgressPolicy.InactivityTolerance;
+    private readonly ConcurrentDictionary<string, (IReadOnlyList<ModelScoutCandidate> Candidates, DateTime ObservedAtUtc)> _lastKnownGood =
+        new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Refresh-plane entry point: loads fresh candidates off the interactive
+    /// path and publishes an immutable serving snapshot for subsequent turns.
+    /// </summary>
+    public async Task<ModelScoutRoutingSnapshot> RefreshSnapshotAsync(
+        ModelScoutRecommendationRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var effectiveRequest = await ApplyPersistedPolicyWeightsAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        var cacheKey = BuildLastKnownGoodKey(effectiveRequest);
+        var readinessVersion = readinessStore?.Version ?? 0;
+        using var loadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        loadCts.CancelAfter(_candidateLoadTimeout);
+        var candidates = await candidateSource.LoadCandidatesAsync(effectiveRequest, loadCts.Token)
+            .ConfigureAwait(false);
+        if (candidates.Count > 0)
+        {
+            RecordLastKnownGood(cacheKey, candidates);
+        }
+
+        return snapshotStore?.Publish(cacheKey, candidates, readinessVersion, source: "background-refresh")
+               ?? new ModelScoutRoutingSnapshot(
+                   cacheKey,
+                   Version: 0,
+                   ReadinessVersion: readinessVersion,
+                   PublishedAtUtc: DateTime.UtcNow,
+                   Candidates: candidates.ToArray(),
+                   Source: "background-refresh");
+    }
 
     public async Task<ModelScoutRecommendationDecision> RecommendAsync(
         ModelScoutRecommendationRequest request,
@@ -32,42 +76,62 @@ public sealed class CandidateSourceModelScout(
             .ConfigureAwait(false);
 
         ModelScoutRecommendationDecision decision;
+        var cacheKey = BuildLastKnownGoodKey(effectiveRequest);
+        var readinessVersion = readinessStore?.Version ?? 0;
+
+        if (!effectiveRequest.AllowLiveInventoryRefresh
+            && snapshotStore?.TryGetCurrent(cacheKey, PublishedSnapshotTtl, readinessVersion) is { } published)
+        {
+            decision = RankDecision(effectiveRequest, published.Candidates, fallbackPrefix: null);
+            if (effectiveRequest.PersistAudit)
+            {
+                await AppendRecommendationAuditAsync(decision, cancellationToken).ConfigureAwait(false);
+            }
+
+            return decision;
+        }
+
         try
         {
-            var candidates = await candidateSource.LoadCandidatesAsync(effectiveRequest, cancellationToken)
+            using var loadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            loadCts.CancelAfter(_candidateLoadTimeout);
+            var candidates = await candidateSource.LoadCandidatesAsync(effectiveRequest, loadCts.Token)
                 .ConfigureAwait(false);
-            var subscriptionQuota = ModelScoutSubscriptionQuotaContext.FromTracker(subscriptionQuotaTracker);
-            var routeLoad = routeLoadTracker?.Snapshot();
-            decision = ModelScoutCandidateRanker.Rank(effectiveRequest, candidates, subscriptionQuota, routeLoad);
-            if (decision.Selected is null && effectiveRequest.RequireCurrentFunctionEvidence)
+            if (candidates.Count > 0)
             {
-                // Exact function proof is a promotion gate, not a circuit breaker:
-                // re-rank the same inventory without the temporary proof
-                // requirement, keeping every hard capability/privacy/cost gate,
-                // and disclose that the selection is provisional.
-                var bestEffort = ModelScoutCandidateRanker.Rank(
-                    CopyWithoutProofRequirement(effectiveRequest),
-                    candidates,
-                    subscriptionQuota,
-                    routeLoad);
-                if (bestEffort.Selected is not null)
-                {
-                    decision = new ModelScoutRecommendationDecision
-                    {
-                        Request = effectiveRequest,
-                        Demand = bestEffort.Demand,
-                        AuditCorrelationId = decision.AuditCorrelationId,
-                        Selected = bestEffort.Selected,
-                        Candidates = bestEffort.Candidates,
-                        Reason =
-                            $"Best available route while exact {effectiveRequest.FunctionType} proof is refreshed: {bestEffort.Reason}",
-                    };
-                }
+                RecordLastKnownGood(cacheKey, candidates);
+                snapshotStore?.Publish(cacheKey, candidates, readinessVersion, source: "live-capture");
             }
+
+            decision = RankDecision(effectiveRequest, candidates, fallbackPrefix: null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException ex)
+        {
+            logger?.LogWarning(
+                ex,
+                "Model Scout candidate discovery timed out after {TimeoutSeconds:0.#}s for {FunctionType}",
+                _candidateLoadTimeout.TotalSeconds,
+                effectiveRequest.FunctionType);
+            if (TryGetLastKnownGood(cacheKey, out var cachedCandidates))
+            {
+                decision = RankDecision(
+                    effectiveRequest,
+                    cachedCandidates,
+                    fallbackPrefix: "Using last-known-good candidate evidence after candidate load timed out");
+            }
+            else
+            {
+                decision = new ModelScoutRecommendationDecision
+                {
+                    Request = effectiveRequest,
+                    Failure = ModelScoutRecommendationFailure.CandidateEvidenceStalled,
+                    Reason = $"Model Scout candidate evidence loading timed out for {effectiveRequest.FunctionType} after {_candidateLoadTimeout.TotalSeconds:0.#}s.",
+                };
+            }
         }
         catch (Exception ex)
         {
@@ -75,12 +139,22 @@ public sealed class CandidateSourceModelScout(
                 ex,
                 "Model Scout candidate discovery failed for {FunctionType}; returning an auditable no-route decision",
                 effectiveRequest.FunctionType);
-            decision = new ModelScoutRecommendationDecision
+            if (TryGetLastKnownGood(cacheKey, out var cachedCandidates))
             {
-                Request = effectiveRequest,
-                Reason = $"Model Scout could not load candidate evidence for {effectiveRequest.FunctionType}: "
-                         + (RoutingDiagnosticSanitizer.Sanitize(ex.Message, 300) ?? "candidate evidence load failed"),
-            };
+                decision = RankDecision(
+                    effectiveRequest,
+                    cachedCandidates,
+                    fallbackPrefix: "Using last-known-good candidate evidence after transient load failure");
+            }
+            else
+            {
+                decision = new ModelScoutRecommendationDecision
+                {
+                    Request = effectiveRequest,
+                    Reason = $"Model Scout could not load candidate evidence for {effectiveRequest.FunctionType}: "
+                             + (RoutingDiagnosticSanitizer.Sanitize(ex.Message, 300) ?? "candidate evidence load failed"),
+                };
+            }
         }
 
         if (effectiveRequest.PersistAudit)
@@ -89,6 +163,107 @@ public sealed class CandidateSourceModelScout(
         }
 
         return decision;
+    }
+
+    private ModelScoutRecommendationDecision RankDecision(
+        ModelScoutRecommendationRequest effectiveRequest,
+        IReadOnlyList<ModelScoutCandidate> candidates,
+        string? fallbackPrefix)
+    {
+        var subscriptionQuota = ModelScoutSubscriptionQuotaContext.FromTracker(subscriptionQuotaTracker);
+        var routeLoad = routeLoadTracker?.Snapshot();
+        var decision = ModelScoutCandidateRanker.Rank(effectiveRequest, candidates, subscriptionQuota, routeLoad);
+        if (decision.Selected is null && effectiveRequest.RequireCurrentFunctionEvidence)
+        {
+            // Exact function proof is a promotion gate, not a circuit breaker:
+            // re-rank the same inventory without the temporary proof
+            // requirement, keeping every hard capability/privacy/cost gate,
+            // and disclose that the selection is provisional.
+            var bestEffort = ModelScoutCandidateRanker.Rank(
+                CopyWithoutProofRequirement(effectiveRequest),
+                candidates,
+                subscriptionQuota,
+                routeLoad);
+            if (bestEffort.Selected is not null)
+            {
+                decision = new ModelScoutRecommendationDecision
+                {
+                    Request = effectiveRequest,
+                    Demand = bestEffort.Demand,
+                    AuditCorrelationId = decision.AuditCorrelationId,
+                    Selected = bestEffort.Selected,
+                    Candidates = bestEffort.Candidates,
+                    Reason =
+                        $"Best available route while exact {effectiveRequest.FunctionType} proof is refreshed: {bestEffort.Reason}",
+                };
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(fallbackPrefix))
+        {
+            decision = new ModelScoutRecommendationDecision
+            {
+                Request = decision.Request,
+                Demand = decision.Demand,
+                AuditCorrelationId = decision.AuditCorrelationId,
+                Selected = decision.Selected,
+                Candidates = decision.Candidates,
+                Failure = decision.Failure,
+                Reason = $"{fallbackPrefix}: {decision.Reason}",
+            };
+        }
+
+        return decision;
+    }
+
+    private static string BuildLastKnownGoodKey(ModelScoutRecommendationRequest request)
+        => string.Join(
+            '|',
+            ModelScoutFunctionEvidence.NormalizeFunctionType(request.FunctionType),
+            request.Provider?.Trim().ToLowerInvariant() ?? string.Empty,
+            request.ExactModel?.Trim().ToLowerInvariant() ?? string.Empty,
+            request.PrivacyClass,
+            request.RequiresVision,
+            request.RequiresToolUse,
+            request.RequiresStructuredOutput);
+
+    private void RecordLastKnownGood(string key, IReadOnlyList<ModelScoutCandidate> candidates)
+    {
+        var now = DateTime.UtcNow;
+        if (_lastKnownGood.Count >= MaxLastKnownGoodEntries && !_lastKnownGood.ContainsKey(key))
+        {
+            foreach (var entry in _lastKnownGood)
+            {
+                if (now - entry.Value.ObservedAtUtc > LastKnownGoodTtl)
+                {
+                    _lastKnownGood.TryRemove(entry.Key, out _);
+                }
+            }
+
+            if (_lastKnownGood.Count >= MaxLastKnownGoodEntries)
+            {
+                var oldestKey = _lastKnownGood.OrderBy(entry => entry.Value.ObservedAtUtc).FirstOrDefault().Key;
+                if (oldestKey is not null)
+                {
+                    _lastKnownGood.TryRemove(oldestKey, out _);
+                }
+            }
+        }
+
+        _lastKnownGood[key] = (candidates.ToArray(), now);
+    }
+
+    private bool TryGetLastKnownGood(string key, out IReadOnlyList<ModelScoutCandidate> candidates)
+    {
+        if (_lastKnownGood.TryGetValue(key, out var entry)
+            && DateTime.UtcNow - entry.ObservedAtUtc <= LastKnownGoodTtl)
+        {
+            candidates = entry.Candidates;
+            return true;
+        }
+
+        candidates = [];
+        return false;
     }
 
     private async Task<ModelScoutRecommendationRequest> ApplyPersistedPolicyWeightsAsync(
@@ -146,6 +321,7 @@ public sealed class CandidateSourceModelScout(
             PersistAudit = request.PersistAudit,
             AuditSessionId = request.AuditSessionId,
             AuditTurnId = request.AuditTurnId,
+            Progress = request.Progress,
             RequireCurrentFunctionEvidence = request.RequireCurrentFunctionEvidence,
             MaintainCurrentFunctionEvidenceRecovery = request.MaintainCurrentFunctionEvidenceRecovery,
             AllowLiveInventoryRefresh = request.AllowLiveInventoryRefresh,
@@ -184,6 +360,7 @@ public sealed class CandidateSourceModelScout(
         PersistAudit = source.PersistAudit,
         AuditSessionId = source.AuditSessionId,
         AuditTurnId = source.AuditTurnId,
+        Progress = source.Progress,
         RequireCurrentFunctionEvidence = false,
         MaintainCurrentFunctionEvidenceRecovery = source.MaintainCurrentFunctionEvidenceRecovery,
         AllowLiveInventoryRefresh = source.AllowLiveInventoryRefresh,

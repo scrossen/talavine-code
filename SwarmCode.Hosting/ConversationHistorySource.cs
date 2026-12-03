@@ -22,6 +22,7 @@ public sealed class ConversationHistorySource(SwarmCodeDataPaths paths, Workspac
         {
             ct.ThrowIfCancellationRequested();
             if (!scope.IncludeAgentSessions && session.ParentSessionId is not null) continue;
+            if (scope.ExcludeTemporary && session.Temporary) continue;
             if (!scope.Covers(session.RepositoryRoot, session.CreatedUtc, session.LastActivityUtc)) continue;
             var turns = await store.LoadTurnsAsync(session.Id, ct).ConfigureAwait(false);
             result.Add(ToDocument(session, turns));

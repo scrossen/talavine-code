@@ -25,7 +25,9 @@ public partial class LlmRouter
     // reason token.
     private async Task<string> HandleFallbackAsync(string functionType, string prompt, LlmModelSelection selectedModel,
         Stopwatch stopwatch, LlmRouterOptions? options, string reason, string requestId,
-        LlmFailureCategory? primaryCategory = null)
+        LlmFailureCategory? primaryCategory = null,
+        HashSet<string>? excludedProviders = null,
+        int remainingAutomaticCascadeHops = 2)
     {
         LlmModelSelection? attemptedFallback = null;
         try
@@ -66,7 +68,8 @@ public partial class LlmRouter
             prompt,
             requiresVision: false,
             reason,
-            options: options);
+            options: options,
+            excludedProviders: excludedProviders);
         attemptedFallback = CarryRoutePolicy(selectedModel, new LlmModelSelection
         {
             Provider = fallbackProvider,
@@ -385,11 +388,70 @@ public partial class LlmRouter
 
             if (!response.WasSuccessful)
             {
+                var (fallbackReason, fallbackCategory) = ClassifyFailureReasonWithCategory(response);
                 await RecordFailedResponseCooldownAsync(
                     fallbackProvider,
-                    ClassifyFailureReasonWithCategory(response).Reason,
+                    fallbackReason,
                     response.ErrorMessage,
                     response.HttpStatusCode, response.FailureCategory);
+
+                // Automatic multi-provider cascade: when Model Scout selected the
+                // route (not user/profile-pinned) and another healthy provider is
+                // available beyond this failed fallback, roll directly onto it
+                // instead of failing the turn prematurely.
+                var canCascadeAutomatically = remainingAutomaticCascadeHops > 0
+                    && selectedModel.IsDefault
+                    && !selectedModel.IsUserPinned
+                    && !HasExactValidatedAdmission(selectedModel, options)
+                    && options?.OverrideProvenance is not (LlmOverrideProvenance.User or LlmOverrideProvenance.Profile)
+                    && await IsAutomaticModelScoutSelectionEnabledAsync().ConfigureAwait(false);
+                if (canCascadeAutomatically)
+                {
+                    var nextExcluded = new HashSet<string>(
+                        excludedProviders ?? [],
+                        StringComparer.OrdinalIgnoreCase)
+                    {
+                        ResolveRegisteredProviderName(selectedModel.Provider),
+                        ResolveRegisteredProviderName(fallbackProvider),
+                    };
+                    var cascadeSelection = CarryRoutePolicy(selectedModel, new LlmModelSelection
+                    {
+                        Provider = fallbackProvider,
+                        Model = fallbackModel,
+                        IsDefault = true,
+                        Reason = $"Automatic failover cascade after {fallbackReason}",
+                        Context = selectedModel.Context,
+                        AuditCorrelationId = selectedModel.AuditCorrelationId,
+                    });
+                    var nextCandidate = await TryResolveProvenModelScoutFallbackAsync(
+                        functionType,
+                        cascadeSelection,
+                        prompt,
+                        requiresVision: false,
+                        options,
+                        nextExcluded).ConfigureAwait(false);
+                    if (nextCandidate is not null)
+                    {
+                        _logger.LogWarning(
+                            "Fallback {FailedFallback}/{FailedModel} failed ({Reason}); cascading automatically to {NextProvider}/{NextModel}",
+                            fallbackProvider,
+                            fallbackModel,
+                            fallbackReason,
+                            nextCandidate.Value.Provider,
+                            nextCandidate.Value.Model);
+                        return await HandleFallbackAsync(
+                            functionType,
+                            prompt,
+                            cascadeSelection,
+                            stopwatch,
+                            options,
+                            fallbackReason,
+                            requestId,
+                            fallbackCategory ?? primaryCategory,
+                            nextExcluded,
+                            remainingAutomaticCascadeHops - 1).ConfigureAwait(false);
+                    }
+                }
 
                 throw new FallbackExecutionException(
                     $"Fallback provider {fallbackProvider}/{fallbackModel} returned an unsuccessful response: {response.ErrorMessage ?? "unknown error"}");
@@ -2389,7 +2451,6 @@ public partial class LlmRouter
     /// </summary>
     private Task RecordCooldownIfTimeoutOrTransientAsync(string? providerName, Exception ex)
     {
-        if (_cooldownTracker is null) return Task.CompletedTask;
         if (string.IsNullOrWhiteSpace(providerName)) return Task.CompletedTask;
         if (!IsTimeoutOrTransientError(ex)) return Task.CompletedTask;
 
@@ -2404,6 +2465,18 @@ public partial class LlmRouter
         // policy path the failed-response lane uses (it resolves duration,
         // penalization, and surfacing per category and records the typed row).
         var category = Services.LlmErrorPolicy.Classify(ex);
+        var httpStatusCode = Services.LlmErrorPolicy.TryGetHttpStatusCode(ex);
+        // A request timeout says nothing about which models can serve the next
+        // request. The failed route is already avoided during this failover.
+        if (OllamaProviderFamily.IsOllamaFamily(providerName)
+            && (httpStatusCode == 408
+                || httpStatusCode is null
+                    && category is LlmFailureCategory.Timeout or LlmFailureCategory.ProviderError
+                    && (ex is OperationCanceledException or TimeoutException || ex.InnerException is TimeoutException)))
+        {
+            return Task.CompletedTask;
+        }
+
         if (category is not LlmFailureCategory.Timeout
             and not LlmFailureCategory.ProviderError)
         {
@@ -2413,7 +2486,7 @@ public partial class LlmRouter
                     .Resolve(category, isSubscriptionCli: false, ex.Message)
                     .LegacyReason,
                 ex.Message,
-                Services.LlmErrorPolicy.TryGetHttpStatusCode(ex), category);
+                httpStatusCode, category);
         }
 
         var retryAfter = Configuration.SubscriptionCliProviders.IsSubscriptionCliProvider(providerName)
@@ -2446,7 +2519,6 @@ public partial class LlmRouter
         int? httpStatusCode = null,
         LlmFailureCategory? failureCategory = null)
     {
-        if (_cooldownTracker is null) return;
         if (string.IsNullOrWhiteSpace(providerName)) return;
 
         var isSubscriptionCli = Configuration.SubscriptionCliProviders
@@ -2454,6 +2526,14 @@ public partial class LlmRouter
         var category = failureCategory ?? (string.IsNullOrWhiteSpace(errorMessage) && httpStatusCode is null
             ? Services.LlmErrorPolicy.ClassifyLegacyReason(reason)
             : Services.LlmErrorPolicy.Classify(errorMessage, httpStatusCode));
+        if (category == LlmFailureCategory.Timeout
+            && httpStatusCode is null or 408
+            && OllamaProviderFamily.IsOllamaFamily(providerName))
+        {
+            return;
+        }
+        if (_cooldownTracker is null) return;
+
         var policy = Services.LlmErrorPolicy.Resolve(category, isSubscriptionCli, errorMessage);
 
         if (policy.SurfaceToUser)
@@ -2599,7 +2679,8 @@ public partial class LlmRouter
         string prompt,
         bool requiresVision,
         string reason,
-        LlmRouterOptions? options = null)
+        LlmRouterOptions? options = null,
+        IReadOnlySet<string>? excludedProviders = null)
     {
         if (HasExactValidatedAdmission(selectedModel, options))
         {
@@ -2703,7 +2784,8 @@ public partial class LlmRouter
                     selectedModel,
                     prompt,
                     requiresVision,
-                    options).ConfigureAwait(false);
+                    options,
+                    excludedProviders).ConfigureAwait(false);
                 if (provenFallback is not null)
                 {
                     return provenFallback.Value;
@@ -2850,7 +2932,8 @@ public partial class LlmRouter
         LlmModelSelection selectedModel,
         string prompt,
         bool requiresVision,
-        LlmRouterOptions? options)
+        LlmRouterOptions? options,
+        IReadOnlySet<string>? excludedProviders = null)
     {
         if (_modelScout is null)
         {
@@ -2964,6 +3047,10 @@ public partial class LlmRouter
                     candidate,
                     functionType);
                 var provider = ResolveRegisteredProviderName(candidate.Provider);
+                if (excludedProviders is not null && excludedProviders.Contains(provider))
+                {
+                    continue;
+                }
                 var issue = await GetAutomaticFallbackIssueAsync(
                     selectedModel,
                     provider,

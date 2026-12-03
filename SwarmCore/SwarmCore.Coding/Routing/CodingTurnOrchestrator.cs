@@ -29,14 +29,17 @@ public sealed partial class CodingTurnOrchestrator(
     LaneHealthTracker? health = null,
     ActiveCodingWorkspaces? activeWorkspaces = null,
     Prompting.CodingCredentialIntakeContext? credentialIntake = null,
-    Permissions.ActiveCodingPermissions? activePermissions = null) : ICodingTurnOrchestrator
+    Permissions.ActiveCodingPermissions? activePermissions = null,
+    Context.CodingContextTurnOverrides? contextTurnOverrides = null) : ICodingTurnOrchestrator
 {
     private static readonly HashSet<string> FileEditingToolIds = new(StringComparer.OrdinalIgnoreCase)
     {
         "fs.write_file", "code.edit_file", Tools.NotebookEditTool.ToolId,
         "Edit", "Write", "MultiEdit", "NotebookEdit", "write_file", "replace",
         "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file",
+        "edit_file", "create_file", "apply_patch", "str_replace", "search_replace", "delete_file", "remove_file",
         Native.NativeToolSideEffects.ClaudeBridgePrefix + Native.NativeToolSideEffects.BridgeNotebookEdit,
+        Native.NativeToolSideEffects.DirectBridgePrefix + Native.NativeToolSideEffects.BridgeNotebookEdit,
         Native.NativeToolSideEffects.BridgeNotebookEdit,
         Native.CodexNativeLaneRunner.FileChangeToolName,
     };
@@ -44,7 +47,9 @@ public sealed partial class CodingTurnOrchestrator(
     /// <summary>Tools whose successful dispatch can change the workspace (engine and native agent names).</summary>
     public static readonly HashSet<string> MutatingToolIds = new(FileEditingToolIds, StringComparer.OrdinalIgnoreCase)
     {
-        "git.commit", "shell.exec", "Bash", "PowerShell", "run_shell_command", "run_command", Native.CodexNativeLaneRunner.CommandToolName,
+        "git.commit", "shell.exec", "Bash", "PowerShell", "run_shell_command", "run_command",
+        "run_terminal_cmd", "shell", "execute_command",
+        Native.CodexNativeLaneRunner.CommandToolName,
     };
 
     /// <summary>Text the next lane reads in place of a previous lane's refusal.</summary>
@@ -77,6 +82,7 @@ public sealed partial class CodingTurnOrchestrator(
     private readonly LaneHealthTracker _health = health ?? new LaneHealthTracker();
     private readonly ActiveCodingWorkspaces _active = activeWorkspaces ?? new ActiveCodingWorkspaces();
     private readonly Permissions.ActiveCodingPermissions _permissions = activePermissions ?? new Permissions.ActiveCodingPermissions();
+    private readonly Context.CodingContextTurnOverrides _contextOverrides = contextTurnOverrides ?? new Context.CodingContextTurnOverrides();
 
     public IReadOnlyList<CodingLane> Lanes => CurrentLanes().Lanes;
 
@@ -158,6 +164,10 @@ public sealed partial class CodingTurnOrchestrator(
         }
         workspace = workspace with { RepositoryRoot = root };
         using var activeWorkspace = _active.Enter(request.ConversationId, workspace, request.PlanMode, Agents.CodingAgentTools.Patterns(request.Metadata), request.UnattendedAgentTurn, request.GoalId, request.GoalMessageLeaseToken, request.Permissions);
+        using var activeContextOverride = request.ContextEngineEnabledOverride is not null || request.SuppressSavedChatContext
+            || request.LocalInferenceOnly || request.SuppliedContext.Count > 0
+            ? _contextOverrides.Enter(request.ConversationId, request.ContextEngineEnabledOverride,
+                request.SuppressSavedChatContext || request.LocalInferenceOnly, request.SuppliedContext) : null;
 
         // Authority is the host's decision; the harness only narrows it (native lanes bypass the broker):
         // never for a turn nobody is attending, never when the host does not admit them for this request.

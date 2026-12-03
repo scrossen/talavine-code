@@ -2,21 +2,21 @@
 @using SwarmCore.Coding.Commands
 @implements IDisposable
 
-@if (_scope is { } scope)
+@if (_scope is { } scope && (!HideEntryWhenClosed || HasVisibleContent))
 {
     <section class="sess-command" aria-label="Task commands" @onkeydown:stopPropagation="true">
         @{ var projectCheckout = CheckoutRevision; }
         <div class="sess-shells">
-            <button type="button" class="sess-btn" aria-expanded="@(_open ? "true" : "false")"
+            <button type="button" class="sess-btn @(_open ? "sess-btn--active" : "")" aria-expanded="@(_open ? "true" : "false")"
                     aria-controls="@scope.PanelId" @onclick="() => TogglePanel(scope)">Run command</button>
             @if (scope.Control is ITaskProjectCommandControl)
             {
-                <button type="button" class="sess-btn" aria-expanded="@(_projectOpen ? "true" : "false")"
+                <button type="button" class="sess-btn @(_projectOpen ? "sess-btn--active" : "")" aria-expanded="@(_projectOpen ? "true" : "false")"
                         aria-controls="@scope.ProjectPanelId" @onclick="() => ToggleProjectCommands(scope)">Build / Run / Test</button>
             }
             @if (TerminalAvailable(scope))
             {
-                <button type="button" class="sess-btn" aria-expanded="@(_terminalOpen ? "true" : "false")"
+                <button type="button" class="sess-btn @(_terminalOpen ? "sess-btn--active" : "")" aria-expanded="@(_terminalOpen ? "true" : "false")"
                         aria-controls="@scope.TerminalPanelId" @onclick="() => ToggleTerminal(scope)">Terminal</button>
             }
             @if (_runs.Count > 0)
@@ -34,6 +34,10 @@
                         </button>
                     }
                 </div>
+            }
+            @if (HideEntryWhenClosed && (_open || _projectOpen || _terminalOpen))
+            {
+                <button type="button" class="sess-btn sess-shells__close" title="Collapse task commands" aria-label="Collapse task commands" @onclick="() => CollapsePanes(scope)">×</button>
             }
         </div>
         @if (_projectVisited && scope.Control is ITaskProjectCommandControl projects)

@@ -161,6 +161,8 @@ public static class ToolUseServiceCollectionExtensions
             services.AddSingleton<IToolUseProvider, CodexCliToolUseProvider>();
         if (services.Any(d => d.ServiceType == typeof(SwarmCore.LlmRouting.Providers.GeminiCliLlmProvider)))
             services.AddSingleton<IToolUseProvider, GeminiCliToolUseProvider>();
+        if (services.Any(d => d.ServiceType == typeof(SwarmCore.LlmRouting.Providers.GrokCliLlmProvider)))
+            services.AddSingleton<IToolUseProvider, GrokCliToolUseProvider>();
 
         // Registry that resolves providers by name.
         services.TryAddSingleton<IToolUseProviderRegistry, ToolUseProviderRegistry>();

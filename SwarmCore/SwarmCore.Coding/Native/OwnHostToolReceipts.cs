@@ -47,9 +47,9 @@ internal static class OwnHostToolReceipts
             transport = CodexMcp;
             return ServedUniquely(mcpName, toolId, catalog);
         }
-        if (toolName.StartsWith(NativeToolSideEffects.ClaudeBridgePrefix, StringComparison.Ordinal))
+        if (NativeToolSideEffects.TryStripHostBridgePrefix(toolName, out var strippedToolName))
         {
-            if (!string.Equals(toolName[NativeToolSideEffects.ClaudeBridgePrefix.Length..], mcpName, StringComparison.Ordinal)
+            if (!string.Equals(strippedToolName, mcpName, StringComparison.Ordinal)
                 || ParseObject(inputJson) is null) return false;
             transport = ClaudeBridge;
             return ServedUniquely(mcpName, toolId, catalog);

@@ -36,6 +36,7 @@ public sealed record HistoryTurn(
 public sealed record HistoryScope(DateTime? SinceUtc = null, DateTime? UntilUtc = null, string? Project = null, bool IncludeAgentSessions = false)
 {
     public static readonly HistoryScope Everything = new();
+    public bool ExcludeTemporary { get; init; }
 
     /// <summary>True when a session active between <paramref name="createdUtc"/> and <paramref name="lastActivityUtc"/> in <paramref name="project"/> falls inside this scope.</summary>
     public bool Covers(string project, DateTime createdUtc, DateTime lastActivityUtc)

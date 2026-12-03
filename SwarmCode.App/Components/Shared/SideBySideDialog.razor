@@ -1,0 +1,202 @@
+@using SwarmCore.Coding.Comparison
+@using SwarmCore.Coding.Routing
+
+@if (_open)
+{
+    <div class="sc-modal-backdrop" @onclick="Close">
+        <div class="sc-modal sess-split-dialog" role="dialog" aria-modal="true" aria-labelledby="sbs-dialog-title" @onclick:stopPropagation="true" @onkeydown="HandleKey">
+            <header class="sess-split-dialog__header">
+                <h2 id="sbs-dialog-title">Side-by-side comparison</h2>
+                <button type="button" class="sess-btn" @onclick="Close">Close</button>
+            </header>
+
+            <p class="sess-muted">Both models answer the same prompt at the same time. They can read the workspace.</p>
+
+            <div class="sess-split-dialog__modes" role="radiogroup" aria-label="Comparison mode">
+                <label class="sess-split-dialog__mode @(_mode == SideBySideComparisonMode.ModelVersus ? "sess-split-dialog__mode--active" : "")">
+                    <input type="radio" name="sbs-mode" checked="@(_mode == SideBySideComparisonMode.ModelVersus)"
+                           @onchange="() => _mode = SideBySideComparisonMode.ModelVersus" />
+                    <span><strong>Model vs. Model</strong> · Same prompt and identical settings</span>
+                </label>
+                <label class="sess-split-dialog__mode @(_mode == SideBySideComparisonMode.ContextEngineAb ? "sess-split-dialog__mode--active" : "")">
+                    <input type="radio" name="sbs-mode" checked="@(_mode == SideBySideComparisonMode.ContextEngineAb)"
+                           @onchange="() => _mode = SideBySideComparisonMode.ContextEngineAb" />
+                    <span><strong>Context Engine test</strong> · Same model, Left ON vs. Right OFF</span>
+                </label>
+            </div>
+
+            @if (_mode == SideBySideComparisonMode.ContextEngineAb)
+            {
+                <p class="sess-muted">The same model runs with <strong>Context Engine ON</strong> on the left and <strong>Context Engine OFF</strong> on the right. Shortcut <span class="sc-mono">@($"/{SideBySideComparisonParser.ContextEngineCommandName}")</span>.</p>
+                <div class="sess-split-dialog__row">
+                    <label for="sbs-single-lane">Model / lane</label>
+                    <select id="sbs-single-lane" class="sess-lane-select" @bind="_leftLane" @bind:after="ResetLeftModel">
+                        @foreach (var lane in SelectableLanes)
+                        {
+                            <option value="@lane.Name">@lane.Name (@lane.Model)</option>
+                        }
+                    </select>
+                    <label for="sbs-single-model">Model ID</label>
+                    <input id="sbs-single-model" class="sc-input" @bind="_leftModel" @bind:event="oninput" />
+                </div>
+            }
+            else
+            {
+                <p class="sess-muted">Both sides use identical settings (<strong>Context Engine: @(DefaultContextEngineEnabled ? "ON" : "OFF")</strong> — change in Settings → Memory).</p>
+                <div class="sess-split-dialog__sides">
+                    <div class="sess-split-dialog__side">
+                        <label for="sbs-left-lane">Left pane</label>
+                        <select id="sbs-left-lane" class="sess-lane-select" @bind="_leftLane" @bind:after="ResetLeftModel">
+                            @foreach (var lane in SelectableLanes)
+                            {
+                                <option value="@lane.Name">@lane.Name (@lane.Model)</option>
+                            }
+                        </select>
+                        <label for="sbs-left-model">Left model ID</label>
+                        <input id="sbs-left-model" class="sc-input" @bind="_leftModel" @bind:event="oninput" />
+                    </div>
+                    <div class="sess-split-dialog__side">
+                        <label for="sbs-right-lane">Right pane</label>
+                        <select id="sbs-right-lane" class="sess-lane-select" @bind="_rightLane" @bind:after="ResetRightModel">
+                            @foreach (var lane in SelectableLanes)
+                            {
+                                <option value="@lane.Name">@lane.Name (@lane.Model)</option>
+                            }
+                        </select>
+                        <label for="sbs-right-model">Right model ID</label>
+                        <input id="sbs-right-model" class="sc-input" @bind="_rightModel" @bind:event="oninput" />
+                    </div>
+                </div>
+            }
+
+            <div class="sess-split-dialog__row">
+                <label for="sbs-prompt">Prompt</label>
+                <textarea id="sbs-prompt" class="sc-input" rows="4" @ref="_promptInput" @bind="_prompt" @bind:event="oninput"></textarea>
+            </div>
+
+            @if (_error is not null)
+            {
+                <p class="sess-error" role="alert">@_error</p>
+            }
+
+            <footer class="sess-split-dialog__footer">
+                <button type="button" class="sess-btn sess-btn--primary" @onclick="SubmitAsync">
+                    @(_mode == SideBySideComparisonMode.ContextEngineAb ? "Run Context Engine test" : "Run model comparison")
+                </button>
+            </footer>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public IReadOnlyList<CodingLane> Lanes { get; set; } = [];
+    [Parameter] public string? CurrentLane { get; set; }
+    [Parameter] public string? CurrentModel { get; set; }
+    [Parameter] public bool DefaultContextEngineEnabled { get; set; } = true;
+    [Parameter] public EventCallback<SideBySideComparisonRequest> OnStartComparison { get; set; }
+
+    private bool _open;
+    private SideBySideComparisonMode _mode = SideBySideComparisonMode.ModelVersus;
+    private string _leftLane = "";
+    private string _rightLane = "";
+    private string _leftModel = "";
+    private string _rightModel = "";
+    private string _prompt = "";
+    private string? _error;
+    private ElementReference _promptInput;
+    private bool _focusPrompt;
+
+    private IReadOnlyList<CodingLane> SelectableLanes
+        => Lanes.OrderBy(static l => l.IsNative ? 1 : 0).ThenBy(static l => l.Priority).ToArray();
+
+    public void Open(string? initialPrompt = null, SideBySideComparisonMode? mode = null)
+    {
+        _error = null;
+        _prompt = initialPrompt?.Trim() ?? "";
+        if (mode is { } m) _mode = m;
+
+        var choices = SelectableLanes;
+        var preferredLeft = SideBySideComparisonParser.ResolvePreferredLane(CurrentLane, choices, preferToolLoop: true)
+                            ?? choices.FirstOrDefault();
+        _leftLane = preferredLeft?.Name ?? "";
+        _rightLane = choices.FirstOrDefault(l => !string.Equals(l.Name, _leftLane, StringComparison.OrdinalIgnoreCase))?.Name
+                     ?? _leftLane;
+        ResetLeftModel();
+        ResetRightModel();
+        _open = true;
+        _focusPrompt = true;
+        StateHasChanged();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_open || !_focusPrompt) return;
+        _focusPrompt = false;
+        await _promptInput.FocusAsync();
+    }
+
+    private void HandleKey(KeyboardEventArgs args)
+    {
+        if (args.Key == "Escape") Close();
+    }
+
+    private void ResetLeftModel()
+    {
+        var lane = Lanes.FirstOrDefault(l => l.Name == _leftLane);
+        var current = SideBySideComparisonParser.ResolvePreferredLane(CurrentLane, Lanes);
+        _leftModel = current?.Name == lane?.Name ? CurrentModel ?? lane?.Model ?? "" : lane?.Model ?? "";
+    }
+
+    private void ResetRightModel() => _rightModel = Lanes.FirstOrDefault(l => l.Name == _rightLane)?.Model ?? "";
+
+    public void Close()
+    {
+        _open = false;
+        _error = null;
+    }
+
+    private async Task SubmitAsync()
+    {
+        var prompt = _prompt.Trim();
+        if (prompt.Length == 0)
+        {
+            _error = "Enter a prompt to compare.";
+            return;
+        }
+
+        var choices = SelectableLanes;
+        var left = choices.FirstOrDefault(l => string.Equals(l.Name, _leftLane, StringComparison.OrdinalIgnoreCase)) ?? choices.FirstOrDefault();
+        if (left is null)
+        {
+            _error = "Configure at least one model route in Settings first.";
+            return;
+        }
+
+        SideBySideComparisonRequest req;
+        var leftModel = string.IsNullOrWhiteSpace(_leftModel) ? left.Model : _leftModel.Trim();
+        if (_mode == SideBySideComparisonMode.ContextEngineAb)
+        {
+            req = SideBySideComparisonParser.CreateContextEngineAbRequest(prompt, choices, left.Name, leftModel);
+        }
+        else
+        {
+            var right = choices.FirstOrDefault(l => string.Equals(l.Name, _rightLane, StringComparison.OrdinalIgnoreCase)) ?? left;
+            var rightModel = string.IsNullOrWhiteSpace(_rightModel) ? right.Model : _rightModel.Trim();
+            if (string.Equals(left.Name, right.Name, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(leftModel, rightModel, StringComparison.OrdinalIgnoreCase))
+            {
+                _error = "Choose a different model or route for the second pane, or switch to Context Engine test to compare ON vs. OFF on one model.";
+                return;
+            }
+            req = new SideBySideComparisonRequest(
+                SideBySideComparisonMode.ModelVersus,
+                prompt,
+                new SideBySidePaneSpec($"{left.Name} ({leftModel})", left.Name, leftModel, DefaultContextEngineEnabled),
+                new SideBySidePaneSpec($"{right.Name} ({rightModel})", right.Name, rightModel, DefaultContextEngineEnabled));
+        }
+
+        _open = false;
+        _error = null;
+        await OnStartComparison.InvokeAsync(req);
+    }
+}

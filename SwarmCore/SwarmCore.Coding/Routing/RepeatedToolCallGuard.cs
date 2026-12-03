@@ -8,22 +8,87 @@ using SwarmCore.Agent.Catalog;
 namespace SwarmCore.Coding.Routing;
 
 /// <summary>
-/// Stops a model from running the same failing action over and over. When the current turn
-/// holds <see cref="CodingOptions.RepeatedCallLimit"/> identical failing calls, or the same tool
-/// keeps returning the same error despite changed arguments, the next call is refused with a message
+/// Stops a model from running the same failing or redundant action over and over. When the current turn
+/// holds <see cref="CodingOptions.RepeatedCallLimit"/> identical failing calls, the same tool keeps
+/// returning the same error despite changed arguments, or an identical successful read-only inspection
+/// repeats without any intervening mutating tool call, the next call is refused with a message
 /// to the model asking for a different approach. This is advice to the model, not a user
-/// gate: nothing waits on a person. The orchestrator counts these refusals and hands the
+/// gate: nothing waits on a person. The orchestrator counts persistent recovery refusals and hands the
 /// request to another lane when the model keeps insisting.
 /// </summary>
 public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : IToolInvocationGuard
 {
+    public bool InspectsReadOnlyCalls => true;
+
     /// <summary>Marker the orchestrator looks for in a blocked result.</summary>
     public const string BlockMarker = "repeated identical call";
     public const string RecoveryMarker = "tool recovery exhausted";
+    /// <summary>Marker for an initial soft redirect when an identical read-only inspection repeats without intervening edits.</summary>
+    public const string ReadOnlyRepeatMarker = "redundant read-only call";
 
     public static bool IsRecoveryBlock(string? result) => result?.Contains(BlockMarker, StringComparison.OrdinalIgnoreCase) == true
         || result?.Contains(RecoveryMarker, StringComparison.OrdinalIgnoreCase) == true;
     public static bool IsFailureResult(bool isError, string content) => isError || LooksLikeError(content);
+
+    private static bool IsReadOnlyRepeatRedirect(string? result)
+        => result?.Contains(ReadOnlyRepeatMarker, StringComparison.OrdinalIgnoreCase) == true;
+
+    private static bool IsGuardRedirect(string? result) => IsRecoveryBlock(result) || IsReadOnlyRepeatRedirect(result);
+
+    // Known pure read-only inspection tools that cannot mutate workspace or external state.
+    // Any transcript call outside this set (and distinct from the guarded read-only tool itself)
+    // is conservatively treated as potentially mutating and resets the identical read-only counter.
+    private static readonly HashSet<string> PureReadOnlyToolIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "fs.read_file",
+        "fs.list_files",
+        "fs.read_json",
+        "code.glob",
+        "code.grep",
+        "notebook.read",
+        "history.search",
+        "skills.read",
+        "context.search",
+        "git.status",
+        "git.diff",
+        "git.log",
+        "credentials.list",
+        "catalog.search_tools",
+        "models.inspect",
+        "memory.search",
+        "memory.read",
+        "repo_memory.search",
+        "repo_memory.read",
+        "plan.read",
+        "Read",
+        "Glob",
+        "Grep",
+        "LS",
+    };
+
+    // Read-only tools whose output legitimately changes over time without a workspace mutation
+    // (background-process/agent polling and live UI/browser observations).
+    private static readonly HashSet<string> PollingOrLiveObservationToolIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "agents.wait",
+        "agents.status",
+        "agents.list",
+        "shell.background.output",
+        "shell.background.list",
+        "browser.observe",
+        "computer.observe",
+        "computer.windows",
+        "desktop.inspect",
+        "desktop.list_windows",
+        "preview.observe",
+        "peers.wait",
+        "peers.inbox",
+        "peers.screen",
+        "peers.transfer_status",
+        "goal_email.status",
+        "message_watch.wait",
+        "wait_for_message",
+    };
 
     private static readonly JsonSerializerOptions Canonical = new(JsonSerializerDefaults.Web) { WriteIndented = false };
 
@@ -36,6 +101,23 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
         string inputJson;
         try { inputJson = Normalize(JsonSerializer.SerializeToNode(request.Input, Canonical)); }
         catch (Exception ex) when (ex is NotSupportedException or JsonException) { return Task.FromResult(ToolGuardDecision.Allow()); }
+
+        if (ShouldGuardRepeatedReadOnlySuccess(request))
+        {
+            var readOnlyLimit = Math.Min(2, limit);
+            var repeatedReads = CountIdenticalReadOnlySuccesses(transcript, request.ToolId, inputJson, out var priorRedirects);
+            if (repeatedReads >= readOnlyLimit)
+            {
+                if (priorRedirects > 0)
+                    return Task.FromResult(ToolGuardDecision.Redirect(
+                        $"{RecoveryMarker}: {request.ToolId} was already redirected as a {ReadOnlyRepeatMarker} after returning identical results {repeatedReads} times with no changes since then. " +
+                        "Use the result you already have, call a different tool, or provide your answer."));
+
+                return Task.FromResult(ToolGuardDecision.Redirect(
+                    $"This is a {ReadOnlyRepeatMarker}: you already ran {request.ToolId} with these exact arguments {repeatedReads} times earlier in this turn and received the result above; " +
+                    "no files were modified since then. Use the result you already have, call a different tool (such as reading a specific file), or provide your answer."));
+            }
+        }
 
         if (request.EffectiveSideEffect is not (ToolSideEffect.ReadOnly or ToolSideEffect.ExecutionMetadata)
             && CountEmptySuccesses(transcript, request.ToolId, inputJson) >= limit)
@@ -61,6 +143,92 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
             "or explain the blocker to the user."));
     }
 
+    private static bool ShouldGuardRepeatedReadOnlySuccess(ToolInvocationRequest request)
+        => request.EffectiveSideEffect is ToolSideEffect.ReadOnly or ToolSideEffect.ExecutionMetadata
+           && !CodingTurnOrchestrator.MutatingToolIds.Contains(request.ToolId)
+           && !PollingOrLiveObservationToolIds.Contains(request.ToolId);
+
+    private static bool IsPureReadOnlyHistoryTool(string historyToolId, string guardedToolId)
+        => PureReadOnlyToolIds.Contains(historyToolId)
+           || historyToolId.Equals(guardedToolId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Counts earlier successful calls to the same read-only tool with identical normalized input in the
+    /// current turn since the most recent potentially mutating tool call, along with prior soft redirects.
+    /// </summary>
+    internal static int CountIdenticalReadOnlySuccesses(
+        IReadOnlyList<ChatMessage> transcript,
+        string toolId,
+        string inputJson,
+        out int priorRedirects)
+    {
+        var currentTurn = CurrentTurn(transcript);
+        // Identify tool calls from an in-flight (partially completed) trailing assistant batch
+        // (one that still has at least one ToolUsePart without a ToolResultPart) so unscheduled
+        // same-batch duplicate calls do not escalate to RecoveryMarker mid-batch before the model
+        // has seen the initial soft redirect.
+        HashSet<string>? inFlightTrailingBatchCallIds = null;
+        for (var i = currentTurn.Count - 1; i >= 0; i--)
+        {
+            if (currentTurn[i].Role != ChatRole.Assistant) continue;
+            HashSet<string>? candidateIds = null;
+            foreach (var part in currentTurn[i].Parts)
+            {
+                if (part is ToolUsePart use)
+                    (candidateIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(use.Id);
+            }
+            if (candidateIds is { Count: > 0 })
+            {
+                var resolvedCount = 0;
+                for (var j = i + 1; j < currentTurn.Count; j++)
+                {
+                    foreach (var part in currentTurn[j].Parts)
+                    {
+                        if (part is ToolResultPart res && candidateIds.Contains(res.ToolUseId))
+                            resolvedCount++;
+                    }
+                }
+                if (resolvedCount < candidateIds.Count)
+                    inFlightTrailingBatchCallIds = candidateIds;
+            }
+            break;
+        }
+
+        var calls = new Dictionary<string, ToolUsePart>(StringComparer.Ordinal);
+        var successes = 0;
+        priorRedirects = 0;
+        foreach (var message in currentTurn)
+        foreach (var part in message.Parts)
+        {
+            if (part is ToolUsePart use) calls[use.Id] = use;
+            if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call)) continue;
+
+            var sameCall = call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase)
+                && Normalize(call.Input) == inputJson;
+
+            if (IsGuardRedirect(result.Content))
+            {
+                if (sameCall && IsReadOnlyRepeatRedirect(result.Content)
+                    && inFlightTrailingBatchCallIds?.Contains(result.ToolUseId) != true)
+                {
+                    priorRedirects++;
+                }
+                continue;
+            }
+
+            if (!IsPureReadOnlyHistoryTool(call.Name, toolId))
+            {
+                successes = 0;
+                priorRedirects = 0;
+                continue;
+            }
+
+            if (sameCall && !IsFailureResult(result.IsError, result.Content))
+                successes++;
+        }
+        return successes;
+    }
+
     private static int CountEmptySuccesses(IReadOnlyList<ChatMessage> transcript, string toolId, string inputJson)
     {
         var calls = new Dictionary<string, ToolUsePart>(StringComparer.Ordinal); var count = 0;
@@ -68,7 +236,7 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
         foreach (var part in message.Parts)
         {
             if (part is ToolUsePart use) calls[use.Id] = use;
-            if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call) || IsRecoveryBlock(result.Content)) continue;
+            if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call) || IsGuardRedirect(result.Content)) continue;
             var emptySuccess = false;
             if (!result.IsError && call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase) && Normalize(call.Input) == inputJson)
             {
@@ -100,7 +268,7 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
         {
             if (part is ToolUsePart use) calls[use.Id] = use;
             if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call)) continue;
-            if (IsRecoveryBlock(result.Content)) continue;
+            if (IsGuardRedirect(result.Content)) continue;
             if (!result.IsError && !LooksLikeError(result.Content)) { failures = 0; continue; }
             if (call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase) && Normalize(call.Input) == inputJson) failures++;
         }
@@ -119,7 +287,7 @@ public sealed class RepeatedToolCallGuard(IOptions<CodingOptions> options) : ITo
         {
             if (part is ToolUsePart use) calls[use.Id] = use.Name;
             if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var tool)) continue;
-            if (IsRecoveryBlock(result.Content)) continue;
+            if (IsGuardRedirect(result.Content)) continue;
             var failed = result.IsError || LooksLikeError(result.Content);
             if (!failed) { count = 0; previous = null; continue; }
             if (!tool.Equals(toolId, StringComparison.OrdinalIgnoreCase)) continue;

@@ -26,7 +26,7 @@ public sealed class AppDelegate : NSApplicationDelegate
                 NSWindowStyle.Titled | NSWindowStyle.Closable | NSWindowStyle.Miniaturizable | NSWindowStyle.Resizable,
                 NSBackingStore.Buffered, false)
             {
-                Title = "Talavine Code",
+                Title = DesktopHost.MainWindowTitle,
                 ContentMinSize = new CGSize(TalavineCodeDesign.WindowMinWidth, TalavineCodeDesign.WindowMinHeight),
                 ReleasedWhenClosed = false,
                 FrameAutosaveName = "TalavineCodeMainWindow",

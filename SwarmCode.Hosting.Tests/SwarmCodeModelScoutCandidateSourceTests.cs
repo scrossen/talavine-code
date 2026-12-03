@@ -162,6 +162,97 @@ public sealed class SwarmCodeModelScoutCandidateSourceTests : TempDirTest
         Assert.Empty(http.Requests);
     }
 
+    [Fact]
+    public async Task Vault_byok_and_installed_subscription_cli_bootstrap_without_llm_settings_and_keep_preferred_models()
+    {
+        using var http = new InventoryHttp();
+        var settings = new JsonLlmSettingsProvider(Paths);
+        var byok = new CatalogProvider("OpenRouter",
+            [.. Enumerable.Range(0, 12).Select(i => $"a-model-{i:D2}"), "openrouter/auto"]);
+        var gemini = new CatalogProvider(SubscriptionCliCatalog.GeminiCliProvider,
+            ["gemini-cli:gemini-4-neon-high", "gemini-cli:gemini-3.5-flash"]);
+        var keys = new KeyMap(new Dictionary<string, string> { ["OpenRouter"] = "test-key" });
+        var source = new SwarmCodeModelScoutCandidateSource(
+            settings,
+            new LlmProviderRegistry([byok, gemini]),
+            new(http),
+            Options.Create(new OllamaProviderOptions { Endpoint = "http://127.0.0.1:11434" }),
+            keys: keys,
+            isCliInstalled: p => p == SubscriptionCliCatalog.GeminiCliProvider);
+
+        var request = new ModelScoutRecommendationRequest
+        {
+            FunctionType = "coding-assistant",
+            RequiresToolUse = true,
+            ModelRequest = new LlmModelRequest
+            {
+                PreferredModels = ["openrouter/auto", "gemini-cli:default"],
+                RequirePreferredModel = true,
+            },
+        };
+        var candidates = await source.LoadCandidatesAsync(request);
+
+        Assert.Contains(candidates, c => c.Provider == "OpenRouter" && c.Model == "openrouter/auto");
+        Assert.Contains(candidates, c => c.Provider == SubscriptionCliCatalog.GeminiCliProvider && c.Model == "gemini-cli:default" && c.SupportsToolUse == true);
+        Assert.NotNull(ModelScoutCandidateRanker.Rank(request, candidates).Selected);
+    }
+
+    [Fact]
+    public async Task Local_ollama_bootstraps_when_llm_settings_and_model_sources_are_empty()
+    {
+        using var http = new InventoryHttp();
+        var settings = new JsonLlmSettingsProvider(Paths);
+        var sources = new ModelSourcesStore(Paths); // no model-sources.json file
+        var source = ConnectedCandidateSource(settings, sources, new("Ollama"), http);
+        var request = new ModelScoutRecommendationRequest
+        {
+            FunctionType = "coding-assistant",
+            RequiresToolUse = true,
+            ModelRequest = new LlmModelRequest
+            {
+                PreferredModels = ["claude-code:default", "worker-9"],
+                RequirePreferredModel = true,
+            },
+        };
+
+        var candidates = await source.LoadCandidatesAsync(request);
+        var selected = ModelScoutCandidateRanker.Rank(request, candidates).Selected;
+
+        Assert.NotNull(selected);
+        Assert.Equal("Ollama", selected!.Candidate.Provider);
+        Assert.Equal("worker-9", selected.Candidate.Model);
+    }
+
+    private sealed class KeyMap(IReadOnlyDictionary<string, string> keys) : ILlmApiKeyProvider
+    {
+        public Task<string?> GetApiKeyAsync(string providerName) => Task.FromResult(keys.TryGetValue(providerName, out var v) ? v : null);
+        public Task<bool> HasApiKeyAsync(string providerName) => Task.FromResult(keys.ContainsKey(providerName));
+        public Task SetApiKeyAsync(string providerName, string apiKey) => throw new NotSupportedException();
+        public Task DeleteApiKeyAsync(string providerName) => throw new NotSupportedException();
+    }
+
+    private sealed class CatalogProvider(string name, IReadOnlyList<string> models) : ILlmProvider, ILlmModelCatalogProvider
+    {
+        public string ProviderName => name;
+        public bool SupportsStreaming => false;
+        public bool SupportsEmbeddings => false;
+        public string? DefaultEmbeddingModel => null;
+        public bool SupportsModel(string model) => true;
+        public bool SupportsVision(string model) => false;
+        public Task<List<string>> GetAvailableModelsAsync() => Task.FromResult(models.ToList());
+        public Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new LlmModelCatalog(models, "fake-catalog")
+            {
+                Details = models.Select(m => new LlmCatalogModel(m, 128000, true, null, null, null)).ToArray(),
+            });
+        public Task<(bool IsHealthy, string Message)> TestConnectivityAsync() => Task.FromResult((true, "ok"));
+        public Task<LlmResponse> GenerateResponseAsync(string prompt, string model, Dictionary<string, object>? executionSettings = null) => throw new NotSupportedException();
+        public Task<LlmResponse> GenerateVisionResponseAsync(string prompt, string imageBase64, string model, Dictionary<string, object>? executionSettings = null) => throw new NotSupportedException();
+        public Task<LlmResponse> GenerateStreamingResponseAsync(string prompt, string model, Func<string, Task> onChunk, Dictionary<string, object>? executionSettings = null) => throw new NotSupportedException();
+        public Task<LlmEmbeddingResponse> GenerateEmbeddingAsync(string text, string model, Dictionary<string, object>? executionSettings = null) => throw new NotSupportedException();
+        public Task<List<LlmEmbeddingResponse>> GenerateEmbeddingsAsync(IList<string> texts, string model, Dictionary<string, object>? executionSettings = null) => throw new NotSupportedException();
+    }
+
     private async Task<ModelSourcesStore> ConnectedSourceAsync(bool enabled = true, string endpoint = "http://127.0.0.1:11434")
     {
         var sources = new ModelSourcesStore(Paths);

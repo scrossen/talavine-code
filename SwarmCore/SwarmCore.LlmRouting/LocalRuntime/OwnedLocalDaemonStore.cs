@@ -109,7 +109,20 @@ public sealed class OwnedLocalDaemonStore
     /// </summary>
     public static string DefaultDirectory(string runtime)
     {
-        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string? root;
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.IsNullOrWhiteSpace(userProfile))
+                userProfile = Environment.GetEnvironmentVariable("HOME");
+            root = string.IsNullOrWhiteSpace(userProfile)
+                ? null
+                : Path.Combine(userProfile, "Library", "Application Support");
+        }
+        else
+        {
+            root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        }
         if (string.IsNullOrWhiteSpace(root)) root = Path.GetTempPath();
         return Path.Combine(root, "SwarmCore", "local-runtimes", runtime.Trim().ToLowerInvariant());
     }

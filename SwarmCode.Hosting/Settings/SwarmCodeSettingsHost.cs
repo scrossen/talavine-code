@@ -36,11 +36,12 @@ public sealed partial class SwarmCodeSettingsHost(SwarmCodeDataPaths paths, AppP
         new("connectors", "Allow Codex app and claude.ai account connectors", ["Coding", "NativeAgents"], typeof(ConnectorSettings), new ConnectorSettings()),
         new("hooks", "Custom commands run at lifecycle events", ["Coding", "Hooks"], typeof(SwarmCore.Coding.Extensions.CodingHooksOptions), new SwarmCore.Coding.Extensions.CodingHooksOptions()),
         new("memory", "Installation personal-memory learning and recall options", ["PersonalMemory"], typeof(SwarmCore.PersonalMemory.PersonalMemoryOptions), new SwarmCore.PersonalMemory.PersonalMemoryOptions()),
+        new("context-engine", "Shared Context Engine search across markdown files, skills, chats, and workspace files", ["Coding", "ContextEngine"], typeof(SwarmCore.Coding.Context.CodingContextEngineOptions), new SwarmCore.Coding.Context.CodingContextEngineOptions()),
 #if DEBUG
         new("self-improvement", "Developer idle improvement cycles and checks", ["Coding", "SelfImprovement"], typeof(SwarmCore.Coding.SelfImprovement.SelfImprovementOptions), new SwarmCore.Coding.SelfImprovement.SelfImprovementOptions()),
 #endif
     ];
-    private static readonly string[] PreferenceKeys = ["theme", "permissionMode", "handOffOnRefusal", "defaultLane", "defaultModel", "favoriteModels", "showReasoning", "sidebarAllRepositories", "zoom", "personalMemoryEnabled", "editorCommand", "selfImprovementPaused", "compactGoalReceipts", "gitHubStarInvitationDismissed"];
+    private static readonly string[] PreferenceKeys = ["theme", "permissionMode", "handOffOnRefusal", "defaultLane", "defaultModel", "favoriteModels", "showReasoning", "sidebarAllRepositories", "zoom", "personalMemoryEnabled", "contextEngineEnabled", "editorCommand", "selfImprovementPaused", "compactGoalReceipts", "gitHubStarInvitationDismissed"];
 
     public Task<IReadOnlyList<AgentSettingsDocument>> ReadAsync(string? query, CancellationToken ct) => Task.Run<IReadOnlyList<AgentSettingsDocument>>(() =>
     {

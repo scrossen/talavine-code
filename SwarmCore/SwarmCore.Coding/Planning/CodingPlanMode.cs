@@ -13,6 +13,7 @@ namespace SwarmCore.Coding.Planning;
 public static class CodingPlanMode
 {
     public const string MetadataKey = "coding.plan-mode.v1";
+    internal const string ComparisonMetadataKey = "coding.comparison.v1";
 
     /// <summary>Why a native lane is passed over for a plan-mode request.</summary>
     public const string NativeLaneCannotPlan = "this native agent has no verified read-only plan mode";
@@ -40,6 +41,10 @@ public static class CodingPlanMode
     public static bool Admits(ToolDescriptor tool)
         => tool.ToolId is PlanTools.UpdateToolId or PlanTools.ReadToolId
            || (tool.SideEffect == ToolSideEffect.ReadOnly && tool.ResolveSideEffect is null);
+
+    internal static bool AdmitsComparison(ToolDescriptor tool)
+        => tool.SideEffect == ToolSideEffect.ReadOnly && tool.ResolveSideEffect is null
+            && tool.Cost < ToolCostClass.External;
 }
 
 /// <summary>Removes every side-effecting tool from a plan-mode engine turn (see <see cref="CodingPlanMode"/>).</summary>
@@ -47,6 +52,7 @@ public sealed class CodingPlanModeToolFilter : IAgentTurnToolFilter
 {
     public ValueTask<IReadOnlyList<ToolDescriptor>> FilterAsync(AgentTurnRequest request, AgentProfileSnapshot profile,
         IReadOnlyList<ToolDescriptor> tools, CancellationToken ct = default)
-        => ValueTask.FromResult<IReadOnlyList<ToolDescriptor>>(CodingPlanMode.IsActive(request.Metadata)
-            ? tools.Where(CodingPlanMode.Admits).ToList() : tools);
+        => ValueTask.FromResult<IReadOnlyList<ToolDescriptor>>(request.Metadata?.ContainsKey(CodingPlanMode.ComparisonMetadataKey) == true
+            ? tools.Where(CodingPlanMode.AdmitsComparison).ToList()
+            : CodingPlanMode.IsActive(request.Metadata) ? tools.Where(CodingPlanMode.Admits).ToList() : tools);
 }

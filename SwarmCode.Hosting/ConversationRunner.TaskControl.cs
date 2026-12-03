@@ -195,7 +195,9 @@ public sealed partial class ConversationRunner
                 UserEntry e => ("user", e.Text), AssistantEntry e => ("assistant", e.Text),
                 ToolCallEntry e => ("tool", e.ToolName + " " + e.State),
                 NoticeEntry e => ("notice", e.Text), PermissionEntry e => ("permission", e.Title),
-                QuestionEntry e => ("question", e.Question), _ => ("changes", "Workspace changes"),
+                QuestionEntry e => ("question", e.Question),
+                SideBySideComparisonEntry e => ("comparison", $"{e.Comparison.ModeLabel}: {e.Comparison.Prompt}"),
+                _ => ("changes", "Workspace changes"),
             };
             return Bounded(entry.Id, kind, text);
         }

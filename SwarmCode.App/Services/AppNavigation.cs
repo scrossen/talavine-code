@@ -35,6 +35,17 @@ public static class AppNavigation
         return utc.ToLocalTime().ToString("MMM d");
     }
 
+    /// <summary>Compact date/time for dense sidebar rows ("now", "3m", "2h", "4d", "Nov 24").</summary>
+    public static string CompactRelativeTime(DateTime utc)
+    {
+        var span = DateTime.UtcNow - utc;
+        if (span.TotalSeconds < 45) return "now";
+        if (span.TotalMinutes < 60) return $"{(int)Math.Max(1, span.TotalMinutes)}m";
+        if (span.TotalHours < 24) return $"{(int)span.TotalHours}h";
+        if (span.TotalDays < 7) return $"{(int)span.TotalDays}d";
+        return utc.ToLocalTime().ToString("MMM d");
+    }
+
     /// <summary>Wall-clock time in the person's zone, for a message whose day is already shown ("3:42 PM").</summary>
     public static string ClockTime(DateTime utc) => utc.ToLocalTime().ToString("h:mm tt");
 

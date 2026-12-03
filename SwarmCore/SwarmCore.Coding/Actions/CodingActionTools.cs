@@ -1,0 +1,657 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using SwarmCore.Agent.Abstractions;
+using SwarmCore.Agent.Catalog;
+using SwarmCore.Agent.Runtime;
+
+namespace SwarmCore.Coding.Actions;
+
+public sealed record ActionsListInput(string? Scope = null, bool IncludeHidden = true);
+
+public sealed record ActionsGetInput(string ActionId, string? Scope = null);
+
+public sealed record ActionPlacementInput(string Surface, string? When = null, int? Order = null);
+
+public sealed record ActionParameterInput(
+    string Name,
+    string? Description = null,
+    string? Type = null,
+    bool Required = false,
+    string? DefaultValue = null,
+    IReadOnlyList<string>? Choices = null);
+
+public sealed record ActionCommandStepInput(
+    string Executable,
+    IReadOnlyList<string>? Arguments = null,
+    string? Name = null,
+    string? WorkingDirectory = null,
+    bool Background = false,
+    bool ContinueOnError = false,
+    int? TimeoutSeconds = null,
+    IReadOnlyDictionary<string, string>? Environment = null);
+
+public sealed record ActionLlmInput(string? Lane = null, string? Provider = null, string? Model = null, int? MaxTokens = null);
+
+public sealed record ActionsSaveInput(
+    string Id,
+    string Name,
+    string? Description = null,
+    string? Scope = null,
+    string? Kind = null,
+    IReadOnlyList<ActionCommandStepInput>? Steps = null,
+    string? Script = null,
+    IReadOnlyList<ActionParameterInput>? Parameters = null,
+    IReadOnlyList<ActionPlacementInput>? Placements = null,
+    IReadOnlyList<string>? SecretRefs = null,
+    ActionLlmInput? Llm = null,
+    bool? AgentCallable = null,
+    int? TimeoutSeconds = null,
+    string? Icon = null,
+    long? ExpectedRevision = null);
+
+public sealed record ActionsSetPlacementsInput(
+    string ActionId,
+    string? Scope = null,
+    string? Mode = null,
+    IReadOnlyList<ActionPlacementInput>? Placements = null,
+    IReadOnlyList<string>? RemoveSurfaces = null,
+    bool? PersonalOnly = null,
+    bool? Hidden = null);
+
+public sealed record ActionsMoveScopeInput(string ActionId, string FromScope, string ToScope);
+
+public sealed record ActionsDeleteInput(string ActionId, string? Scope = null);
+
+public sealed record ActionsRollbackInput(string ActionId, string? Scope = null, long TargetRevision = 0);
+
+public sealed record ActionsRunInput(
+    string ActionId,
+    string? Scope = null,
+    IReadOnlyDictionary<string, string>? Arguments = null,
+    bool DryRun = false);
+
+public sealed record ActionPlacementView(string Surface, string When, int Order);
+
+public sealed record ActionView(
+    string Id,
+    string Name,
+    string Description,
+    string Scope,
+    string Kind,
+    bool IsDefaultInstalled,
+    bool Hidden,
+    bool NeedsRepoApproval,
+    bool AgentCallable,
+    long Revision,
+    IReadOnlyList<ActionPlacementView> Placements,
+    IReadOnlyList<CodingActionParameter> Parameters,
+    string? Script = null,
+    IReadOnlyList<CodingActionCommandStep>? Steps = null,
+    CodingActionLlmOptions? Llm = null,
+    string? LastRunStatus = null,
+    string? LastRunSummary = null,
+    int? LastRunLlmCalls = null)
+{
+    public static ActionView From(CodingActionResolved resolved, CodingActionRunner? runner, bool includeBody)
+    {
+        var def = resolved.Definition;
+        var last = runner?.LatestForAction(def.Id, def.Scope);
+        return new ActionView(
+            def.Id,
+            def.Name,
+            def.Description,
+            def.Scope.ToString().ToLowerInvariant(),
+            def.Kind.ToString().ToLowerInvariant(),
+            def.IsDefaultInstalled,
+            resolved.Hidden,
+            resolved.NeedsRepoApproval,
+            def.AgentCallable,
+            def.Revision,
+            resolved.EffectivePlacements.Select(p => new ActionPlacementView(
+                CodingActionParsing.FormatSurface(p.Surface),
+                CodingActionParsing.FormatCondition(p.When),
+                p.Order)).ToArray(),
+            def.Parameters,
+            includeBody ? def.Script : null,
+            includeBody ? def.Steps : null,
+            def.Llm,
+            last?.Status.ToString().ToLowerInvariant(),
+            last?.Summary,
+            last?.LlmCalls);
+    }
+}
+
+public sealed record ActionsToolResult(
+    bool Success,
+    string? Message,
+    IReadOnlyList<ActionView> Actions,
+    CodingActionRunResult? Run = null,
+    IReadOnlyList<long>? Revisions = null)
+{
+    public static ActionsToolResult Fail(string message) => new(false, message, []);
+}
+
+public static class CodingActionParsing
+{
+    public static bool TryParseScope(string? raw, out CodingActionScope scope)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { scope = CodingActionScope.Project; return false; }
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "global" or "user" or "personal": scope = CodingActionScope.Global; return true;
+            case "project" or "repo" or "repository": scope = CodingActionScope.Project; return true;
+            default: scope = CodingActionScope.Project; return false;
+        }
+    }
+
+    public static bool TryParseKind(string? raw, out CodingActionKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { kind = CodingActionKind.Commands; return false; }
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "commands" or "command" or "shell" or "pipeline": kind = CodingActionKind.Commands; return true;
+            case "csharp" or "c#" or "cs" or "csx" or "script": kind = CodingActionKind.CSharp; return true;
+            case "builtin" or "built-in": kind = CodingActionKind.BuiltIn; return true;
+            default: kind = CodingActionKind.Commands; return false;
+        }
+    }
+
+    public static bool TryParseSurface(string? raw, out CodingActionPlacementSurface surface)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { surface = CodingActionPlacementSurface.Sidebar; return false; }
+        switch (raw.Trim().ToLowerInvariant().Replace("_", "-").Replace(" ", "-"))
+        {
+            case "sidebar" or "left" or "left-panel" or "nav": surface = CodingActionPlacementSurface.Sidebar; return true;
+            case "after-result" or "after-results" or "results" or "end-of-results" or "result" or "footer": surface = CodingActionPlacementSurface.AfterResult; return true;
+            case "rail" or "right" or "right-panel" or "tools-rail" or "workspace-rail": surface = CodingActionPlacementSurface.Rail; return true;
+            case "slash" or "command" or "chat": surface = CodingActionPlacementSurface.Slash; return true;
+            case "agent" or "tool": surface = CodingActionPlacementSurface.Agent; return true;
+            default: surface = CodingActionPlacementSurface.Sidebar; return false;
+        }
+    }
+
+    public static string FormatSurface(CodingActionPlacementSurface surface) => surface switch
+    {
+        CodingActionPlacementSurface.Sidebar => "sidebar",
+        CodingActionPlacementSurface.AfterResult => "after-result",
+        CodingActionPlacementSurface.Rail => "rail",
+        CodingActionPlacementSurface.Slash => "slash",
+        CodingActionPlacementSurface.Agent => "agent",
+        _ => "sidebar",
+    };
+
+    public static bool TryParseCondition(string? raw, out CodingActionCondition condition)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) { condition = CodingActionCondition.Always; return true; }
+        switch (raw.Trim().ToLowerInvariant().Replace("_", "-").Replace(" ", "-"))
+        {
+            case "always" or "any": condition = CodingActionCondition.Always; return true;
+            case "has-changes" or "haschanges" or "changes" or "changed" or "dirty": condition = CodingActionCondition.HasChanges; return true;
+            case "has-worktree" or "hasworktree" or "worktree": condition = CodingActionCondition.HasWorktree; return true;
+            case "after-failed-build" or "afterfailedbuild" or "failed-build" or "build-failed": condition = CodingActionCondition.AfterFailedBuild; return true;
+            default: condition = CodingActionCondition.Always; return false;
+        }
+    }
+
+    public static string FormatCondition(CodingActionCondition condition) => condition switch
+    {
+        CodingActionCondition.Always => "always",
+        CodingActionCondition.HasChanges => "hasChanges",
+        CodingActionCondition.HasWorktree => "hasWorktree",
+        CodingActionCondition.AfterFailedBuild => "afterFailedBuild",
+        _ => "always",
+    };
+}
+
+/// <summary>
+/// Built-in <c>actions.*</c> tools so the user can build, edit, compile-verify, pin, unpin, move, run, and delete
+/// Talavine Code Actions completely through natural language.
+/// </summary>
+public static class CodingActionTools
+{
+    public const string OwnerAgentId = "coding.actions";
+    public const string ListToolId = "actions.list";
+    public const string GetToolId = "actions.get";
+    public const string SaveToolId = "actions.save";
+    public const string SetPlacementsToolId = "actions.set_placements";
+    public const string MoveScopeToolId = "actions.move_scope";
+    public const string DeleteToolId = "actions.delete";
+    public const string RunToolId = "actions.run";
+    public const string RollbackToolId = "actions.rollback";
+
+    public static readonly IReadOnlyList<string> AllToolIds =
+    [
+        ListToolId, GetToolId, SaveToolId, SetPlacementsToolId, MoveScopeToolId, DeleteToolId, RunToolId, RollbackToolId,
+    ];
+
+    public static IReadOnlyList<ToolDescriptor> Create(
+        ICodingActionStore store,
+        CodingActionRunner runner,
+        CodingActionScriptHost scriptHost,
+        Func<string?> getRepositoryRoot,
+        Func<string?> getWorkingRoot,
+        Func<string?> getSessionId,
+        Func<(string? Lane, string? Model)> getSessionRoute) =>
+    [
+        ToolDescriptor.Create<ActionsListInput, ActionsToolResult>(
+            ListToolId, OwnerAgentId,
+            "List all Talavine Code Actions (both global and current project actions), including their UI placements (sidebar, after-result, rail, slash), conditions, and last run status.",
+            ToolCostClass.Trivial, ToolSideEffect.ReadOnly,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                var all = await store.ListAsync(repo, ct).ConfigureAwait(false);
+                var filtered = all.Where(a => input.IncludeHidden || !a.Hidden);
+                if (!string.IsNullOrWhiteSpace(input.Scope) && CodingActionParsing.TryParseScope(input.Scope, out var scope))
+                    filtered = filtered.Where(a => a.Scope == scope);
+                var views = filtered.Select(a => ActionView.From(a, runner, includeBody: false)).ToArray();
+                return new ActionsToolResult(true, views.Length == 0 ? "No actions found." : $"Found {views.Length} action(s).", views);
+            },
+            keywords: ["action", "actions", "button", "pin", "sidebar", "shortcut", "task", "workflow", "build"]),
+
+        ToolDescriptor.Create<ActionsGetInput, ActionsToolResult>(
+            GetToolId, OwnerAgentId,
+            "Read the full definition of an Action (including its command steps or C# script source, placements, parameters, and revision history).",
+            ToolCostClass.Trivial, ToolSideEffect.ReadOnly,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                CodingActionScope? scope = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
+                var found = await store.GetAsync(input.ActionId, scope, repo, ct).ConfigureAwait(false);
+                if (found is null) return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
+                var revs = await store.ListRevisionsAsync(found.Id, found.Scope, repo, ct).ConfigureAwait(false);
+                return new ActionsToolResult(true, null, [ActionView.From(found, runner, includeBody: true)], Revisions: revs);
+            },
+            keywords: ["action", "inspect", "read", "script", "steps"]),
+
+        ToolDescriptor.Create<ActionsSaveInput, ActionsToolResult>(
+            SaveToolId, OwnerAgentId,
+            "Create or update a deterministic Talavine Code Action (kind: 'commands' or 'csharp') in 'global' or 'project' scope. "
+            + "C# scripts are compile-checked and safety-checked before saving; fix any reported compiler errors and call again. "
+            + "Placements may include surfaces: sidebar, after-result, rail, slash, agent; conditions: always, hasChanges, hasWorktree, afterFailedBuild. "
+            + "Leave llm null unless the user explicitly requested a specific model for ctx.AskAiAsync calls.",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                var normalizedId = CodingActionIds.Normalize(input.Id);
+                if (normalizedId is null)
+                    return ActionsToolResult.Fail($"Invalid action id '{input.Id}'. Use lowercase letters, digits, hyphens, or underscores.");
+                if (string.IsNullOrWhiteSpace(input.Name))
+                    return ActionsToolResult.Fail("Action name is required.");
+
+                var repo = getRepositoryRoot();
+                var scope = CodingActionParsing.TryParseScope(input.Scope, out var parsedScope)
+                    ? parsedScope
+                    : (string.IsNullOrWhiteSpace(repo) ? CodingActionScope.Global : CodingActionScope.Project);
+                if (scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repo))
+                    return ActionsToolResult.Fail("No repository is open; save as scope='global' or open a repository first.");
+
+                var existing = await store.GetAsync(normalizedId, scope, repo, ct).ConfigureAwait(false);
+
+                CodingActionKind kind;
+                if (CodingActionParsing.TryParseKind(input.Kind, out var parsedKind))
+                    kind = parsedKind;
+                else if (!string.IsNullOrWhiteSpace(input.Script))
+                    kind = CodingActionKind.CSharp;
+                else if (input.Steps is { Count: > 0 })
+                    kind = CodingActionKind.Commands;
+                else if (existing is not null)
+                    kind = existing.Kind;
+                else
+                    return ActionsToolResult.Fail("Specify either kind='commands' with steps or kind='csharp' with script.");
+
+                if (kind == CodingActionKind.BuiltIn)
+                    return ActionsToolResult.Fail("Custom actions must use kind='commands' or kind='csharp'.");
+
+                IReadOnlyList<CodingActionCommandStep>? steps = null;
+                string? script = null;
+
+                if (kind == CodingActionKind.Commands)
+                {
+                    steps = input.Steps is not null
+                        ? input.Steps.Select(s => new CodingActionCommandStep(
+                            s.Executable, s.Arguments, s.Name, s.WorkingDirectory, s.Background, s.ContinueOnError, s.TimeoutSeconds, s.Environment)).ToArray()
+                        : existing?.Definition.Steps;
+                    if (steps is null || steps.Count == 0)
+                        return ActionsToolResult.Fail("Command actions require at least one step.");
+                    foreach (var step in steps)
+                    {
+                        if (string.IsNullOrWhiteSpace(step.Executable))
+                            return ActionsToolResult.Fail("Every command step must specify an executable.");
+                    }
+                }
+                else
+                {
+                    script = input.Script ?? existing?.Definition.Script;
+                    var (ok, compileError) = scriptHost.Validate(script);
+                    if (!ok) return ActionsToolResult.Fail(compileError!);
+                }
+
+                var placements = existing?.Definition.Placements ?? [new CodingActionPlacement(CodingActionPlacementSurface.Slash)];
+                if (input.Placements is not null)
+                {
+                    var parsedPlacements = new List<CodingActionPlacement>();
+                    var order = 0;
+                    foreach (var p in input.Placements)
+                    {
+                        if (!CodingActionParsing.TryParseSurface(p.Surface, out var surface))
+                            return ActionsToolResult.Fail($"Unknown placement surface '{p.Surface}'. Valid surfaces: sidebar, after-result, rail, slash, agent.");
+                        if (!CodingActionParsing.TryParseCondition(p.When, out var cond))
+                            return ActionsToolResult.Fail($"Unknown placement condition '{p.When}'. Valid conditions: always, hasChanges, hasWorktree, afterFailedBuild.");
+                        parsedPlacements.Add(new CodingActionPlacement(surface, cond, p.Order ?? order++));
+                    }
+                    placements = parsedPlacements;
+                }
+
+                var parameters = input.Parameters is not null
+                    ? input.Parameters.Select(p => new CodingActionParameter(p.Name, p.Description, p.Type ?? "string", p.Required, p.DefaultValue, p.Choices)).ToArray()
+                    : (existing?.Definition.Parameters ?? []);
+
+                var llm = input.Llm is not null
+                    ? new CodingActionLlmOptions(input.Llm.Lane, input.Llm.Provider, input.Llm.Model, input.Llm.MaxTokens ?? 1024)
+                    : existing?.Definition.Llm;
+
+                var def = new CodingActionDefinition
+                {
+                    Id = normalizedId,
+                    Name = input.Name.Trim(),
+                    Description = input.Description?.Trim() ?? existing?.Description ?? "",
+                    Scope = scope,
+                    Kind = kind,
+                    Steps = steps,
+                    Script = script,
+                    Parameters = parameters,
+                    Placements = placements,
+                    SecretRefs = input.SecretRefs ?? existing?.Definition.SecretRefs ?? [],
+                    Llm = llm,
+                    AgentCallable = input.AgentCallable ?? existing?.Definition.AgentCallable ?? placements.Any(p => p.Surface == CodingActionPlacementSurface.Agent),
+                    TimeoutSeconds = Math.Clamp(input.TimeoutSeconds ?? existing?.Definition.TimeoutSeconds ?? 300, 5, 3600),
+                    Icon = input.Icon ?? existing?.Definition.Icon,
+                };
+
+                try
+                {
+                    var saved = await store.SaveAsync(def, repo, input.ExpectedRevision, ct).ConfigureAwait(false);
+                    var verb = existing is null ? "Created" : "Updated";
+                    return new ActionsToolResult(true,
+                        $"{verb} {saved.Scope.ToString().ToLowerInvariant()} action '{saved.Name}' (/{saved.Id}). UI buttons updated immediately.",
+                        [ActionView.From(saved, runner, includeBody: false)]);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    return ActionsToolResult.Fail(ex.Message);
+                }
+            },
+            keywords: ["action", "create", "build", "save", "button", "script", "workflow", "merge", "push", "automation"]),
+
+        ToolDescriptor.Create<ActionsSetPlacementsInput, ActionsToolResult>(
+            SetPlacementsToolId, OwnerAgentId,
+            "Dynamically add, remove, replace, or hide UI buttons/pins for any Action (including the default-installed 'build-run-test' button). "
+            + "mode: 'add' (default when placements provided), 'remove' (when removeSurfaces provided), or 'replace'. "
+            + "Surfaces: sidebar, after-result, rail, slash, agent. Conditions: always, hasChanges, hasWorktree, afterFailedBuild. "
+            + "For project actions, personalOnly defaults to true so personal pins do not dirty Git unless the user asks to change the repo default.",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                CodingActionScope? scopeFilter = CodingActionParsing.TryParseScope(input.Scope, out var parsedScope) ? parsedScope : null;
+                var existing = await store.GetAsync(input.ActionId, scopeFilter, repo, ct).ConfigureAwait(false);
+                if (existing is null)
+                    return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
+
+                var mode = (input.Mode ?? (input.RemoveSurfaces is { Count: > 0 } && input.Placements is null ? "remove" : "add"))
+                    .Trim().ToLowerInvariant();
+                var current = existing.EffectivePlacements.ToList();
+
+                if (mode == "replace")
+                {
+                    current.Clear();
+                }
+
+                if (input.RemoveSurfaces is { Count: > 0 })
+                {
+                    foreach (var rawSurface in input.RemoveSurfaces)
+                    {
+                        if (!CodingActionParsing.TryParseSurface(rawSurface, out var surface))
+                            return ActionsToolResult.Fail($"Unknown surface '{rawSurface}'.");
+                        current.RemoveAll(p => p.Surface == surface);
+                    }
+                }
+
+                if (input.Placements is { Count: > 0 })
+                {
+                    var nextOrder = current.Count == 0 ? 0 : current.Max(p => p.Order) + 1;
+                    foreach (var p in input.Placements)
+                    {
+                        if (!CodingActionParsing.TryParseSurface(p.Surface, out var surface))
+                            return ActionsToolResult.Fail($"Unknown surface '{p.Surface}'. Valid: sidebar, after-result, rail, slash, agent.");
+                        if (!CodingActionParsing.TryParseCondition(p.When, out var cond))
+                            return ActionsToolResult.Fail($"Unknown condition '{p.When}'. Valid: always, hasChanges, hasWorktree, afterFailedBuild.");
+                        current.RemoveAll(x => x.Surface == surface);
+                        current.Add(new CodingActionPlacement(surface, cond, p.Order ?? nextOrder++));
+                    }
+                }
+
+                var personalOnly = input.PersonalOnly ?? (existing.Scope == CodingActionScope.Project || existing.IsDefaultInstalled);
+                var hidden = input.Hidden ?? existing.Hidden;
+
+                try
+                {
+                    var updated = await store.SetPlacementsAsync(existing.Id, existing.Scope, repo, current, personalOnly, hidden, ct).ConfigureAwait(false);
+                    return new ActionsToolResult(true, $"Updated placements for '{updated.Name}'. UI updated live.", [ActionView.From(updated, runner, includeBody: false)]);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    return ActionsToolResult.Fail(ex.Message);
+                }
+            },
+            keywords: ["pin", "unpin", "button", "sidebar", "after-result", "results", "hide", "show", "placement", "action"]),
+
+        ToolDescriptor.Create<ActionsMoveScopeInput, ActionsToolResult>(
+            MoveScopeToolId, OwnerAgentId,
+            "Move an Action between 'global' (follows you across all repositories) and 'project' (saved in <repo>/.swarmcode/actions).",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                if (!CodingActionParsing.TryParseScope(input.FromScope, out var from) || !CodingActionParsing.TryParseScope(input.ToScope, out var to))
+                    return ActionsToolResult.Fail("Specify valid fromScope and toScope ('global' or 'project').");
+                try
+                {
+                    var moved = await store.MoveScopeAsync(input.ActionId, from, to, getRepositoryRoot(), ct).ConfigureAwait(false);
+                    return new ActionsToolResult(true, $"Moved '{moved.Name}' to {moved.Scope.ToString().ToLowerInvariant()} scope.", [ActionView.From(moved, runner, includeBody: false)]);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    return ActionsToolResult.Fail(ex.Message);
+                }
+            },
+            keywords: ["move", "scope", "global", "project", "repo", "action"]),
+
+        ToolDescriptor.Create<ActionsDeleteInput, ActionsToolResult>(
+            DeleteToolId, OwnerAgentId,
+            "Delete a custom Action (or hide the default-installed Build / Run / Test action).",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                CodingActionScope? scopeFilter = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
+                var existing = await store.GetAsync(input.ActionId, scopeFilter, repo, ct).ConfigureAwait(false);
+                if (existing is null) return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
+                var ok = await store.DeleteAsync(existing.Id, existing.Scope, repo, ct).ConfigureAwait(false);
+                return ok
+                    ? new ActionsToolResult(true, $"Removed '{existing.Name}'.", [])
+                    : ActionsToolResult.Fail($"Could not remove '{input.ActionId}'.");
+            },
+            keywords: ["delete", "remove", "action", "button"]),
+
+        ToolDescriptor.Create<ActionsRollbackInput, ActionsToolResult>(
+            RollbackToolId, OwnerAgentId,
+            "Roll back an Action to a prior saved revision number (from actions.get).",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                CodingActionScope? scopeFilter = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
+                var existing = await store.GetAsync(input.ActionId, scopeFilter, repo, ct).ConfigureAwait(false);
+                if (existing is null) return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
+                try
+                {
+                    var restored = await store.RollbackAsync(existing.Id, existing.Scope, repo, input.TargetRevision, ct).ConfigureAwait(false);
+                    return new ActionsToolResult(true, $"Rolled back '{restored.Name}' to revision {input.TargetRevision}.", [ActionView.From(restored, runner, includeBody: false)]);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    return ActionsToolResult.Fail(ex.Message);
+                }
+            },
+            keywords: ["rollback", "undo", "revert", "revision", "action"]),
+
+        ToolDescriptor.Create<ActionsRunInput, ActionsToolResult>(
+            RunToolId, OwnerAgentId,
+            "Run or dry-run a saved Talavine Code Action immediately in the active checkout/worktree and return its structured result and output.",
+            ToolCostClass.Moderate, ToolSideEffect.Exec,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                var work = getWorkingRoot() ?? repo;
+                var (lane, model) = getSessionRoute();
+                CodingActionScope? scope = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
+                var result = await runner.RunAsync(new CodingActionRunRequest
+                {
+                    ActionId = input.ActionId,
+                    Scope = scope,
+                    RepositoryRoot = repo,
+                    WorkingRoot = work,
+                    SessionId = getSessionId(),
+                    SessionLane = lane,
+                    SessionModel = model,
+                    Arguments = input.Arguments,
+                    DryRun = input.DryRun,
+                    BypassRepoApproval = input.DryRun,
+                }, ct).ConfigureAwait(false);
+
+                var action = await store.GetAsync(input.ActionId, scope, repo, ct).ConfigureAwait(false);
+                return new ActionsToolResult(result.Succeeded, result.Summary ?? result.Error,
+                    action is null ? [] : [ActionView.From(action, runner, includeBody: false)], Run: result);
+            },
+            keywords: ["run", "test", "execute", "dry-run", "action"]),
+    ];
+}
+
+public static class CodingActionPrompts
+{
+    public const string CtxApiCheatSheet = """
+        - `ctx.RepoRoot` (string), `ctx.WorkingRoot` (string), `ctx.SessionId` (string?), `ctx.DryRun` (bool), `ctx.CancellationToken`
+        - `ctx.Arg(name, defaultValue)` -> string
+        - `ctx.Progress(label)`, `ctx.Log(message)`, `ctx.SetSummary(summary)`
+        - `await ctx.RunAsync(exe, params string[] args)` -> `ActionProcessResult(ExitCode, Stdout, Stderr, Succeeded, Combined)` (overload takes `args, workingDir, timeoutSeconds, env, continueOnError`)
+        - `await ctx.ShellAsync(command, workingDir?, timeoutSeconds?, continueOnError?)` -> `ActionProcessResult`
+        - `await ctx.RunBackgroundAsync(exe, args?, name?, workingDir?, replaceExisting: true)` -> starts/replaces managed background process with Stop button
+        - `ctx.Git`: `CurrentBranchAsync()`, `DefaultBranchAsync()`, `StatusShortAsync()`, `HasChangesAsync()`, `ChangedFilesAsync()`, `DiffAsync(staged: false, maxChars: 16000)`, `StageAllAsync()`, `CommitAsync(msg)`, `MergeAsync(branch)`, `PushAsync(remote?, branch?)`, `RunAsync(params string[] args)`, `TryRunAsync(params string[] args)`
+        - `await ctx.AskAiAsync(prompt, input?, maxTokens?)` -> opt-in micro-LLM call (uses current session/default model; 0 tokens if not called)
+        - `await ctx.SecretAsync(name)` -> reads declared vault secret (auto-redacted)
+        - `ctx.FileExists(path)`, `ctx.ReadFile(path)`, `ctx.WriteFile(path, content)`, `ctx.ResolvePath(path)`
+        """;
+
+    public const string Guidance = """
+        Talavine Code Actions (deterministic everyday tools):
+        - Users can create, edit, pin, unpin, move, or remove Actions via `actions.list`, `actions.get`, `actions.save`, `actions.set_placements`, `actions.move_scope`, `actions.delete`, `actions.rollback`, and `actions.run`.
+        - SPEED RULE: Do NOT read Talavine Code's own source files, search the repo for Action classes, or create/build scratch `.csproj` harnesses to test an Action. Call `actions.save` or `actions.set_placements` directly in 1 step—`actions.save` already compile-checks and safety-checks C# via Roslyn in milliseconds. Keep C# scripts concise (~15-50 lines). Only run `actions.run` with `dryRun: true` if helpful; never build elaborate test repos unless asked.
+        - Prefer deterministic `commands` pipelines or `csharp` (.csx) scripts so runs cost 0 tokens. Use `await ctx.AskAiAsync(prompt, input)` ONLY for tiny judgment steps (like writing a 1-line commit message). Leave `llm` null unless the user named a specific model.
+        - Available C# `ctx` API (pre-imported: System, System.Collections.Generic, System.IO, System.Linq, System.Text, System.Text.Json, System.Text.RegularExpressions, System.Threading, System.Threading.Tasks, SwarmCore.Coding.Actions):
+          - `ctx.RepoRoot`, `ctx.WorkingRoot`, `ctx.DryRun`, `ctx.Arg(name, defaultValue)`
+          - `ctx.Progress(label)`, `ctx.Log(msg)`, `ctx.SetSummary(summary)`
+          - `await ctx.RunAsync(exe, params string[] args)` / `await ctx.ShellAsync(cmd)` / `await ctx.RunBackgroundAsync(exe, args, name, replaceExisting: true)`
+          - `ctx.Git`: `CurrentBranchAsync()`, `DefaultBranchAsync()`, `StatusShortAsync()`, `HasChangesAsync()`, `ChangedFilesAsync()`, `DiffAsync(staged, maxChars)`, `StageAllAsync()`, `CommitAsync(msg)`, `MergeAsync(branch)`, `PushAsync(remote?, branch?)`, `RunAsync(...)`, `TryRunAsync(...)`
+          - `await ctx.AskAiAsync(prompt, input?, maxTokens?)`, `await ctx.SecretAsync(name)`
+        - UI placements update live: `sidebar` (left panel pinned list), `after-result` (button at the end of results; conditions: `always`, `hasChanges`, `hasWorktree`, `afterFailedBuild`), `rail` (right workspace rail), `slash` (`/<id>`), and `agent`.
+        - The default-installed `build-run-test` action is managed with the same `actions.*` tools (repin, hide, or customize).
+        - Scope: `global` for cross-repo workflows (git merge/commit/push); `project` for repo-specific build/run/test commands.
+        - Fallback if `actions.*` tools are unavailable in a native CLI: write `action.json` + `script.csx` directly under `%LOCALAPPDATA%/SwarmCode/actions/<id>/` (global) or `<repo>/.swarmcode/actions/<id>/` (project) without reading source code or compiling scratch projects.
+        """;
+}
+
+/// <summary>Publishes <c>actions.*</c> tools to the capability catalog (reaching both API and native lanes).</summary>
+public sealed class CodingActionToolRegistration(IServiceProvider services) : IHostedService, SwarmCore.Abstractions.IRuntimeCapabilityRegistration
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (services.GetService<ICodingActionStore>() is not { } store
+            || services.GetService<CodingActionRunner>() is not { } runner)
+            return Task.CompletedTask;
+
+        var scriptHost = services.GetService<CodingActionScriptHost>() ?? new CodingActionScriptHost();
+        var turns = services.GetRequiredService<ICurrentTurnContextAccessor>();
+        var workspaces = services.GetService<ActiveCodingWorkspaces>();
+        var coding = services.GetService<IOptions<CodingOptions>>();
+        var catalog = services.GetRequiredService<ICapabilityCatalog>();
+        var routeResolver = services.GetService<ICodingActionSessionRouteResolver>();
+
+        string? ResolveSession() => turns.Current?.ConversationId;
+        string? ResolveRepo()
+        {
+            var sid = ResolveSession();
+            return (!string.IsNullOrEmpty(sid) ? workspaces?.Get(sid)?.RepositoryRoot : null)
+                ?? coding?.Value.RepositoryRoot;
+        }
+        string? ResolveWork()
+        {
+            var sid = ResolveSession();
+            return turns.Current?.WorkspaceRoot
+                ?? (!string.IsNullOrEmpty(sid) ? workspaces?.Get(sid)?.RepositoryRoot : null)
+                ?? coding?.Value.RepositoryRoot;
+        }
+        (string?, string?) ResolveRoute() => routeResolver?.Resolve(ResolveSession()) ?? (null, null);
+
+        foreach (var tool in CodingActionTools.Create(store, runner, scriptHost, ResolveRepo, ResolveWork, ResolveSession, ResolveRoute))
+            catalog.Register(tool);
+
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+/// <summary>Optional host seam so <c>actions.run</c> inside a chat turn inherits that session's selected lane and model.</summary>
+public interface ICodingActionSessionRouteResolver
+{
+    (string? Lane, string? Model) Resolve(string? sessionId);
+}
+
+public static class CodingActionServiceCollectionExtensions
+{
+    public static IServiceCollection AddSwarmCoreCodingActions(this IServiceCollection services)
+    {
+        services.TryAddSingleton<ICodingActionStore, InMemoryCodingActionStore>();
+        services.TryAddSingleton<CodingActionScriptHost>();
+        services.TryAddSingleton(sp => new CodingActionRunner(
+            sp.GetRequiredService<ICodingActionStore>(),
+            sp.GetRequiredService<CodingActionScriptHost>(),
+            () => sp.GetService<SwarmCore.Services.Abstractions.ICredentialStore>(),
+            () => sp.GetService<ICodingActionLlmCallback>(),
+            () => sp.GetService<ICodingActionBackgroundStarter>(),
+            () => sp.GetService<ICodingActionBuiltInHandler>()));
+
+        services.TryAddSingleton(sp => new CodingActionAuthoringService(
+            sp.GetRequiredService<ICodingActionStore>(),
+            sp.GetRequiredService<CodingActionScriptHost>(),
+            () => sp.GetService<ICodingActionLlmCallback>()));
+
+        if (!services.Any(d => d.ImplementationType == typeof(CodingActionToolRegistration)))
+            services.AddHostedService<CodingActionToolRegistration>();
+
+        services.PostConfigure<CodingOptions>(coding =>
+        {
+            if (string.IsNullOrWhiteSpace(coding.AdditionalInstructions)
+                || !coding.AdditionalInstructions.Contains("Talavine Code Actions", StringComparison.Ordinal))
+            {
+                coding.AdditionalInstructions = string.IsNullOrWhiteSpace(coding.AdditionalInstructions)
+                    ? CodingActionPrompts.Guidance
+                    : coding.AdditionalInstructions.Trim() + Environment.NewLine + Environment.NewLine + CodingActionPrompts.Guidance;
+            }
+        });
+        return services;
+    }
+}

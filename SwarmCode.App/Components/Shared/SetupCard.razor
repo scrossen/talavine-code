@@ -9,8 +9,17 @@
         <div class="sc-setup__options">
             <div class="sc-setup__option">
                 <div class="sc-setup__label">Use a subscription CLI</div>
-                <p class="sc-muted">Install Claude Code, Codex or Gemini CLI and sign in there.</p>
-                <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" @onclick="() => RefreshAsync(reportResult: true)">@(_busy ? "Checking…" : "Check again")</button>
+                <p class="sc-muted">Install Claude Code, Codex, Gemini CLI, or Grok Build CLI directly, then sign in there.</p>
+                <div class="sc-row">
+                    @foreach (var cli in SwarmCore.Coding.Routing.CodingLaneDiscovery.SubscriptionCliLanes)
+                    {
+                        var target = cli;
+                        <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" @onclick="() => InstallCliAsync(target)">
+                            @(_installingCli == target.ProviderName ? $"Installing {target.DisplayName}…" : $"Install {target.DisplayName}")
+                        </button>
+                    }
+                    <button type="button" class="sc-btn sc-btn--sm" disabled="@_busy" @onclick="() => RefreshAsync(reportResult: true)">@(_busy && _installingCli is null ? "Checking…" : "Check again")</button>
+                </div>
             </div>
             <div class="sc-setup__option">
                 <div class="sc-setup__label">Use an API provider</div>
@@ -97,6 +106,7 @@ else if (Status is { HasStartingConfiguration: true } status)
     private string _provider = SetupStatus.ApiKeyProviders[0];
     private string _key = "";
     private string? _message;
+    private string? _installingCli;
     private bool _busy;
     private bool _reportCheck;
     private readonly CancellationTokenSource _lifetime = new();
@@ -124,6 +134,42 @@ else if (Status is { HasStartingConfiguration: true } status)
             Interlocked.Exchange(ref _notificationQueued, 0);
             if (!_disposed && _observed != State.SetupIdentity) _ = RefreshAsync();
         });
+    }
+
+    private async Task InstallCliAsync(SwarmCore.Coding.Routing.SubscriptionCliLaneDescriptor cli)
+    {
+        if (_disposed || _busy) return;
+        _busy = true;
+        _installingCli = cli.ProviderName;
+        _message = $"Installing {cli.DisplayName} ({cli.NpmPackage})…";
+        StateHasChanged();
+        try
+        {
+            var progress = new Progress<string>(line =>
+            {
+                if (_disposed || string.IsNullOrWhiteSpace(line)) return;
+                _ = InvokeAsync(() => { _message = $"{cli.DisplayName}: {line}"; StateHasChanged(); });
+            });
+            var outcome = await State.InstallSubscriptionCliAsync(cli.ProviderName, progress, _lifetime.Token);
+            if (_disposed) return;
+            if (!outcome.Succeeded)
+            {
+                _message = outcome.ErrorSummary ?? $"Could not install {cli.DisplayName}.";
+                return;
+            }
+            _message = outcome.NeedsLogin
+                ? $"Installed {cli.DisplayName}. Run `{cli.LoginCommandHint}` to sign in."
+                : $"{cli.DisplayName} is ready.";
+            await RefreshAsync(afterSave: true);
+        }
+        catch (OperationCanceledException) when (_disposed) { }
+        catch (Exception ex) { _message = $"Could not install {cli.DisplayName}: {ex.Message}"; }
+        finally
+        {
+            _installingCli = null;
+            _busy = false;
+            if (!_disposed) StateHasChanged();
+        }
     }
 
     private async Task RefreshAsync(bool reportResult = false, bool afterSave = false)

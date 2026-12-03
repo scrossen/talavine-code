@@ -24,7 +24,7 @@ public partial class LlmRouter
 
             return (true, $"Embedding pinned to {pin.Provider}/{pin.Model}");
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogError(ex, "Error checking embedding availability");
             return (false, $"Error checking embedding availability: {ex.Message}");
@@ -206,7 +206,7 @@ public partial class LlmRouter
             }
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             stopwatch.Stop();
             _logger.LogError(ex, "Error generating embedding for {FunctionType}", functionType);
@@ -397,7 +397,7 @@ public partial class LlmRouter
             }
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             stopwatch.Stop();
             _logger.LogError(ex, "Error generating batch embeddings for {FunctionType}", functionType);

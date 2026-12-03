@@ -76,6 +76,13 @@ public sealed class AppPreferences
     public bool PersonalMemoryEnabled { get; set; } = true;
 
     /// <summary>
+    /// Shared SwarmCore Context Engine switch (Settings &gt; Memory). On: searches live-refreshed markdown files,
+    /// skills, past chats, and workspace files into a bounded cited context pack. Off: adds zero context and runs no
+    /// context-engine scans so you can compare results with or without it.
+    /// </summary>
+    public bool ContextEngineEnabled { get; set; } = true;
+
+    /// <summary>
     /// Optional editor command for "Open in editor" (e.g. <c>cursor</c> or <c>"C:\Tools\subl.exe" {file}:{line}</c>).
     /// Empty: VS Code's CLI, then the <c>vscode://</c> link, then the OS default app. See <c>SwarmCore.Coding.Ide.EditorCommandResolver</c>.
     /// </summary>

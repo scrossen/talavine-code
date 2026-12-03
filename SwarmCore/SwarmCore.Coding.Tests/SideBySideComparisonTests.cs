@@ -1,0 +1,231 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Text;
+using Microsoft.Extensions.Options;
+using SwarmCore.Agent.Runtime;
+using SwarmCore.Coding.Comparison;
+using SwarmCore.Coding.Context;
+using SwarmCore.Coding.Routing;
+
+namespace SwarmCore.Coding.Tests;
+
+public sealed class SideBySideComparisonTests : IDisposable
+{
+    private readonly string _root;
+
+    public SideBySideComparisonTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "swarmcode-sbs-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_root);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_root, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private static IReadOnlyList<CodingLane> SampleLanes =>
+    [
+        new("codex", "CodexNative", "codex-cli:gpt-5.6-terra") { Priority = 1 },
+        new("gemini-cli", "GeminiCliNative", "gemini-cli:default") { Priority = 2 },
+        new("codex-tools", "CodexCli", "codex-cli:gpt-5.6-terra") { Priority = 3 },
+        new("gemini-tools", "GeminiCli", "gemini-cli:default") { Priority = 4 },
+        new("claude-tools", "ClaudeCode", "claude-code:sonnet") { Priority = 5 }
+    ];
+
+    [Fact]
+    public void NaturalLanguageParser_MatchesUsersExactSideBySidePrompt_AndPrefersToolLoopLanes()
+    {
+        var input = """
+            i want to see a side by side comparision between gemini-cli and codex on this prompt:
+            how does the context engine work and how would you improve it
+            """;
+
+        var matched = SideBySideComparisonParser.TryParseNaturalLanguage(
+            input, SampleLanes, "codex-tools", "codex-cli:gpt-5.6-terra", out var req, out var error);
+
+        Assert.True(matched);
+        Assert.Null(error);
+        Assert.NotNull(req);
+        Assert.Equal(SideBySideComparisonMode.ModelVersus, req!.Mode);
+        Assert.Equal("how does the context engine work and how would you improve it", req.Prompt);
+        Assert.Equal("gemini-tools", req.Left.LaneName);
+        Assert.Equal("codex-tools", req.Right.LaneName);
+    }
+
+    [Fact]
+    public void NaturalLanguageParser_MatchesContextEngineOnVsOff_AndSlashCommands()
+    {
+        var matched = SideBySideComparisonParser.TryParseNaturalLanguage(
+            "show me a side by side with and without the context engine:\nexplain retry backoff",
+            SampleLanes, "codex-tools", "codex-cli:gpt-5.6-terra", out var nlReq, out var nlErr);
+
+        Assert.True(matched);
+        Assert.Null(nlErr);
+        Assert.Equal(SideBySideComparisonMode.ContextEngineAb, nlReq!.Mode);
+        Assert.Equal("explain retry backoff", nlReq.Prompt);
+        Assert.True(nlReq.Left.ContextEngineEnabled);
+        Assert.False(nlReq.Right.ContextEngineEnabled);
+
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(
+            "versus", "gemini-cli vs codex: review the trimmer", SampleLanes, "codex-tools", null, out var slashReq, out var slashErr));
+        Assert.Null(slashErr);
+        Assert.Equal("gemini-tools", slashReq!.Left.LaneName);
+        Assert.Equal("codex-tools", slashReq.Right.LaneName);
+        Assert.Equal("review the trimmer", slashReq.Prompt);
+
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(
+            "context-engine-test", "explain SQLite locking", SampleLanes, "codex-tools", null, out var abReq, out var abErr));
+        Assert.Null(abErr);
+        Assert.Equal(SideBySideComparisonMode.ContextEngineAb, abReq!.Mode);
+        Assert.True(abReq.Left.ContextEngineEnabled);
+        Assert.False(abReq.Right.ContextEngineEnabled);
+        Assert.Equal(abReq.Left.LaneName, abReq.Right.LaneName);
+        Assert.Equal(abReq.Left.ModelOverride, abReq.Right.ModelOverride);
+
+        // Plain `/versus <prompt>` without two models must not silently run a Context Engine ON/OFF test.
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(
+            "versus", "explain SQLite locking", SampleLanes, "codex-tools", null, out var badVersusReq, out var badVersusErr));
+        Assert.Null(badVersusReq);
+        Assert.Contains("/context-engine-test", badVersusErr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OrdinaryCodingPrompt_IsNotHijackedBySideBySideParser()
+    {
+        Assert.False(SideBySideComparisonParser.TryParseNaturalLanguage(
+            "Fix the null reference bug in InvoiceExportFormatter.cs and add unit tests.",
+            SampleLanes, "codex-tools", null, out var req, out var error));
+        Assert.Null(req);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task SideBySideSession_StreamsBothPanesConcurrently_WithPerPaneContextOverrideAndMarkdownReport()
+    {
+        using var bothStarted = new CountdownEvent(2);
+        var capturedRequests = new ConcurrentBag<CodingTurnRequest>();
+        var orchestrator = new ConcurrentFakeOrchestrator(bothStarted, capturedRequests);
+
+        var req = SideBySideComparisonParser.CreateContextEngineAbRequest(
+            "How does the context engine work?", SampleLanes, "codex-tools", "codex-cli:gpt-5.6-terra");
+
+        using var session = new SideBySideComparisonSession(req);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.Changed += () => { if (!session.IsRunning) done.TrySetResult(); };
+
+        session.Start(orchestrator, new CodingWorkspace { RepositoryRoot = _root }, permissions: null, localInferenceOnly: false);
+
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(bothStarted.IsSet, "Both panes must execute concurrently.");
+
+        var (left, right) = session.Snapshot();
+        Assert.Equal(SideBySidePaneStatus.Completed, left.Status);
+        Assert.Equal(SideBySidePaneStatus.Completed, right.Status);
+        Assert.Contains("Context Engine ON", left.Text);
+        Assert.Contains("Context Engine OFF", right.Text);
+        Assert.Equal(1, left.CompletedToolCalls);
+        Assert.Equal(1, right.CompletedToolCalls);
+        Assert.Equal(1200, left.TotalTokens);
+        Assert.Equal(2400, right.TotalTokens);
+
+        Assert.Contains(capturedRequests, r => r.ContextEngineEnabledOverride == true);
+        Assert.Contains(capturedRequests, r => r.ContextEngineEnabledOverride == false);
+        Assert.All(capturedRequests, r =>
+        {
+            Assert.True(r.PlanMode);
+            Assert.True(r.ReviewOnly);
+            Assert.True(r.SelectionPinned);
+            Assert.False(r.AllowHandOff);
+            Assert.Equal(req.Prompt, r.UserMessage);
+        });
+
+        var md = session.ToMarkdownReport();
+        Assert.Contains("Context Engine test · ON vs. OFF", md);
+        Assert.Contains("1,200", md);
+        Assert.Contains("2,400", md);
+    }
+
+    [Fact]
+    public async Task SideBySideSession_NativeRoutesStayReadOnly_AndIncompleteStreamsFail()
+    {
+        var request = new SideBySideComparisonRequest(SideBySideComparisonMode.ModelVersus, "Inspect README.md",
+            new("Codex", "codex", null, null), new("Gemini", "gemini-cli", null, null));
+        var orchestrator = new IncompleteOrchestrator();
+        using var session = new SideBySideComparisonSession(request);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.Changed += () => { if (!session.IsRunning) done.TrySetResult(); };
+
+        session.Start(orchestrator, new CodingWorkspace { RepositoryRoot = _root }, null, false);
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var (left, right) = session.Snapshot();
+        Assert.Equal(SideBySidePaneStatus.Failed, left.Status);
+        Assert.Equal(SideBySidePaneStatus.Failed, right.Status);
+        Assert.Equal(2, orchestrator.Requests.Count);
+        Assert.All(orchestrator.Requests, pane => Assert.True(pane.PlanMode && pane.ReviewOnly));
+    }
+
+    private sealed class IncompleteOrchestrator : ICodingTurnOrchestrator
+    {
+        public ConcurrentBag<CodingTurnRequest> Requests { get; } = [];
+        public IReadOnlyList<CodingLane> Lanes => SampleLanes;
+        public CodingLane? ResolveLane(string? name) => SampleLanes.FirstOrDefault(l => l.Name == name);
+
+        public async IAsyncEnumerable<TurnEvent> RunAsync(CodingTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            Requests.Add(request);
+            await Task.Yield();
+            yield return new TextChunk(request.ConversationId, "Partial output");
+        }
+    }
+
+    [Fact]
+    public async Task CodingContextTurnOverrides_IsolatesConcurrentOnAndOffTurnsInSameProcess()
+    {
+        var docPath = Path.Combine(_root, "docs", "policy.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(docPath)!);
+        await File.WriteAllTextAsync(docPath, "# Policy\nAlways use `SwarmKnowledgeTest_` prefix for test SQL runs.", Encoding.UTF8);
+
+        var overrides = new CodingContextTurnOverrides();
+        var options = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), options);
+        var injector = new CodingContextEngineInjector(engine, options, turnOverrides: overrides);
+
+        using var onScope = overrides.Enter("split-on", enabled: true);
+        using var offScope = overrides.Enter("split-off", enabled: false);
+
+        var onTask = injector.BuildAsync(new ContextInjectionRequest("split-on", "What SQL test prefix is required?", Guid.NewGuid(), WorkspaceRoot: _root));
+        var offTask = injector.BuildAsync(new ContextInjectionRequest("split-off", "What SQL test prefix is required?", Guid.NewGuid(), WorkspaceRoot: _root));
+        var results = await Task.WhenAll(onTask, offTask);
+
+        Assert.NotNull(results[0]);
+        Assert.Contains("SwarmKnowledgeTest_", results[0], StringComparison.Ordinal);
+        Assert.Null(results[1]);
+    }
+
+    private sealed class ConcurrentFakeOrchestrator(
+        CountdownEvent bothStarted,
+        ConcurrentBag<CodingTurnRequest> captured) : ICodingTurnOrchestrator
+    {
+        public IReadOnlyList<CodingLane> Lanes => SampleLanes;
+        public CodingLane? ResolveLane(string? name) => SampleLanes.FirstOrDefault(l => l.Name == name);
+
+        public async IAsyncEnumerable<TurnEvent> RunAsync(CodingTurnRequest request, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            captured.Add(request);
+            bothStarted.Signal();
+            bothStarted.Wait(TimeSpan.FromSeconds(3), ct);
+
+            var turnId = "turn-" + request.ConversationId;
+            var isOn = request.ContextEngineEnabledOverride == true;
+            yield return new CodingLaneSelected(turnId, new("codex-tools", "CodexCli", "codex-cli:gpt-5.6-terra"), 1);
+            yield return new ToolCallStarted(turnId, "call-1", "fs.read_file", new System.Text.Json.Nodes.JsonObject { ["path"] = "README.md" });
+            await Task.Delay(10, ct);
+            yield return new ToolCallCompleted(turnId, "call-1", "fs.read_file", "ok", false, TimeSpan.FromMilliseconds(10));
+            yield return new TextChunk(turnId, isOn ? "Answer with Context Engine ON." : "Answer with Context Engine OFF.");
+            yield return new TurnUsageReported(turnId, "CodexCli", "codex-cli:gpt-5.6-terra", isOn ? 1000 : 2000, isOn ? 200 : 400);
+            yield return new TurnCompleted(turnId, isOn ? "Answer with Context Engine ON." : "Answer with Context Engine OFF.", TimeSpan.FromMilliseconds(20));
+        }
+    }
+}

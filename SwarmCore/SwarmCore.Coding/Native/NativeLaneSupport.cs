@@ -70,7 +70,14 @@ internal static class NativeLaneSupport
     }
 
     /// <summary>Environment variables that would switch a subscription CLI to pay-per-token API billing.</summary>
-    public static readonly string[] ApiKeyVariables = ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"];
+    public static readonly string[] ApiKeyVariables =
+    [
+        "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY", "CODEX_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_AI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_CLOUD_PROJECT",
+        "XAI_API_KEY", "GROK_API_KEY", "GROK_CODE_XAI_API_KEY",
+    ];
 
     /// <summary>
     /// The CLI reads its own instruction files; this prefix carries what it cannot know: the user's
@@ -460,11 +467,19 @@ internal static class NativeLaneSupport
     /// still reading.
     /// </summary>
     internal static string WriteTempConfig(string prefix, string json)
+        => WriteTempText(prefix, ".json", json);
+
+    internal static string WriteTempText(string prefix, string extension, string content)
     {
         var dir = TempConfigDirectory;
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, $"{prefix}-{Guid.NewGuid():N}.json");
-        File.WriteAllText(path, json);
+        var path = Path.Combine(dir, $"{prefix}-{Guid.NewGuid():N}{extension}");
+        File.WriteAllText(path, content, new UTF8Encoding(false));
+        if (!OperatingSystem.IsWindows())
+        {
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+            catch { /* best effort on filesystems without POSIX permissions */ }
+        }
         return path;
     }
 
@@ -615,10 +630,12 @@ internal static class NativeLaneSupport
         if (string.IsNullOrWhiteSpace(text)) return null;
         if (ProviderAccessFailure.IsSubscriptionDenied(text)
             || text.Contains("not logged in", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("not signed in", StringComparison.OrdinalIgnoreCase)
             || text.Contains("not authenticated", StringComparison.OrdinalIgnoreCase)
             || text.Contains("please run /login", StringComparison.OrdinalIgnoreCase)
             || text.Contains("run `claude login`", StringComparison.OrdinalIgnoreCase)
             || text.Contains("run codex login", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("grok login", StringComparison.OrdinalIgnoreCase)
             || text.Contains("authentication_error", StringComparison.OrdinalIgnoreCase)
             || text.Contains("invalid api key", StringComparison.OrdinalIgnoreCase)
             || UnauthorizedWord.IsMatch(text)

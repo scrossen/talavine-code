@@ -8,14 +8,17 @@
 
 @if (!_open)
 {
-    <div class="sess-preview-entry"><button type="button" class="sess-btn" @onclick="ShowAsync">Preview</button></div>
+    @if (!HideEntryWhenClosed)
+    {
+        <div class="sess-preview-entry"><button type="button" class="sess-btn" @onclick="ShowAsync">Preview</button></div>
+    }
 }
 else
 {
     <section class="sess-current sess-preview" aria-label="App preview" data-preview-input @onkeydown:stopPropagation="true">
         <div class="sc-row">
             <strong>App preview</strong>
-            <button type="button" class="sess-btn" @onclick="Close">Close preview</button>
+            <button type="button" class="sess-btn" @onclick="CloseFromUiAsync">Close preview</button>
         </div>
         <p role="status">@_status</p>
         @if (_error is not null) { <p class="sess-error" role="alert">@_error</p> }
@@ -295,6 +298,25 @@ else
     [Parameter, EditorRequired] public Func<CodingPermissionDecision> ReadPermission { get; set; } = default!;
     [Parameter, EditorRequired] public Func<Task> PrepareSetup { get; set; } = default!;
     [Parameter, EditorRequired] public Func<TaskPreviewFrame, bool, CancellationToken, Task> Attach { get; set; } = default!;
+    [Parameter] public bool HideEntryWhenClosed { get; set; }
+    [Parameter] public EventCallback<bool> OpenChanged { get; set; }
+
+    public bool IsOpen => _open;
+
+    public async Task ToggleOpenAsync()
+    {
+        if (_open)
+        {
+            Close();
+            if (OpenChanged.HasDelegate) await OpenChanged.InvokeAsync(false);
+            StateHasChanged();
+        }
+        else
+        {
+            await ShowAsync();
+            StateHasChanged();
+        }
+    }
 
     private Scope? _binding;
     private ITaskPreviewService? _preview;
@@ -324,6 +346,7 @@ else
     {
         if (_open || !IsCurrent()) return;
         _open = true;
+        if (OpenChanged.HasDelegate) await OpenChanged.InvokeAsync(true);
         var lifetime = _lifetime = new CancellationTokenSource();
         _ = ObserveAsync(lifetime.Token);
         await ReviewAsync();
@@ -528,6 +551,11 @@ else
     private static string UtcLabel(DateTimeOffset time) => time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
     private void ClearFrame() { _frame = null; _image = null; }
     private void ClearRun() { _run = null; _ownership = null; ClearFrame(); ClearInput(); ResetDiagnostics(); ResetChecks(); }
+    private async Task CloseFromUiAsync()
+    {
+        Close();
+        if (OpenChanged.HasDelegate) await OpenChanged.InvokeAsync(false);
+    }
     private void Close()
     {
         _open = _busy = false;

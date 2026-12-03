@@ -48,6 +48,13 @@ public sealed record ContextInjectionRequest(
     [System.Text.Json.Serialization.JsonIgnore]
     public Action<ContextSourceView>? ObserveSource { get; init; }
 
+    /// <summary>
+    /// Optional host callback for per-turn ephemeral context blocks (such as live workspace snapshots)
+    /// that should be delivered at the current turn boundary instead of appended to the static system prompt.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Action<string>? CaptureEphemeralTurnContext { get; init; }
+
     /// <summary>Host-compiled original-request restriction; never supplied by context/tool content.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool? ToolsWithheldByUser { get; init; }

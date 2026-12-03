@@ -191,7 +191,7 @@ public partial class LlmRouter : ILlmRouter
                     return;
                 }
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 _logger.LogDebug(
                     ex,
@@ -227,7 +227,7 @@ public partial class LlmRouter : ILlmRouter
                     return;
                 }
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 _logger.LogDebug(ex, "Could not check subscription health before materializing {FunctionType}", functionType);
                 return;
@@ -249,7 +249,7 @@ public partial class LlmRouter : ILlmRouter
                 selection.FallbackModel,
                 requiresVision).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogDebug(ex,
                 "MaterializeFunctionPreferenceIfMissing failed for {FunctionType} (non-fatal)",
@@ -309,7 +309,7 @@ public partial class LlmRouter : ILlmRouter
                 options,
                 requiresVision: true).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(ex, "Vision primary self-heal attempt failed for {FunctionType}", functionType);
         }
@@ -553,7 +553,7 @@ public partial class LlmRouter : ILlmRouter
                 replacement.Model,
                 retainExistingFallback ? "retained" : "cleared");
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             _logger.LogWarning(ex, "Failed to persist self-healed preference for {FunctionType}", functionType);
         }
@@ -735,7 +735,7 @@ public partial class LlmRouter : ILlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             if (executionStarted && healedSelection is not null)
             {
@@ -939,7 +939,7 @@ public partial class LlmRouter : ILlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             if (executionStarted && healedSelection is not null)
             {
@@ -1375,8 +1375,7 @@ public partial class LlmRouter : ILlmRouter
             // the fallback chain a second time.
             throw;
         }
-        catch (Exception)
-            when (IsRequestCancellationRequested(options))
+        catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
         {
             // Caller cancellation and local-runtime preemption are scheduling
             // outcomes. They must not trigger fallback, cooldown, or negative
@@ -1393,7 +1392,7 @@ public partial class LlmRouter : ILlmRouter
             }
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             if (primaryExecutionStarted)
             {
@@ -1415,7 +1414,7 @@ public partial class LlmRouter : ILlmRouter
                 functionType, cleanedPrompt, selectedModel, stopwatch, options, "rate_limit", requestId,
                 Services.LlmErrorPolicy.Classify(ex));
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
         {
             if (primaryExecutionStarted)
             {
@@ -1443,7 +1442,7 @@ public partial class LlmRouter : ILlmRouter
 
             return await HandleFallbackAsync(functionType, cleanedPrompt, selectedModel, stopwatch, options, "model_not_found", requestId);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             if (primaryExecutionStarted)
             {
@@ -1475,7 +1474,7 @@ public partial class LlmRouter : ILlmRouter
                     ? LlmFailureCategory.Timeout
                     : thrownTransientCategory);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             // A proven automatic primary can request a fresh Scout fallback even
             // when no optional fallback was precomputed.
@@ -1512,7 +1511,7 @@ public partial class LlmRouter : ILlmRouter
                 {
                     throw;
                 }
-                catch (Exception fbEx) when (fbEx is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                catch (Exception fbEx) when (fbEx is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     stopwatch.Stop();
 
@@ -1826,8 +1825,7 @@ public partial class LlmRouter : ILlmRouter
         {
             throw;
         }
-        catch (Exception)
-            when (IsRequestCancellationRequested(options))
+        catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
         {
             // Caller cancellation is a scheduling outcome, not route evidence:
             // no fallback, no cooldown, no negative known-good evidence. A
@@ -1843,7 +1841,7 @@ public partial class LlmRouter : ILlmRouter
             }
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             if (primaryExecutionStarted)
             {
@@ -1862,7 +1860,7 @@ public partial class LlmRouter : ILlmRouter
                 functionType, prompt, imageBase64, selectedModel, stopwatch, options, "rate_limit", requestId,
                 Services.LlmErrorPolicy.Classify(ex));
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
         {
             if (primaryExecutionStarted)
             {
@@ -1890,7 +1888,7 @@ public partial class LlmRouter : ILlmRouter
 
             return await HandleVisionFallbackAsync(functionType, prompt, imageBase64, selectedModel, stopwatch, options, "model_not_found", requestId);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             if (primaryExecutionStarted)
             {
@@ -1911,7 +1909,7 @@ public partial class LlmRouter : ILlmRouter
                     ? LlmFailureCategory.Timeout
                     : thrownTransientCategory);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             // A proven automatic primary can request a fresh Scout fallback even
             // when no optional fallback was precomputed.
@@ -1947,7 +1945,7 @@ public partial class LlmRouter : ILlmRouter
                 {
                     throw;
                 }
-                catch (Exception fbEx) when (fbEx is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                catch (Exception fbEx) when (fbEx is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     stopwatch.Stop();
 
@@ -2199,7 +2197,7 @@ public partial class LlmRouter : ILlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             retryStopwatch.Stop();
             await TrackErrorAsync(
@@ -2354,7 +2352,7 @@ public partial class LlmRouter : ILlmRouter
         {
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             retryStopwatch.Stop();
             await TrackErrorAsync(
@@ -2581,7 +2579,7 @@ public partial class LlmRouter : ILlmRouter
                     {
                         return DeserializeJsonResponse<T>(fbResponse);
                     }
-                    catch (Exception parseEx) when (parseEx is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                    catch (Exception parseEx) when (parseEx is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                     {
                         fbParseEx = parseEx;
                     }
@@ -2878,7 +2876,7 @@ public partial class LlmRouter : ILlmRouter
 
                 return (true, repaired, candidate, null);
             }
-            catch (Exception healEx) when (healEx is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception healEx) when (healEx is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 errors.Add($"{candidate.Provider}/{candidate.Model}: {healEx.Message}");
             }

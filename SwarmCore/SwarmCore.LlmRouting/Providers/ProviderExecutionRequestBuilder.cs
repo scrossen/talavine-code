@@ -102,6 +102,7 @@ internal static class ProviderExecutionRequestBuilder
             var translated = new Dictionary<string, object>(
                 translation.WireSettings,
                 StringComparer.OrdinalIgnoreCase);
+            translated[LlmReservedExecutionSettings.RequestInteractivity] = control.Interactivity;
             if (translation.Diagnostics.Count > 0)
             {
                 translated[LlmReservedExecutionSettings.ExecutionParameterDiagnostics] =
@@ -113,6 +114,7 @@ internal static class ProviderExecutionRequestBuilder
         // Compatibility path for providers not yet upgraded. It is deliberately
         // centralized outside the router and emits only portable legacy fields.
         ApplyLegacyPortableSettings(merged, parameters, control);
+        merged[LlmReservedExecutionSettings.RequestInteractivity] = control.Interactivity;
         if (parameters.Reasoning != LlmReasoningMode.ProviderDefault
             && provider is ILegacyReasoningSettings reasoningOwner)
         {

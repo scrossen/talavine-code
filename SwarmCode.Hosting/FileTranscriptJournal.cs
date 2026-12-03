@@ -138,7 +138,7 @@ public sealed class FileTranscriptJournal
         return Path.Combine(_directory, conversationId + ".jsonl");
     }
 
-    private enum LineKind { User, Assistant, Tool, Notice, Permission, Clear, Changes, Question }
+    private enum LineKind { User, Assistant, Tool, Notice, Permission, Clear, Changes, Question, SideBySide }
 
     private sealed class Line
     {
@@ -182,6 +182,7 @@ public sealed class FileTranscriptJournal
         public string? Answer { get; set; }
         public IReadOnlyList<string>? Selected { get; set; }
         public bool? Answered { get; set; }
+        public SwarmCore.Coding.Comparison.SideBySideComparisonRecord? SideBySide { get; set; }
 
         public static Line From(TranscriptEntry entry) => entry switch
         {
@@ -217,6 +218,10 @@ public sealed class FileTranscriptJournal
                 Answer = q.Answer, Selected = q.Selected.Count > 0 ? q.Selected : null,
                 // Journalled while still pending (a crash): nobody can answer after a restart, so it replays as skipped.
                 Answered = q.Answered ?? false,
+            },
+            SideBySideComparisonEntry s => new()
+            {
+                Kind = LineKind.SideBySide, Id = s.Id, AtUtc = s.AtUtc, SideBySide = s.Comparison,
             },
             _ => throw new NotSupportedException($"Unknown transcript entry {entry.GetType().Name}."),
         };
@@ -267,6 +272,11 @@ public sealed class FileTranscriptJournal
                         Id = Id, AtUtc = AtUtc, RequestId = RequestId ?? string.Empty, Question = Question, Context = QuestionContext,
                         Options = Options ?? [], AllowMultiple = AllowMultiple == true, AllowFreeText = AllowFreeText != false,
                         Answer = Answer, Selected = Selected ?? [], Answered = Answered ?? false,
+                    };
+                case LineKind.SideBySide:
+                    return SideBySide is null ? null : new SideBySideComparisonEntry
+                    {
+                        Id = Id, AtUtc = AtUtc, Comparison = SideBySide,
                     };
                 default:
                     return null;

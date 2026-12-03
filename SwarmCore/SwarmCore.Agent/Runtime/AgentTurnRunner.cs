@@ -183,6 +183,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         var preparationCancelled = false;
         IAgentTurnSteeringSource? steeringSource = null;
         var contextSources = new List<SwarmCore.Abstractions.Context.ContextPack>();
+        var ephemeralTurnBlocks = new List<string>();
         var injectedSourceProofComplete = true;
         var injectedAuthority = new List<string>();
         var injectedAuthorityRefreshers = new List<Func<CancellationToken, Task<string>>>();
@@ -244,6 +245,14 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                 turnRow.Id,
                 toolAccessState,
                 contextSources,
+                block =>
+                {
+                    if (!string.IsNullOrWhiteSpace(block))
+                    {
+                        lock (ephemeralTurnBlocks)
+                            ephemeralTurnBlocks.Add(block.Trim());
+                    }
+                },
                 () => injectedSourceProofComplete = false,
                 injectedAuthority.Add,
                 injectedAuthorityRefreshers.Add,
@@ -410,11 +419,15 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             if (currentBlocks.Count != injectedAuthority.Count) throw new InvalidOperationException("Incomplete working-context authority refresh registration.");
             return BindInjectedAuthority(fresh, currentBlocks);
         }
+        string? ephemeralTurnContextBlock;
+        lock (ephemeralTurnBlocks)
+            ephemeralTurnContextBlock = ephemeralTurnBlocks.Count > 0 ? string.Join("\n\n", ephemeralTurnBlocks) : null;
         var workingContext = new WorkingContextState(new(resolved.Snapshot.Id, request.ConversationId, request.MissionObjectiveId), workingAuthority)
         { RefreshAuthorityAsync = RefreshWorkingAuthority,
                 RefreshObservedStatesAsync = request.RefreshWorkingContextObservedStatesAsync,
-                ValidateSourceCallProofsAsync = request.ValidateWorkingContextSourceCallsAsync, ObservedStates = request.WorkingContextObservedStates };
-        workingContext.SourcePacks.AddRange(contextSources);
+                ValidateSourceCallProofsAsync = request.ValidateWorkingContextSourceCallsAsync, ObservedStates = request.WorkingContextObservedStates,
+                EphemeralTurnContextBlock = ephemeralTurnContextBlock };
+        workingContext.MergeSourcePacks(contextSources);
         workingContext.SourceProofComplete = injectedSourceProofComplete;
         if (request.ProcedureContext is null && request.ProcedureJob is not null)
         {
@@ -1254,6 +1267,9 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         {
             yield return deferredEvent;
         }
+        if (!didError && _completionHandlers.Any(handler => handler.RequiresSuccessfulCompletion))
+            yield return new Thinking(turnId, "Saving the answer and checking the result…");
+
         var persistence = await PersistTurnResultsAsync(
             request,
             resolved,
@@ -1658,6 +1674,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         Guid durableTurnId,
         CurrentTurnToolAccessState toolAccessState,
         List<SwarmCore.Abstractions.Context.ContextPack> contextSources,
+        Action<string> captureEphemeralTurnContext,
         Action markSourceIncomplete,
         Action<string> captureAuthority,
         Action<Func<CancellationToken, Task<string>>> registerAuthorityRefresh,
@@ -1704,6 +1721,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             WorkspaceRoot: string.IsNullOrWhiteSpace(request.WorkspaceRoot) ? null : request.WorkspaceRoot)
         {
             ObserveSource = request.ContextObservation is null ? null : row => { if (sources.Count < 128) sources.Add(row); },
+            CaptureEphemeralTurnContext = captureEphemeralTurnContext,
             ToolsWithheldByUser = UserToolUseRestriction.WithholdsAllTools(request),
             AuthenticatedOriginalUserMessage = request.MissionObjectiveId is not null ? request.MissionOriginalUserIntent : request.AuthenticatedOriginalUserMessage,
             UnattendedAgentTurn = request.UnattendedAgentTurn,

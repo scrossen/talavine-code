@@ -180,6 +180,8 @@ public static class SwarmCodeHostComposer
         // Personal memory (facts about the user under SWARMCODE_HOME) and repository memory (MEMORY.md index, topic search,
         // reviewable proposals). Registered before AddSwarmCoreCoding so the durable proposal store wins.
         services.AddSwarmCodePersonalMemory(options.DataPaths, configuration);
+        // Shared SwarmCore Context Engine (live-refreshed markdown, skills, chats, workspace files) with live On/Off switch.
+        SwarmCode.Hosting.Context.SwarmCodeContextEngineExtensions.AddSwarmCodeContextEngine(services);
 
         // Durable stores must be registered before AddSwarmCoreCoding, whose defaults are TryAdd in-memory.
         services.TryAddSingleton<IConversationStore, FileConversationStore>();
@@ -264,10 +266,13 @@ public static class SwarmCodeHostComposer
             var paths = options.DataPaths;
             foreach (var path in new[] { Path.Combine(paths.RootDirectory, "owned-claims.json"), paths.UserConfigPath, paths.SettingsPath, paths.SecretsDbPath,
                          paths.McpServersPath, Path.Combine(paths.RootDirectory, "preferences.json"), Path.Combine(paths.RootDirectory, "goals"),
-                         Path.Combine(paths.RootDirectory, "memory"), paths.SessionsDirectory })
+                         Path.Combine(paths.RootDirectory, "memory"), Path.Combine(paths.RootDirectory, "actions"),
+                         Path.Combine(paths.RootDirectory, "action-placements.json"), Path.Combine(paths.RootDirectory, "action-approvals.json"),
+                         paths.SessionsDirectory })
                 if (!sandbox.ProtectedPaths.Contains(path)) sandbox.ProtectedPaths.Add(path);
         });
         services.AddSingleton<IPostConfigureOptions<CodingLaneOptions>, DefaultLaneSeeder>();
+        services.TryAddSingleton<SubscriptionCliInstaller>();
         // user.ask: the agent asks the person a question mid-turn (native lanes reach it as user_ask through the bridge).
         SwarmCore.Coding.Interaction.UserQuestionServiceCollectionExtensions.AddSwarmCoreUserQuestions(services);
         services.PostConfigure<CodingOptions>(coding => coding.AdditionalInstructions = string.IsNullOrWhiteSpace(coding.AdditionalInstructions)
@@ -307,6 +312,8 @@ public static class SwarmCodeHostComposer
         services.AddSwarmCoreBackgroundShell(o => configuration.GetSection(BackgroundShellOptions.SectionName).Bind(o));
         // schedules.* when the host keeps a scheduler above its workspaces.
         SwarmCore.Coding.Scheduling.ScheduleServiceCollectionExtensions.AddSwarmCoreCodingScheduleTools(services);
+        // Deterministic user/project Actions (actions.*): 0-token pipelines and C# scripts with dynamic UI placements.
+        Actions.SwarmCodeActionsRegistration.AddSwarmCodeActions(services, options.DataPaths);
         // Operating the person's apps (Talavine, the CRM, any MCP server) by prompt.
         services.TryAddSingleton(_ => new SwarmCore.Mcp.Core.McpSessionPool<SwarmCore.Mcp.Core.HttpMcpRelay>());
         services.TryAddSingleton(sp => new Apps.ConnectedApps(options.DataPaths, sp.GetRequiredService<SwarmCore.Secrets.ISecretVault>(), sp.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()?.CreateLogger("SwarmCode.Apps"),

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "packId": "talavine.gemini-cli",
-  "version": "2026.08.18.2",
+  "version": "2026.12.01.1",
   "providerName": "GeminiCli",
   "modelPrefix": "gemini-cli",
   "executionDialect": "gemini-cli-prompt-v1",
   "modelDefaults": { "frontier": "gemini-cli:pro", "balanced": "gemini-cli:default", "economy": "gemini-cli:flash" },
   "subscriptionCli": {
-    "automaticRoutingEnabled": false,
+    "automaticRoutingEnabled": true,
     "discoveryPriority": 30,
     "catalogRefreshDays": 7,
     "command": "gemini",
@@ -27,17 +27,24 @@
       "gemini-cli:flash",
       "gemini-cli:default"
     ],
+    "relativeCapacityWeights": {
+      "gemini-cli:flash": 1,
+      "gemini-cli:default": 3,
+      "gemini-cli:pro": 10
+    },
     "reasoningEfforts": [],
     "discoveryReasoningEfforts": [],
     "helpArguments": ["--help"],
     "modelConfigPaths": [],
-    "inferenceArguments": ["--skip-trust", "--prompt", "{prompt}"],
+    "inferenceArguments": ["--skip-trust", "--approval-mode", "plan", "--policy", "{policyPath}", "--output-format", "json", "--prompt", ""],
     "modelArgument": "--model",
     "reasoningConfigFormat": "",
     "foundationProviders": ["Gemini", "Google"],
     "capabilityAliases": {
       "default": ["pro"],
-      "auto": ["pro"]
+      "auto": ["pro"],
+      "pro": ["pro"],
+      "flash": ["flash"]
     }
   }
 }

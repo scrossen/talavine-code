@@ -10,10 +10,14 @@ public sealed class CliOptions
     public bool Json { get; private set; }
     public bool Yes { get; private set; }
     public bool NoHandOff { get; private set; }
+    /// <summary>Explicitly force the shared Context Engine on or off for this run (overrides saved preferences for A/B testing).</summary>
+    public bool? ContextEngine { get; private set; }
     /// <summary>Temporary session: personal memory is neither read nor written.</summary>
     public bool Temporary { get; private set; }
     public bool ListLanes { get; private set; }
     public bool ListModels { get; private set; }
+    /// <summary>Install a subscription coding CLI (claude, codex, gemini-cli, grok-build) and exit.</summary>
+    public string? InstallCli { get; private set; }
     public bool ShowThinking { get; private set; }
     public bool McpServer { get; private set; }
     public string? ServeTask { get; private set; }
@@ -100,6 +104,14 @@ public sealed class CliOptions
                 case "--no-handoff":
                     o.NoHandOff = true;
                     break;
+                case "--context-engine":
+                    if (o.ContextEngine == false) { o.Error = "Use either --context-engine or --no-context-engine, not both."; return o; }
+                    o.ContextEngine = true;
+                    break;
+                case "--no-context-engine":
+                    if (o.ContextEngine == true) { o.Error = "Use either --context-engine or --no-context-engine, not both."; return o; }
+                    o.ContextEngine = false;
+                    break;
                 case "--temporary":
                     o.Temporary = true;
                     break;
@@ -108,6 +120,10 @@ public sealed class CliOptions
                     break;
                 case "--list-models":
                     o.ListModels = true;
+                    break;
+                case "--install-cli":
+                    if (!TakeValue(args, ref i, arg, o, out var installCli)) return o;
+                    o.InstallCli = installCli;
                     break;
                 case "--show-thinking":
                     o.ShowThinking = true;
@@ -182,7 +198,7 @@ public sealed class CliOptions
 
     private static bool IsKnownFlag(string value) => value is
         "-h" or "--help" or "-?" or "--version" or "--repo" or "--lane" or "-p" or "--prompt" or "--json"
-        or "--yes" or "-y" or "--no-handoff" or "--temporary" or "--list-lanes" or "--list-models" or "--show-thinking" or "--mcp-server"
+        or "--yes" or "-y" or "--no-handoff" or "--context-engine" or "--no-context-engine" or "--temporary" or "--list-lanes" or "--list-models" or "--install-cli" or "--show-thinking" or "--mcp-server"
         or "--bench-open" or "--profile" or "--mcp-http-server" or "--goal-message-hook" or "-c" or "--continue" or "-r" or "--resume" or "--permission-mode"
         or "--model" or "--plan" or "--append-system-prompt" or "--max-turns";
 
@@ -270,19 +286,22 @@ public sealed class CliOptions
           --max-turns <n>      model iterations per lane attempt (default: configured limit)
           --append-system-prompt <text>  extra instructions for the agent in this run
           --no-handoff         do not continue on another lane when a lane refuses
+          --context-engine     force the shared Context Engine on for this run (overrides saved preference)
+          --no-context-engine  turn the shared Context Engine off for this run (clean A/B baseline)
           --temporary          temporary session: personal memory is neither read nor written
           --show-thinking      show model reasoning (dim)
           --list-lanes         discover current lanes (bounded metadata requests), print and exit
           --list-models        probe providers, print availability and models, and exit
+          --install-cli <name> install a subscription CLI (claude, codex, gemini-cli, grok-build) and exit
           --mcp-server         run the vault bridge as a stdio MCP server for a native coding agent
-                               (started automatically for the claude and codex lanes)
+                               (started automatically for supported native CLI lanes)
           --mcp-http-server <name> run the host HTTP relay for an existing configured MCP server
           --bench-open <id>    diagnostics: measure opening session <id> from its files and print a
                                JSON report (--profile <guid> selects the checkpoint to restore)
           --version            print the version
           -h, --help           show this help
 
-        Interactive commands: /help /greeting /lanes /lane <name> /model [id|auto] /mode [auto|ask-risky|ask] /models
+        Interactive commands: /help /greeting /lanes /lane <name> /install [cli] /login <cli> /model [id|auto] /mode [auto|ask-risky|ask] /models
           /sessions /resume [n|id] /new /clear /plan /approve /goal <objective|status|pause|resume|cancel>
           /compact /cost /status /agents /mcp /hooks /permissions
           /undo /review <text> /export [path] /init /keys /key <provider|brave> [value]

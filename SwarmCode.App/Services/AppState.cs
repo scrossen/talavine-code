@@ -6,7 +6,6 @@ using SwarmCode.Hosting;
 using SwarmCode.Hosting.Llm;
 using SwarmCode.Hosting.Secrets;
 using SwarmCore.Agent.Runtime;
-using SwarmCore.Chat.Components;
 using SwarmCore.Coding.Files;
 using SwarmCore.Secrets;
 using SwarmCore.Services.Abstractions;
@@ -71,7 +70,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         _desktopReads = SwarmCore.RemoteControl.Platform.DesktopAutomationFactory.CreateReadOwner(desktopUiDispatcher);
         Paths = paths;
         ComposerDrafts = new(paths, loggerFactory.CreateLogger<SessionComposerDraftHost>());
-        ContextChoices = new(ComposerDrafts.Store.Contains);
+        InitializeWebChatDrafts();
         Preferences = preferences;
         Sessions = sessions;
         _taskWorkspaces = new(sessions, paths);
@@ -150,6 +149,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         // Personal memory and repository-memory proposals live outside any workspace too: Settings > Memory works without
         // an open repository, and every workspace shares the same store instance (one file under SWARMCODE_HOME).
         MemoryStore = new SwarmCode.Hosting.Memory.FilePersonalMemoryStore(paths);
+        InitializeActions(credentialStore);
         MemoryOptions = SwarmCode.Hosting.Memory.SwarmCodePersonalMemoryRegistration.BindOptions(configuration);
         MemoryScope = SwarmCode.Hosting.Memory.SwarmCodeMemoryScope.ForCurrentUser();
         var memoryAvailability = new SwarmCode.Hosting.Memory.SwarmCodeMemoryAvailability(preferences);
@@ -246,6 +246,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
                 AddDesktopVault(services);
                 services.AddSingleton<SwarmCore.PersonalMemory.IPersonalMemoryStore>(MemoryStore);
                 services.AddSingleton<SwarmCore.Coding.Memory.IRepoMemoryProposalStore>(RepoMemoryProposals);
+                RegisterActionsInWorkspace(services);
                 services.AddSingleton(Schedules!);
                 if (SelfImprovementAvailable) services.AddSingleton(SelfImprovementBacklog!);
                 if (SelfImprovementReporter is not null) services.AddSingleton(SelfImprovementReporter);
@@ -838,8 +839,8 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
     public UiPermissionBroker PermissionBroker => _broker;
 
     public SessionComposerDraftHost ComposerDrafts { get; }
-    internal ContextInspectorChoices<ComposerDraftKey> ContextChoices { get; }
-    internal ReviewReviewerDrafts Reviewers { get; } = new();
+    partial void InitializeWebChatDrafts();
+    partial void ClearWebChatDrafts(string? sessionId);
 
     public WorkspaceHost? Workspace => Workspaces.Current;
 
@@ -913,7 +914,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
             await CloseRunnersAsync().ConfigureAwait(false);
             await Workspaces.OpenAsync(repositoryRoot, ct).ConfigureAwait(false);
             ComposerDrafts.Store.Clear();
-            Reviewers.Clear();
+            ClearWebChatDrafts(null);
             await Sessions.RememberRepositoryAsync(repositoryRoot, ct).ConfigureAwait(false);
             Preferences.Update(p => p.LastRepositoryRoot = Workspaces.Current!.RepositoryRoot);
             return true;
@@ -952,7 +953,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
                     await CloseRunnersAsync().ConfigureAwait(false);
                     await Workspaces.CloseAsync().ConfigureAwait(false);
                     ComposerDrafts.Store.Clear();
-                    Reviewers.Clear();
+                    ClearWebChatDrafts(null);
                     Preferences.Update(p => { p.LastRepositoryRoot = null; p.LastSessionId = null; });
                 }
                 finally { IsOpeningWorkspace = false; Changed?.Invoke(); }
@@ -1207,7 +1208,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
             catch (Exception ex) when (ex is not OperationCanceledException) { DesktopHost.LogToFile($"Could not delete undo checkpoints of {sessionId}: {ex.Message}"); }
         }
         ComposerDrafts.Store.RemoveConversation(sessionId);
-        Reviewers.Remove(sessionId);
+        ClearWebChatDrafts(sessionId);
         await Sessions.DeleteAsync(sessionId, ct).ConfigureAwait(false);
         await Task.Run(() => Sessions.FinishDeletedTaskCleanupAsync(sessionId, Workspace?.Services, ct), ct).ConfigureAwait(false);
         // A kept worktree is the person's work: say where it is (the toast is dismissible).

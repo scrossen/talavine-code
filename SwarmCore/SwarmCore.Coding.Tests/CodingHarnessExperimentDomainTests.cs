@@ -56,6 +56,16 @@ public sealed class CodingHarnessExperimentDomainTests
     }
 
     [Fact]
+    public async Task Configured_prefix_model_identity_from_cli_usage_counts_as_exact_route()
+    {
+        var trial = new Trial([new CodingLaneSelected("turn", new("test", "test", "model"), 1),
+            new TurnUsageReported("turn", "test", "configured:model", 100, 20), new TurnCompleted("turn", "ok", TimeSpan.Zero)]);
+        var result = await new CodingHarnessExperimentDomain((_, _) => Task.FromResult<ICodingHarnessExperimentTrial>(trial)).RunAsync(Request(), default);
+        Assert.True(result.InvariantsPassed);
+        Assert.Equal(120, result.Tokens);
+    }
+
+    [Fact]
     public async Task A_foreign_route_cannot_pass_even_when_its_artifact_is_correct()
     {
         var trial = new Trial([new TurnUsageReported("turn", "other-provider", "model", 100, 20), new TurnCompleted("turn", "done", TimeSpan.Zero)]);

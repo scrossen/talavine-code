@@ -1,0 +1,452 @@
+@page "/actions"
+@implements IDisposable
+@inject AppState State
+@inject NavigationManager Nav
+@using SwarmCore.Coding.Actions
+
+<PageTitle>Actions - @DesktopHost.ApplicationTitle</PageTitle>
+
+<div class="sc-page">
+    <header class="sc-topbar">
+        <div>
+            <h1 class="sc-topbar__title">Actions</h1>
+            <p class="sc-topbar__copy">Reusable commands and C# scripts that run deterministically at 0 tokens. Build, edit, or pin them in plain English.</p>
+        </div>
+    </header>
+
+    @if (_error is not null)
+    {
+        <div class="sc-notice sc-notice--error" role="status">@_error</div>
+    }
+
+    <section class="sc-card sc-actions-prompt">
+        <div class="sc-card__title">Build or change an action in plain English</div>
+        <div class="sc-row">
+            <input class="sc-input sc-grow"
+                   placeholder="e.g. Create a global action that merges my branch into master, commits, pushes, and adds a button at the end of results"
+                   @bind="_prompt"
+                   @bind:event="oninput"
+                   @onkeydown="OnPromptKeyDownAsync" />
+            <button type="button" class="sc-btn sc-btn--primary" disabled="@(string.IsNullOrWhiteSpace(_prompt) || _busy)" @onclick="SendToAiAsync">
+                @(_busy ? "Building…" : "Build action")
+            </button>
+            <button type="button" class="sc-btn" title="Open a full coding session if the action needs to inspect files in this repository first"
+                    disabled="@(string.IsNullOrWhiteSpace(_prompt) || _busy)" @onclick="OpenPromptInChatAsync">
+                Open in chat
+            </button>
+        </div>
+        @if (_authoringResult is { } authored)
+        {
+            <div class="sc-notice @(authored.Success ? "" : "sc-notice--error")" role="status">
+                <span>@authored.Message <span class="sc-muted">(@($"{authored.Elapsed.TotalSeconds:0.0}s"))</span></span>
+                @if (authored.Action is { } createdAction)
+                {
+                    <button type="button" class="sc-btn sc-btn--sm sc-btn--primary" @onclick="() => RunActionAsync(createdAction)">Run now</button>
+                }
+            </div>
+        }
+        <div class="sc-actions-examples">
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Create a global C# action called Merge & Push that merges my current branch into master, writes a short commit message if there are uncommitted changes, pushes, and adds a button at the end of results when there are changes.")'>+ Merge, commit &amp; push</button>
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Create a project action called Build & Run App that builds this project and launches it in the background so I can test it, and pin it to the left sidebar.")'>+ Build &amp; run app</button>
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Pin Build / Run / Test to my left sidebar.")'>Pin Build / Run / Test</button>
+        </div>
+    </section>
+
+    @if (_activeRun is not null)
+    {
+        <SwarmCode.App.Components.Chat.ActionRunCard
+            Run="_activeRun"
+            OnStop="StopRunAsync"
+            OnFixWithAgent="FixWithAgentAsync"
+            OnApproveAndRun="ApproveAndRunAsync"
+            OnSubmitInputs="RunWithInputsAsync"
+            OnDismiss="() => _activeRun = null" />
+    }
+
+    <div class="sc-actions-tabs" role="tablist" aria-label="Action scopes">
+        <button type="button" role="tab" aria-selected="@(_tab == "all" ? "true" : "false")"
+                class="sc-btn @(_tab == "all" ? "sc-btn--primary" : "")" @onclick='() => _tab = "all"'>All (@_visibleActions.Count)</button>
+        <button type="button" role="tab" aria-selected="@(_tab == "project" ? "true" : "false")"
+                class="sc-btn @(_tab == "project" ? "sc-btn--primary" : "")" @onclick='() => _tab = "project"'>
+            This project (@_projectActions.Count)
+        </button>
+        <button type="button" role="tab" aria-selected="@(_tab == "global" ? "true" : "false")"
+                class="sc-btn @(_tab == "global" ? "sc-btn--primary" : "")" @onclick='() => _tab = "global"'>
+            Global (@_globalActions.Count)
+        </button>
+    </div>
+
+    @if (_tab is "all" or "project")
+    {
+        <section class="sc-card">
+            <div class="sc-card__head">
+                <div>
+                    <div class="sc-card__title">Project actions @if (!string.IsNullOrWhiteSpace(State.RepositoryRoot)) { <span class="sc-muted">· @State.ProjectName(State.RepositoryRoot)</span> }</div>
+                    <p class="sc-muted sc-note">Stored in <code>.swarmcode/actions/</code> inside this repository so teammates can share them. Personal pin choices stay local.</p>
+                </div>
+            </div>
+            @if (string.IsNullOrWhiteSpace(State.RepositoryRoot))
+            {
+                <p class="sc-muted">Open a repository to see or create project-specific actions.</p>
+            }
+            else if (_projectActions.Count == 0)
+            {
+                <p class="sc-muted">No project actions in this repository yet. Ask AI above to create one (for example, building and launching this app).</p>
+            }
+            else
+            {
+                <div class="sc-list">
+                    @foreach (var action in _projectActions)
+                    {
+                        @RenderActionRow(action)
+                    }
+                </div>
+            }
+        </section>
+    }
+
+    @if (_tab is "all" or "global")
+    {
+        <section class="sc-card">
+            <div class="sc-card__head">
+                <div>
+                    <div class="sc-card__title">Global actions</div>
+                    <p class="sc-muted sc-note">Stored in your Talavine Code profile and available in every repository.</p>
+                </div>
+            </div>
+            @if (_globalActions.Count == 0)
+            {
+                <p class="sc-muted">No global actions yet.</p>
+            }
+            else
+            {
+                <div class="sc-list">
+                    @foreach (var action in _globalActions)
+                    {
+                        @RenderActionRow(action)
+                    }
+                </div>
+            }
+        </section>
+    }
+
+    @if (_recentRuns.Count > 0)
+    {
+        <section class="sc-card">
+            <div class="sc-card__title">Recent runs</div>
+            <div class="sc-list">
+                @foreach (var run in _recentRuns.Take(10))
+                {
+                    var r = run;
+                    <div class="sc-list__row sc-action-history-row">
+                        <div class="sc-grow">
+                            <strong>@r.ActionName</strong>
+                            <span class="sc-chip">@r.Status</span>
+                            <span class="sc-chip @(r.LlmCalls == 0 ? "sc-chip--ok" : "sc-chip--accent")">
+                                @(r.LlmCalls == 0 ? "0 tokens" : $"{r.LlmCalls} AI")
+                            </span>
+                            <span class="sc-muted">@AppNavigation.RelativeTime(r.StartedUtc.UtcDateTime)</span>
+                            @if (!string.IsNullOrWhiteSpace(r.Summary))
+                            {
+                                <div class="sc-muted">@r.Summary</div>
+                            }
+                        </div>
+                        <div class="sc-row">
+                            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => _activeRun = r">Inspect</button>
+                            @if (r.Status == CodingActionRunStatus.Failed)
+                            {
+                                <button type="button" class="sc-btn sc-btn--sm" @onclick="() => FixWithAgentAsync(r)">Fix with Agent</button>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+    }
+</div>
+
+@code {
+    private IReadOnlyList<CodingActionResolved> _allActions = [];
+    private IReadOnlyList<CodingActionResolved> _visibleActions = [];
+    private IReadOnlyList<CodingActionResolved> _projectActions = [];
+    private IReadOnlyList<CodingActionResolved> _globalActions = [];
+    private IReadOnlyList<CodingActionRunProgress> _recentRuns = [];
+    private CodingActionRunProgress? _activeRun;
+    private readonly HashSet<string> _expanded = new(StringComparer.OrdinalIgnoreCase);
+    private string _tab = "all";
+    private string _prompt = "";
+    private CodingActionAuthoringResult? _authoringResult;
+    private string? _error;
+    private bool _busy;
+    private bool _disposed;
+
+    protected override async Task OnInitializedAsync()
+    {
+        State.ActionsChanged += OnChanged;
+        State.ActionRunProgressChanged += OnRunProgress;
+        State.Changed += OnChanged;
+        await RefreshAsync();
+    }
+
+    private void OnRunProgress(CodingActionRunProgress progress)
+    {
+        if (_disposed) return;
+        if (_activeRun is { } current && current.RunId == progress.RunId)
+        {
+            _activeRun = progress;
+            _ = InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private void OnChanged()
+    {
+        if (_disposed) return;
+        _ = InvokeAsync(async () =>
+        {
+            await RefreshAsync();
+            if (_activeRun is { } current)
+            {
+                var updated = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == current.RunId);
+                if (updated is not null) _activeRun = updated;
+            }
+            StateHasChanged();
+        });
+    }
+
+    private async Task RefreshAsync()
+    {
+        try
+        {
+            _allActions = await Task.Run(() => State.ListActionsAsync());
+            _visibleActions = _allActions.Where(a => !a.Hidden).ToArray();
+            _projectActions = _allActions.Where(a => a.Scope == CodingActionScope.Project).ToArray();
+            _globalActions = _allActions.Where(a => a.Scope == CodingActionScope.Global).ToArray();
+            _recentRuns = State.ActionRunner.RecentRuns;
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private RenderFragment RenderActionRow(CodingActionResolved action) => @<div class="sc-list__row sc-action-row @(action.Hidden ? "sc-action-row--hidden" : "")" @key="@($"{action.Scope}:{action.Id}")">
+        @{
+            var key = $"{action.Scope}:{action.Id}";
+            var running = State.ActionRunner.IsActionRunning(action.Id, action.Scope);
+            var pinnedSidebar = action.FindPlacement(CodingActionPlacementSurface.Sidebar) is not null;
+            var pinnedAfterResult = action.FindPlacement(CodingActionPlacementSurface.AfterResult) is not null;
+            var expanded = _expanded.Contains(key);
+        }
+        <div class="sc-grow">
+            <div class="sc-action-row__head">
+                <strong>@action.Name</strong>
+                <code class="sc-action-row__id">/@action.Id</code>
+                <span class="sc-chip">@action.Kind</span>
+                @if (action.IsDefaultInstalled) { <span class="sc-chip">Default</span> }
+                @if (action.Hidden) { <span class="sc-chip">Hidden</span> }
+                @if (action.NeedsRepoApproval) { <span class="sc-chip">Needs approval</span> }
+                @foreach (var p in action.EffectivePlacements.Where(p => p.Surface != CodingActionPlacementSurface.Slash))
+                {
+                    <span class="sc-chip sc-chip--accent">
+                        @FormatSurfaceLabel(p.Surface)@(p.When != CodingActionCondition.Always ? $" · {CodingActionParsing.FormatCondition(p.When)}" : "")
+                    </span>
+                }
+            </div>
+            @if (!string.IsNullOrWhiteSpace(action.Description))
+            {
+                <div class="sc-muted">@action.Description</div>
+            }
+            @if (expanded)
+            {
+                <div class="sc-action-row__details">
+                    @if (action.Kind == CodingActionKind.CSharp && !string.IsNullOrWhiteSpace(action.Definition.Script))
+                    {
+                        <pre class="sc-action-run__output">@action.Definition.Script</pre>
+                    }
+                    else if (action.Kind == CodingActionKind.Commands && action.Definition.Steps is { Count: > 0 } steps)
+                    {
+                        <ol class="sc-action-steps">
+                            @foreach (var step in steps)
+                            {
+                                <li>
+                                    <strong>@(step.Name ?? step.Executable)</strong>
+                                    <code>@step.Executable @string.Join(' ', step.Arguments ?? [])</code>
+                                    @if (step.Background) { <span class="sc-chip">background</span> }
+                                </li>
+                            }
+                        </ol>
+                    }
+                    else if (action.Kind == CodingActionKind.BuiltIn)
+                    {
+                        <p class="sc-muted">Built-in handler: <code>@action.Definition.BuiltInHandler</code>. You can ask AI to pin, hide, or replace it with a custom script.</p>
+                    }
+                </div>
+            }
+        </div>
+        <div class="sc-row sc-action-row__controls">
+            @if (running)
+            {
+                <button type="button" class="sc-btn sc-btn--danger sc-btn--sm" @onclick="() => State.ActionRunner.StopByActionAsync(action.Id, action.Scope)">Stop</button>
+            }
+            else if (!action.Hidden)
+            {
+                <button type="button" class="sc-btn sc-btn--primary sc-btn--sm" @onclick="() => RunActionAsync(action)">Run</button>
+            }
+            <button type="button" class="sc-btn sc-btn--sm @(pinnedSidebar ? "sc-btn--active" : "")"
+                    title="Toggle pin in left sidebar"
+                    @onclick="() => ToggleSurfaceAsync(action, CodingActionPlacementSurface.Sidebar, CodingActionCondition.Always)">
+                @(pinnedSidebar ? "Pinned left" : "Pin left")
+            </button>
+            <button type="button" class="sc-btn sc-btn--sm @(pinnedAfterResult ? "sc-btn--active" : "")"
+                    title="Toggle button at end of chat results"
+                    @onclick="() => ToggleSurfaceAsync(action, CodingActionPlacementSurface.AfterResult, CodingActionCondition.HasChanges)">
+                @(pinnedAfterResult ? "On results" : "+ Results")
+            </button>
+            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => ToggleExpand(key)">@(expanded ? "Hide" : "Inspect")</button>
+            <button type="button" class="sc-btn sc-btn--sm" @onclick="() => EditWithAiAsync(action)">Edit with AI</button>
+            @if (action.Hidden)
+            {
+                <button type="button" class="sc-btn sc-btn--sm" @onclick="() => RestoreActionAsync(action)">Restore</button>
+            }
+            else
+            {
+                <button type="button" class="sc-btn sc-btn--sm" @onclick="() => DeleteActionAsync(action)">@(action.IsDefaultInstalled ? "Hide" : "Delete")</button>
+            }
+        </div>
+    </div>;
+
+    private static string FormatSurfaceLabel(CodingActionPlacementSurface surface) => surface switch
+    {
+        CodingActionPlacementSurface.Sidebar => "Left panel",
+        CodingActionPlacementSurface.AfterResult => "End of results",
+        CodingActionPlacementSurface.Rail => "Tools rail",
+        CodingActionPlacementSurface.Agent => "Agent tool",
+        _ => surface.ToString(),
+    };
+
+    private void ToggleExpand(string key)
+    {
+        if (!_expanded.Add(key)) _expanded.Remove(key);
+    }
+
+    private void UsePrompt(string text) => _prompt = text;
+
+    private async Task OnPromptKeyDownAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && !string.IsNullOrWhiteSpace(_prompt))
+            await SendToAiAsync();
+    }
+
+    private async Task SendToAiAsync()
+    {
+        var text = _prompt.Trim();
+        if (text.Length == 0 || _busy) return;
+        _busy = true;
+        _error = null;
+        _authoringResult = null;
+        StateHasChanged();
+        try
+        {
+            var result = await State.AuthorActionAsync(text);
+            _authoringResult = result;
+            if (result.Success) _prompt = "";
+            await RefreshAsync();
+        }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+
+    private async Task OpenPromptInChatAsync()
+    {
+        var text = _prompt.Trim();
+        if (text.Length == 0 || _busy) return;
+        _busy = true;
+        _error = null;
+        try { await OpenSessionWithPromptAsync(text); }
+        catch (Exception ex) { _error = ex.Message; }
+        finally { _busy = false; }
+    }
+
+    private void EditWithAiAsync(CodingActionResolved action)
+    {
+        _prompt = $"Update my {action.Scope.ToString().ToLowerInvariant()} action '{action.Name}' ({action.Id}) so that ";
+        _authoringResult = null;
+    }
+
+    private Task FixWithAgentAsync(CodingActionRunProgress run)
+        => OpenSessionWithPromptAsync(AppState.BuildFailureHandoffPrompt(run));
+
+    private async Task OpenSessionWithPromptAsync(string prompt)
+    {
+        State.QueueActionPrompt(prompt);
+        var session = await State.NewSessionAsync();
+        Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
+    }
+
+    private async Task RunActionAsync(CodingActionResolved action, Dictionary<string, string>? args = null, bool bypassApproval = false)
+    {
+        _error = null;
+        var result = await State.RunActionAsync(action, arguments: args, bypassApproval: bypassApproval);
+        _activeRun = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == result.RunId);
+    }
+
+    private async Task ApproveAndRunAsync(CodingActionRunProgress run)
+    {
+        if (string.IsNullOrEmpty(run.ApprovalSha256) || string.IsNullOrEmpty(run.RepositoryRoot)) return;
+        await State.ActionStore.ApproveProjectActionAsync(run.RepositoryRoot, run.ActionId, run.ApprovalSha256);
+        var action = await State.ActionStore.GetAsync(run.ActionId, run.Scope, run.RepositoryRoot);
+        if (action is not null) await RunActionAsync(action, bypassApproval: true);
+    }
+
+    private async Task RunWithInputsAsync((CodingActionRunProgress Run, Dictionary<string, string> Arguments) submission)
+    {
+        var action = await State.ActionStore.GetAsync(submission.Run.ActionId, submission.Run.Scope, submission.Run.RepositoryRoot);
+        if (action is not null) await RunActionAsync(action, submission.Arguments);
+    }
+
+    private Task StopRunAsync(string runId) => State.ActionRunner.StopAsync(runId);
+
+    private async Task ToggleSurfaceAsync(CodingActionResolved action, CodingActionPlacementSurface surface, CodingActionCondition defaultCondition)
+    {
+        _error = null;
+        try
+        {
+            var next = action.EffectivePlacements.ToList();
+            if (next.Any(p => p.Surface == surface))
+                next.RemoveAll(p => p.Surface == surface);
+            else
+                next.Add(new CodingActionPlacement(surface, defaultCondition, next.Count));
+            await State.ActionStore.SetPlacementsAsync(
+                action.Id, action.Scope, State.RepositoryRoot, next,
+                personalOverrideOnly: action.Scope == CodingActionScope.Project || action.IsDefaultInstalled,
+                hidden: false);
+        }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    private async Task DeleteActionAsync(CodingActionResolved action)
+    {
+        _error = null;
+        try { await State.ActionStore.DeleteAsync(action.Id, action.Scope, State.RepositoryRoot); }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    private async Task RestoreActionAsync(CodingActionResolved action)
+    {
+        _error = null;
+        try
+        {
+            var defaults = action.IsDefaultInstalled ? CodingActionIds.CreateDefaultBuildRunTest().Placements : action.Definition.Placements;
+            await State.ActionStore.SetPlacementsAsync(action.Id, action.Scope, State.RepositoryRoot, defaults, personalOverrideOnly: true, hidden: false);
+        }
+        catch (Exception ex) { _error = ex.Message; }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        State.ActionsChanged -= OnChanged;
+        State.ActionRunProgressChanged -= OnRunProgress;
+        State.Changed -= OnChanged;
+    }
+}

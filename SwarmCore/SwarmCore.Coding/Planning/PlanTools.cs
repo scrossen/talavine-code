@@ -66,19 +66,46 @@ public static class PlanTools
 
     /// <summary>
     /// A native CLI's own task-list call mirrored into the conversation's list: Claude Code's <c>TodoWrite</c>
-    /// (<c>{"todos":[{"content","status","activeForm"}]}</c>). Null when the call is not one or its input is not that shape.
+    /// (<c>{"todos":[{"content","status"}]}</c>), Antigravity/Gemini's <c>update_steps</c>
+    /// (<c>{"steps":[{"title","status"}]}</c>), or Codex/Grok's <c>update_plan</c>
+    /// (<c>{"plan":[{"step","status"}]}</c> / <c>{"items":[...]}</c>). Null when the call is not one or its input is not that shape.
     /// </summary>
     public static IReadOnlyList<PlanItem>? FromNativeTodoCall(string toolName, JsonObject? input)
     {
-        if (!string.Equals(toolName, "TodoWrite", StringComparison.Ordinal) || input?["todos"] is not JsonArray todos) return null;
-        var proposed = new List<(string?, string?)>();
-        foreach (var node in todos)
+        if (input is null) return null;
+        JsonArray? entries = toolName switch
         {
-            if (node is not JsonObject todo) return null;
-            proposed.Add((Text(todo["content"]), Text(todo["status"])));
+            "TodoWrite" => input["todos"] as JsonArray,
+            "update_steps" => input["steps"] as JsonArray,
+            "update_plan" => input["plan"] as JsonArray ?? input["steps"] as JsonArray ?? input["items"] as JsonArray,
+            _ => null,
+        };
+        if (entries is null) return null;
+
+        var proposed = new List<(string?, string?)>();
+        foreach (var node in entries)
+        {
+            if (node is not JsonObject item) return null;
+            var content = Text(item["content"]) ?? Text(item["title"]) ?? Text(item["step"]);
+            proposed.Add((content, Text(item["status"])));
         }
         return ConversationPlanRules.Normalize(proposed, strict: false).Items;
 
         static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var s) ? s : null;
+    }
+
+    /// <summary>
+    /// Extracts a plain-language live status focus from native status tools such as Antigravity's
+    /// <c>update_focus</c> (<c>{"focus":"..."}</c>). Returns null for other tool calls.
+    /// </summary>
+    public static string? FromNativeFocusCall(string toolName, JsonObject? input)
+    {
+        if (!string.Equals(toolName, "update_focus", StringComparison.OrdinalIgnoreCase)) return null;
+        if (input?["focus"] is JsonValue value && value.TryGetValue<string>(out var focus))
+        {
+            var trimmed = focus.Trim().ReplaceLineEndings(" ");
+            return trimmed.Length > 0 ? trimmed : null;
+        }
+        return null;
     }
 }

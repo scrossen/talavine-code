@@ -37,7 +37,7 @@ public partial class LlmRouter
             {
                 await onChunk(chunk).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
             {
                 throw new PartialStreamingOutputException(
                     $"The caller's streaming callback failed after output from {selectedModel.Provider}/{selectedModel.Model} was delivered; fallback was suppressed to avoid mixing responses.",
@@ -307,8 +307,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception)
-            when (IsRequestCancellationRequested(options))
+        catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
         {
             // Caller cancellation is a scheduling outcome, not route evidence:
             // no fallback, no cooldown, no negative known-good evidence. A
@@ -324,7 +323,7 @@ public partial class LlmRouter
             }
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsRateLimitError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             // Lock the rate-limited provider out of rotation for the next few
             // hours so subsequent calls don't waste a network roundtrip
@@ -354,7 +353,7 @@ public partial class LlmRouter
                 functionType, cleanedPrompt, selectedModel, onChunk, stopwatch, options, "rate_limit",
                 Services.LlmErrorPolicy.Classify(ex));
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsModelNotFoundError(ex)))
         {
             if (primaryExecutionStarted)
             {
@@ -374,7 +373,7 @@ public partial class LlmRouter
             }
             return await HandleStreamingFallbackAsync(functionType, cleanedPrompt, selectedModel, onChunk, stopwatch, options, "model_not_found");
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException && (IsTimeoutOrTransientError(ex) && CanAttemptRuntimeFallback(selectedModel, options)))
         {
             if (primaryExecutionStarted)
             {
@@ -401,7 +400,7 @@ public partial class LlmRouter
                     ? LlmFailureCategory.Timeout
                     : thrownTransientCategory);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             if (CanAttemptRuntimeFallback(selectedModel, options))
             {
@@ -447,12 +446,11 @@ public partial class LlmRouter
                     // signal so callers never retry a visible turn.
                     throw;
                 }
-                catch (Exception)
-                    when (IsRequestCancellationRequested(options))
+                catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
                 {
                     throw;
                 }
-                catch (Exception fbEx) when (fbEx is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+                catch (Exception fbEx) when (fbEx is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
                 {
                     stopwatch.Stop();
                     var fallbackSelection = await BuildFallbackFailureSelectionAsync(selectedModel, requiresVision: false);
@@ -614,8 +612,7 @@ public partial class LlmRouter
         {
             throw;
         }
-        catch (Exception)
-            when (IsRequestCancellationRequested(options))
+        catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
         {
             // The caller cancelled: a cancellation receipt, no failure evidence.
             stopwatch.Stop();
@@ -627,7 +624,7 @@ public partial class LlmRouter
                 fallbackUsed: true).ConfigureAwait(false);
             throw;
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             stopwatch.Stop();
             await TrackErrorAsync(
@@ -741,8 +738,7 @@ public partial class LlmRouter
             // Preserve the stop signal instead of relabeling it as route failure.
             throw;
         }
-        catch (Exception)
-            when (IsRequestCancellationRequested(options))
+        catch (Exception cancellation) when (cancellation is OperationCanceledException || IsRequestCancellationRequested(options))
         {
             throw;
         }
@@ -757,7 +753,7 @@ public partial class LlmRouter
                 ex,
                 primaryCategory);
         }
-        catch (Exception ex) when (ex is not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)
         {
             var wrapped = new FallbackExecutionException(
                 $"Streaming fallback setup or execution failed for {functionType} after {reason}.", ex);

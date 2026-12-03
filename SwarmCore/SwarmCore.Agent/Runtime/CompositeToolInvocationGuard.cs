@@ -28,12 +28,16 @@ public sealed class CompositeToolInvocationGuard : IToolInvocationGuard
     /// <summary>The guards in evaluation order.</summary>
     public IReadOnlyList<IToolInvocationGuard> Guards => _guards;
 
+    public bool InspectsReadOnlyCalls => _guards.Any(static g => g.InspectsReadOnlyCalls);
+
     public async Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct = default)
     {
         ToolGuardDecision? escalation = null;
         foreach (var guard in _guards)
         {
             ct.ThrowIfCancellationRequested();
+            if (request.ReadOnlyLoopCheckOnly && !guard.InspectsReadOnlyCalls)
+                continue;
             var decision = await guard.InspectAsync(request, ct).ConfigureAwait(false);
             if (!decision.Allowed) return decision;
             if (decision.RequiresApproval) escalation ??= decision;
@@ -50,8 +54,12 @@ public sealed class CompositeToolInvocationGuard : IToolInvocationGuard
 /// </summary>
 public sealed class WorkspaceTurnToolGuard(IToolInvocationGuard inner, ICurrentTurnContextAccessor? turns = null) : IToolInvocationGuard
 {
+    public bool InspectsReadOnlyCalls => inner.InspectsReadOnlyCalls;
+
     public Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct = default)
     {
+        if (request.ReadOnlyLoopCheckOnly && !inner.InspectsReadOnlyCalls)
+            return Task.FromResult(ToolGuardDecision.Allow());
         var current = turns?.Current ?? AsyncLocalCurrentTurnContextAccessor.Ambient;
         return string.IsNullOrWhiteSpace(current?.WorkspaceRoot)
             ? Task.FromResult(ToolGuardDecision.Allow())

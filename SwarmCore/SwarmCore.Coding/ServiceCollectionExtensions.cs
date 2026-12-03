@@ -109,6 +109,7 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Scoped<INativeLaneRunner, Native.ClaudeCodeNativeLaneRunner>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<INativeLaneRunner, Native.CodexNativeLaneRunner>());
         services.TryAddEnumerable(ServiceDescriptor.Scoped<INativeLaneRunner, Native.GeminiCliNativeLaneRunner>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<INativeLaneRunner, Native.GrokBuildNativeLaneRunner>());
 
         // Available to any host's injector list under RepoInstructionsInjector.InjectorName.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IContextInjector, RepoInstructionsInjector>());
@@ -116,6 +117,13 @@ public static class ServiceCollectionExtensions
         // default in-process proposal store a host replaces with a durable one.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IContextInjector, Memory.RepoMemoryIndexInjector>());
         services.TryAddSingleton<Memory.IRepoMemoryProposalStore, Memory.InMemoryRepoMemoryProposalStore>();
+        // Shared ContextPackEngine integration for coding turns (live-refreshed markdown, skills, chats, workspace files).
+        // Registered by name so hosts opt in via AdditionalInjectorNames and may toggle at runtime via ICodingContextEngineAvailability.
+        services.TryAddSingleton<Context.CodingMarkdownCache>();
+        services.TryAddSingleton<Context.CodingContextTurnOverrides>();
+        services.TryAddSingleton<Context.ICodingContextEngineAvailability, Context.AlwaysEnabledCodingContextEngineAvailability>();
+        services.TryAddSingleton<Context.ICodingContextPackEngine, Context.CodingContextPackEngine>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IContextInjector, Context.CodingContextEngineInjector>());
         // Skills index (listed by name, so inert unless a host asks for it) and the hook runtime. Repository hooks stay
         // off until the host's approval store approves the exact hooks.json content; AddCodingHooks wires the engine.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IContextInjector, Extensions.CodingSkillsInjector>());

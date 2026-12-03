@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -90,6 +91,9 @@ public sealed record SubscriptionCliProcessRequest(
     /// <summary>Runtime-only final physical launch validation; never a model argument or persisted credential.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Action<ProcessStartInfo>? ValidateFinalLaunch { get; init; }
+    /// <summary>Per-call temporary containment policy file owned by the provider and deleted in finally.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ContainmentFilePath { get; init; }
     /// <summary>Closed host protocol, never an argument supplied by a model or deserialized request.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     internal SubscriptionCliImageHostProtocol? ImageHostProtocol { get; init; }
@@ -203,7 +207,8 @@ public static class SubscriptionCliEnvironment
         "GOOGLE_GENERATIVE_AI_API_KEY",
         "DEEPSEEK_API_KEY",
         "XAI_API_KEY",
-        "GROK_API_KEY"
+        "GROK_API_KEY",
+        "GROK_CODE_XAI_API_KEY"
     ];
 
     public static void ScrubApiCredentialEnvironment(IDictionary<string, string?> environment)
@@ -865,6 +870,14 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         @"unexpected\s+argument|unrecognized\s+(?:option|subcommand)|unknown\s+(?:option|argument|command)|invalid\s+value|argument\s+.{0,40}\s+(?:is\s+required|was\s+not\s+provided)|required\s+arguments?\s+(?:was|were)\s+not\s+provided|^\s*usage:",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Multiline | RegexOptions.Compiled);
 
+    private static readonly Regex IneligibleClientAuthRegex = new(
+        @"IneligibleTierError|UNSUPPORTED_CLIENT|no\s+longer\s+supported\s+for\s+Gemini\s+Code\s+Assist",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static readonly Regex AuthFailureOutputRegex = new(
+        @"error\s+authenticating|failed\s+to\s+authenticate|authentication\s+(?:failed|required|error)|oauth\s+session\s+expired|\bnot\s+logged\s+in\b|\blogin\s+required\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
     private static readonly Regex EmailRedactionRegex = new(
         @"[^\s@'""]+@[^\s@'""]+\.[^\s@'""]+",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
@@ -882,12 +895,13 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     private readonly IOptions<SubscriptionCliProviderOptions> _options;
     private readonly ISubscriptionCliProcessRunner _runner;
     private readonly ILogger _logger;
+    private readonly IProviderReadinessStore? _readinessStore;
     private string? _preferredExecutablePath;
     private long _preferredExecutableVerifiedAtUtcTicks;
     private long _safeStopFailureCount;
     private long _safeStopSuppressedStackCount;
     private long _launchDeclineBackoffUntilUtcTicks;
-    private static readonly TimeSpan AuthReadinessCacheLifetime = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan AuthReadinessCacheLifetime = TimeSpan.FromMinutes(5);
 
     /// <summary>
     /// In-process debounce after a co-run launch decline — BACKGROUND work
@@ -912,11 +926,13 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     protected SubscriptionCliLlmProviderBase(
         IOptions<SubscriptionCliProviderOptions> options,
         ISubscriptionCliProcessRunner runner,
-        ILogger logger)
+        ILogger logger,
+        IProviderReadinessStore? readinessStore = null)
     {
         _options = options;
         _runner = runner;
         _logger = logger;
+        _readinessStore = readinessStore;
     }
 
     public abstract string ProviderName { get; }
@@ -959,11 +975,16 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
 
         // A file on PATH is not an executable route. Model Scout treats this
         // list as live admission evidence, so only advertise subscription models
-        // after the CLI itself confirms a logged-in subscription session.
-        var readiness = await CheckConnectivityAsync(
-                SubscriptionCliProcessPriority.Background)
+        // after the CLI itself confirms a logged-in subscription session. Reuse
+        // recent in-process auth readiness (cleared immediately on any CLI
+        // failure) so discovery refreshes do not contend with active foreground
+        // turns on the serialized execution gate.
+        var readiness = await ResolveAuthenticatedExecutableAsync(
+                allowRecent: true,
+                SubscriptionCliProcessPriority.Background,
+                CancellationToken.None)
             .ConfigureAwait(false);
-        if (!readiness.IsHealthy)
+        if (readiness.Executable is null)
         {
             if (IsInLaunchDeclineBackoff())
                 throw new LlmRouteTemporarilyUnavailableException(LaunchDeclinedMessage);
@@ -1390,6 +1411,12 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             stopwatch.Stop();
             return FailedResponse(model, stopwatch, readiness.Message);
         }
+
+        if (ValidatePromptForExecutable(readiness.Executable, prompt) is { Length: > 0 } promptLimitError)
+        {
+            stopwatch.Stop();
+            return FailedResponse(model, stopwatch, promptLimitError);
+        }
         using var imageFiles = CliImageAttachmentLease.Create(attachments, GetWorkingDirectory());
         if (imageFiles.Paths.Count > 0)
         {
@@ -1414,6 +1441,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         // A using declaration compiles to a provider-level finally and keeps
         // ownership active across every return and exception below.
         using var outputFileCleanup = new OutputFileCleanupLease(request.OutputPath);
+        using var containmentFileCleanup = new OutputFileCleanupLease(request.ContainmentFilePath);
 
         SubscriptionCliProcessResult result;
         try
@@ -1508,6 +1536,13 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             return failed;
         }
 
+        if (CheckStructuredError(request, result) is { Length: > 0 } structuredError)
+        {
+            var failed = FailedResponse(model, stopwatch, structuredError);
+            AddUsageRemainingDiagnostic(failed, result);
+            return failed;
+        }
+
         string content;
         try
         {
@@ -1547,6 +1582,15 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                 result.StandardError?.Length ?? 0,
                 stderrCategory);
         }
+        // A completed zero-exit turn is live proof that the executable and its
+        // subscription session are healthy; refresh the readiness timestamp so
+        // multi-tool conversations and model pickers stay warm without spawning
+        // redundant login probes behind active turns.
+        if (!string.IsNullOrWhiteSpace(request.FileName))
+        {
+            SetAuthenticatedExecutable(request.FileName);
+        }
+
         var response = new LlmResponse
         {
             Content = content,
@@ -1573,6 +1617,17 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
 
     /// <summary>Only structured CLI-owned usage qualifies; character estimates never become measured receipts.</summary>
     protected virtual ChatUsage? ReadReportedUsage(SubscriptionCliProcessResult result) => null;
+
+    /// <summary>Allows a CLI provider to reject structured error/refusal payloads even when the CLI exited 0.</summary>
+    protected virtual string? CheckStructuredError(
+        SubscriptionCliProcessRequest request,
+        SubscriptionCliProcessResult result) => null;
+
+    /// <summary>
+    /// Allows a CLI provider to reject prompts before spawning the child process
+    /// (for example when a CLI silently truncates single messages past a byte cap).
+    /// </summary>
+    protected virtual string? ValidatePromptForExecutable(string executable, string prompt) => null;
 
     private LlmResponse FailedResponse(string model, Stopwatch stopwatch, string message)
         => new()
@@ -1668,29 +1723,47 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     {
         var verifiedTicks = Interlocked.Read(ref _preferredExecutableVerifiedAtUtcTicks);
         var executable = Volatile.Read(ref _preferredExecutablePath);
-        if (verifiedTicks <= 0
-            || string.IsNullOrWhiteSpace(executable)
-            || !File.Exists(executable))
+        if (verifiedTicks > 0
+            && !string.IsNullOrWhiteSpace(executable)
+            && File.Exists(executable))
         {
-            return null;
+            var age = DateTime.UtcNow - new DateTime(verifiedTicks, DateTimeKind.Utc);
+            if (age >= TimeSpan.Zero && age <= AuthReadinessCacheLifetime)
+            {
+                return executable;
+            }
         }
 
-        var age = DateTime.UtcNow - new DateTime(verifiedTicks, DateTimeKind.Utc);
-        return age >= TimeSpan.Zero && age <= AuthReadinessCacheLifetime
-            ? executable
-            : null;
+        if (_readinessStore?.TryGet(ProviderName, AuthReadinessCacheLifetime) is { } shared
+            && shared.State == ProviderReadinessState.Ready
+            && !string.IsNullOrWhiteSpace(shared.ExecutablePath)
+            && File.Exists(shared.ExecutablePath))
+        {
+            return shared.ExecutablePath;
+        }
+
+        return null;
     }
 
     private void SetAuthenticatedExecutable(string executable)
     {
         Volatile.Write(ref _preferredExecutablePath, executable);
-        Interlocked.Exchange(ref _preferredExecutableVerifiedAtUtcTicks, DateTime.UtcNow.Ticks);
+        var now = DateTime.UtcNow;
+        Interlocked.Exchange(ref _preferredExecutableVerifiedAtUtcTicks, now.Ticks);
+        _readinessStore?.Record(new ProviderReadinessRecord(
+            ProviderName: ProviderName,
+            State: ProviderReadinessState.Ready,
+            AvailableModels: GetAllKnownModels().Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            ObservedAtUtc: now,
+            ExecutablePath: executable,
+            Source: "cli-runtime"));
     }
 
     private void ClearAuthenticatedExecutable()
     {
         Interlocked.Exchange(ref _preferredExecutableVerifiedAtUtcTicks, 0);
         Volatile.Write(ref _preferredExecutablePath, null);
+        _readinessStore?.Invalidate(ProviderName);
     }
 
     private bool IsInLaunchDeclineBackoff()
@@ -1857,6 +1930,19 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             : trimmed;
     }
 
+    internal Func<IReadOnlyList<string>>? ExecutableCandidatesForTests { get; init; }
+
+    internal string? TryGetActiveExecutablePath()
+    {
+        if (TryGetRecentlyAuthenticatedExecutable() is { } recent)
+        {
+            return recent;
+        }
+
+        var candidates = ResolveExecutableCandidates();
+        return candidates.Count > 0 ? candidates[0] : null;
+    }
+
     private IReadOnlyList<string> ResolveExecutableCandidates()
     {
         var comparer = OperatingSystem.IsWindows()
@@ -1878,7 +1964,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         // Connectivity selects a candidate by actual authenticated execution.
         // Reuse that exact path for inference before consulting discovery again.
         Add(Volatile.Read(ref _preferredExecutablePath));
-        foreach (var candidate in SubscriptionCliDiscovery.ResolveExecutableCandidates(ProviderName, ExecutableOptions))
+        foreach (var candidate in ExecutableCandidatesForTests?.Invoke() ?? SubscriptionCliDiscovery.ResolveExecutableCandidates(ProviderName, ExecutableOptions))
         {
             Add(candidate);
         }
@@ -1919,6 +2005,18 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             return $"{ProviderName} input character limit exceeded. The complete request must be made smaller without discarding required evidence.";
         if (string.IsNullOrWhiteSpace(output) || !RateLimitOutputRegex.IsMatch(output))
         {
+            if (!string.IsNullOrWhiteSpace(output) && IneligibleClientAuthRegex.IsMatch(output))
+            {
+                LogRedactedNonZeroExit(result, invocationError: false);
+                return $"{ProviderName} authentication failed: this account is ineligible for standalone Gemini CLI (install and sign in with Antigravity CLI `agy`, or use an eligible Google Workspace / Code Assist account).";
+            }
+
+            if (!string.IsNullOrWhiteSpace(output) && AuthFailureOutputRegex.IsMatch(output))
+            {
+                LogRedactedNonZeroExit(result, invocationError: false);
+                return $"{ProviderName} authentication failed: no authenticated subscription session is ready.";
+            }
+
             var invocationError = !string.IsNullOrWhiteSpace(output)
                 && InvocationErrorOutputRegex.IsMatch(output);
             LogRedactedNonZeroExit(result, invocationError);
@@ -2036,8 +2134,9 @@ public sealed class ClaudeCodeLlmProvider : SubscriptionCliLlmProviderBase
         IOptions<SubscriptionCliProviderOptions> options,
         ISubscriptionCliProcessRunner runner,
         ILogger<ClaudeCodeLlmProvider> logger,
-        Func<(bool IsAuthenticated, string? Detail)>? subscriptionSessionProbe = null)
-        : base(options, runner, logger)
+        Func<(bool IsAuthenticated, string? Detail)>? subscriptionSessionProbe = null,
+        IProviderReadinessStore? readinessStore = null)
+        : base(options, runner, logger, readinessStore)
     {
         _options = options;
         _subscriptionSessionProbe = subscriptionSessionProbe
@@ -2120,8 +2219,9 @@ public sealed partial class CodexCliLlmProvider : SubscriptionCliLlmProviderBase
     public CodexCliLlmProvider(
         IOptions<SubscriptionCliProviderOptions> options,
         ISubscriptionCliProcessRunner runner,
-        ILogger<CodexCliLlmProvider> logger)
-        : base(options, runner, logger)
+        ILogger<CodexCliLlmProvider> logger,
+        IProviderReadinessStore? readinessStore = null)
+        : base(options, runner, logger, readinessStore)
     {
         _options = options;
     }
@@ -2321,13 +2421,15 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
     private readonly IOptions<SubscriptionCliProviderOptions> _options;
     private readonly Func<(bool IsAuthenticated, string? Detail)> _subscriptionSessionProbe;
     private IReadOnlyList<string> _discoveredAgyModelSlugs = [];
+    private IReadOnlyList<string> _discoveredStandaloneModelSlugs = [];
 
     public GeminiCliLlmProvider(
         IOptions<SubscriptionCliProviderOptions> options,
         ISubscriptionCliProcessRunner runner,
         ILogger<GeminiCliLlmProvider> logger,
-        Func<(bool IsAuthenticated, string? Detail)>? subscriptionSessionProbe = null)
-        : base(options, runner, logger)
+        Func<(bool IsAuthenticated, string? Detail)>? subscriptionSessionProbe = null,
+        IProviderReadinessStore? readinessStore = null)
+        : base(options, runner, logger, readinessStore)
     {
         _options = options;
         _subscriptionSessionProbe = subscriptionSessionProbe
@@ -2345,7 +2447,10 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
         => _subscriptionSessionProbe();
     protected override IReadOnlyList<string> BuiltInModels => CliPack.BuiltInModels;
     protected override IEnumerable<string> AdditionalKnownModels =>
-        Volatile.Read(ref _discoveredAgyModelSlugs).Select(slug => $"{Pack.ModelPrefix}:{slug}");
+        Volatile.Read(ref _discoveredAgyModelSlugs)
+            .Concat(Volatile.Read(ref _discoveredStandaloneModelSlugs))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(slug => $"{Pack.ModelPrefix}:{slug}");
 
     public override async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
     {
@@ -2356,7 +2461,32 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
 
         if (!AntigravityCliProtocol.IsAntigravityExecutable(readiness.Executable))
         {
-            return await base.GetModelCatalogAsync(cancellationToken).ConfigureAwait(false);
+            var standaloneRequest = new SubscriptionCliProcessRequest(
+                readiness.Executable,
+                ["models", "-o", "json"],
+                StandardInput: null,
+                WorkingDirectory: Path.GetTempPath(),
+                Timeout: TimeSpan.FromSeconds(15),
+                ProviderName: ProviderName,
+                Operation: SubscriptionCliProcessOperation.ModelDiscovery,
+                Priority: SubscriptionCliProcessPriority.Foreground);
+            var standaloneResult = await ProcessRunner.RunAsync(standaloneRequest, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (standaloneResult.OutputWasTruncated) throw new InvalidDataException("The Gemini CLI model catalog was incomplete.");
+            if (standaloneResult.ExitCode != 0) throw new InvalidOperationException("Gemini CLI did not return a model catalog. Update `@google/gemini-cli` or enter a custom model ID.");
+
+            var standaloneCatalog = ParseStandaloneModelCatalog(standaloneResult.StandardOutput, Pack.ModelPrefix, out var standaloneSlugs);
+            if (standaloneSlugs.Count > 0)
+            {
+                Volatile.Write(ref _discoveredStandaloneModelSlugs, standaloneSlugs);
+            }
+
+            if (standaloneCatalog.Models.Count == 0)
+            {
+                throw new InvalidOperationException("The installed Gemini CLI did not return any models. Run `gemini` to verify sign-in.");
+            }
+
+            return standaloneCatalog;
         }
 
         var request = new SubscriptionCliProcessRequest(
@@ -2388,6 +2518,29 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
         return catalog;
     }
 
+    private const string StandaloneDenyAllPolicyToml =
+        "# Generated by SwarmCore for contained tool-free Gemini CLI inference.\n"
+        + "[[rule]]\n"
+        + "toolName = \"*\"\n"
+        + "decision = \"deny\"\n"
+        + "priority = 999\n";
+
+    protected override string? ValidatePromptForExecutable(string executable, string prompt)
+    {
+        if (!AntigravityCliProtocol.IsAntigravityExecutable(executable))
+        {
+            return null;
+        }
+
+        var promptBytes = System.Text.Encoding.UTF8.GetByteCount(prompt);
+        if (promptBytes <= AntigravityCliProtocol.MaxSinglePromptBytes)
+        {
+            return null;
+        }
+
+        return $"Prompt is too long for Antigravity CLI single-message input ({promptBytes:N0} bytes exceeds safe limit of {AntigravityCliProtocol.MaxSinglePromptBytes:N0} bytes; input character limit exceeded).";
+    }
+
     protected override SubscriptionCliProcessRequest BuildRequest(
         string executable,
         string prompt,
@@ -2409,8 +2562,20 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
                 Timeout: GetTimeout(executionSettings));
         }
 
+        var workingDirectory = GetWorkingDirectory(executionSettings);
+        string? policyPath = null;
+        if (CliPack.InferenceArguments.Any(argument => string.Equals(argument, "{policyPath}", StringComparison.Ordinal)))
+        {
+            policyPath = WriteStandaloneContainmentPolicy(workingDirectory);
+        }
+
         var args = CliPack.InferenceArguments
-            .Select(argument => argument == "{prompt}" ? prompt : argument)
+            .Select(argument => argument switch
+            {
+                "{prompt}" => prompt,
+                "{policyPath}" => policyPath!,
+                _ => argument,
+            })
             .ToList();
 
         // Gemini CLI owns the moving model aliases (`pro`, `flash`, `auto`).
@@ -2424,12 +2589,28 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
             args.Add(model);
         }
 
+        var passesPromptAsArg = CliPack.InferenceArguments.Any(argument =>
+            string.Equals(argument, "{prompt}", StringComparison.Ordinal));
+
         return new SubscriptionCliProcessRequest(
             executable,
             args,
-            StandardInput: null,
-            WorkingDirectory: GetWorkingDirectory(),
-            Timeout: GetTimeout(executionSettings));
+            StandardInput: passesPromptAsArg ? null : prompt,
+            WorkingDirectory: workingDirectory,
+            Timeout: GetTimeout(executionSettings))
+        {
+            ContainmentFilePath = policyPath,
+        };
+    }
+
+    private static string WriteStandaloneContainmentPolicy(string workingDirectory)
+    {
+        var directory = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
+            ? workingDirectory
+            : Path.GetTempPath();
+        var policyPath = Path.Combine(directory, $"swarmcore-gemini-policy-{Guid.NewGuid():N}.toml");
+        File.WriteAllText(policyPath, StandaloneDenyAllPolicyToml, System.Text.Encoding.UTF8);
+        return policyPath;
     }
 
     protected override Task<string> ExtractContentAsync(
@@ -2442,6 +2623,11 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
             return Task.FromResult(outcome.Text);
         }
 
+        if (TryParseStandaloneJsonOutput(result.StandardOutput, out var responseText, out _))
+        {
+            return Task.FromResult(responseText);
+        }
+
         return base.ExtractContentAsync(request, result);
     }
 
@@ -2449,11 +2635,565 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
     {
         var output = result.StandardOutput;
         if (string.IsNullOrWhiteSpace(output)) return null;
+        if (TryParseStandaloneJsonOutput(output, out _, out var standaloneUsage)
+            && standaloneUsage is not null)
+        {
+            return standaloneUsage;
+        }
+
         var trimmed = output.AsSpan().TrimStart();
         if (!trimmed.StartsWith("{".AsSpan(), StringComparison.Ordinal)) return null;
         return AntigravityCliProtocol.ParseStreamJsonOutput(output).Usage;
     }
 
+    internal static bool TryParseStandaloneJsonOutput(
+        string? output,
+        out string responseText,
+        out ChatUsage? usage)
+    {
+        responseText = string.Empty;
+        usage = null;
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return false;
+        }
+
+        var firstBrace = output.IndexOf('{');
+        var lastBrace = output.LastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace)
+        {
+            return false;
+        }
+
+        var candidate = output.Substring(firstBrace, lastBrace - firstBrace + 1);
+        try
+        {
+            using var document = JsonDocument.Parse(candidate);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!document.RootElement.TryGetProperty("response", out var responseElement)
+                || responseElement.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            responseText = (responseElement.GetString() ?? string.Empty).Trim();
+            usage = TryReadStandaloneJsonUsage(document.RootElement);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static ChatUsage? TryReadStandaloneJsonUsage(JsonElement root)
+    {
+        if (!root.TryGetProperty("stats", out var stats)
+            || stats.ValueKind != JsonValueKind.Object
+            || !stats.TryGetProperty("models", out var models)
+            || models.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var inputTokens = 0;
+        var outputTokens = 0;
+        var cachedTokens = 0;
+        var sawAny = false;
+        foreach (var modelProperty in models.EnumerateObject())
+        {
+            if (modelProperty.Value.ValueKind != JsonValueKind.Object
+                || !modelProperty.Value.TryGetProperty("tokens", out var tokens)
+                || tokens.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            int promptCount = 0;
+            var hasInput = (tokens.TryGetProperty("prompt", out var promptEl) && promptEl.TryGetInt32(out promptCount))
+                           || (tokens.TryGetProperty("input", out promptEl) && promptEl.TryGetInt32(out promptCount));
+
+            int candCount = 0;
+            var hasOutput = (tokens.TryGetProperty("candidates", out var candEl) && candEl.TryGetInt32(out candCount))
+                            || (tokens.TryGetProperty("output", out candEl) && candEl.TryGetInt32(out candCount));
+
+            int cachedCount = 0;
+            var hasCached = tokens.TryGetProperty("cached", out var cachedEl) && cachedEl.TryGetInt32(out cachedCount);
+
+            if (hasInput || hasOutput || hasCached)
+            {
+                sawAny = true;
+                inputTokens += Math.Max(0, promptCount);
+                outputTokens += Math.Max(0, candCount);
+                cachedTokens += Math.Max(0, cachedCount);
+            }
+        }
+
+        return sawAny
+            ? new ChatUsage(inputTokens, outputTokens)
+            {
+                CachedInputTokens = cachedTokens,
+            }
+            : null;
+    }
+
+    /// <summary>
+    /// Parses <c>gemini models -o json</c> stdout (skipping any non-JSON credential banner lines
+    /// before the array) into a prefixed <see cref="LlmModelCatalog"/>.
+    /// </summary>
+    internal static LlmModelCatalog ParseStandaloneModelCatalog(
+        string? standardOutput,
+        string modelPrefix,
+        out IReadOnlyList<string> slugs)
+    {
+        var parsedSlugs = new List<string>();
+        var models = new List<string>();
+        var details = new List<LlmCatalogModel>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(standardOutput))
+        {
+            var firstBracket = standardOutput.IndexOf('[');
+            var lastBracket = standardOutput.LastIndexOf(']');
+            if (firstBracket >= 0 && lastBracket > firstBracket)
+            {
+                var candidate = standardOutput.Substring(firstBracket, lastBracket - firstBracket + 1);
+                try
+                {
+                    using var doc = JsonDocument.Parse(candidate);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var item in doc.RootElement.EnumerateArray())
+                        {
+                            if (item.ValueKind != JsonValueKind.Object) continue;
+                            var slug = ReadModelString(item, "modelId")
+                                ?? ReadModelString(item, "id")
+                                ?? ReadModelString(item, "name");
+                            if (string.IsNullOrWhiteSpace(slug) || !seen.Add(slug)) continue;
+
+                            parsedSlugs.Add(slug);
+                            var id = $"{modelPrefix}:{slug}";
+                            models.Add(id);
+                            int? contextTokens = null;
+                            if (item.TryGetProperty("contextLimits", out var limits)
+                                && limits.ValueKind == JsonValueKind.Object
+                                && limits.TryGetProperty("inputTokens", out var inputEl)
+                                && inputEl.TryGetInt32(out var inputLimit)
+                                && inputLimit > 0)
+                            {
+                                contextTokens = inputLimit;
+                            }
+
+                            details.Add(new LlmCatalogModel(
+                                Id: id,
+                                ContextTokens: contextTokens,
+                                SupportsTools: true,
+                                InputPricePerMillionUsd: null,
+                                OutputPricePerMillionUsd: null,
+                                EndpointModerated: null));
+                        }
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Return empty catalog below so callers report a clean discovery failure.
+                }
+            }
+        }
+
+        slugs = parsedSlugs;
+        return new LlmModelCatalog(models, "Installed Gemini CLI catalog")
+        {
+            Details = details,
+        };
+    }
+
+    private static string? ReadModelString(JsonElement obj, string property)
+        => obj.TryGetProperty(property, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()?.Trim()
+            : null;
+}
+
+public sealed class GrokCliLlmProvider : SubscriptionCliLlmProviderBase
+{
+    private static readonly ProviderPackDocument Pack =
+        ProviderPackCatalog.GetRequired(SubscriptionCliProviders.GrokCli);
+    private static readonly SubscriptionCliProviderPack CliPack = Pack.SubscriptionCli!;
+    private readonly IOptions<SubscriptionCliProviderOptions> _options;
+    private readonly Func<(bool IsAuthenticated, string? Detail)> _subscriptionSessionProbe;
+    private IReadOnlyList<string> _discoveredModelSlugs = [];
+
+    public GrokCliLlmProvider(
+        IOptions<SubscriptionCliProviderOptions> options,
+        ISubscriptionCliProcessRunner runner,
+        ILogger<GrokCliLlmProvider> logger,
+        Func<(bool IsAuthenticated, string? Detail)>? subscriptionSessionProbe = null,
+        IProviderReadinessStore? readinessStore = null)
+        : base(options, runner, logger, readinessStore)
+    {
+        _options = options;
+        _subscriptionSessionProbe = subscriptionSessionProbe
+            ?? (() => GrokCliAuthProbe.Probe());
+    }
+
+    public override string ProviderName => SubscriptionCliProviders.GrokCli;
+    protected override string CommandName => CliPack.Command;
+    protected override SubscriptionCliExecutableOptions ExecutableOptions => _options.Value.GrokCli;
+    protected override (bool IsAuthenticated, string? Detail) ProbeSubscriptionSessionWithoutCli()
+        => _subscriptionSessionProbe();
+    protected override IReadOnlyList<string> BuiltInModels => CliPack.BuiltInModels;
+    protected override IEnumerable<string> AdditionalKnownModels =>
+        Volatile.Read(ref _discoveredModelSlugs).Select(slug => $"{Pack.ModelPrefix}:{slug}");
+
+    public override async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ExecutableOptions.Enabled) throw new InvalidOperationException("This CLI route is disabled.");
+        var readiness = await ResolveAuthenticatedExecutableAsync(true, SubscriptionCliProcessPriority.Foreground, cancellationToken, awaitCleanup: true).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (readiness.Executable is null) throw new InvalidOperationException(readiness.Message);
+
+        var request = new SubscriptionCliProcessRequest(
+            readiness.Executable,
+            ["models"],
+            StandardInput: null,
+            WorkingDirectory: Path.GetTempPath(),
+            Timeout: TimeSpan.FromSeconds(15),
+            ProviderName: ProviderName,
+            Operation: SubscriptionCliProcessOperation.ModelDiscovery,
+            Priority: SubscriptionCliProcessPriority.Foreground);
+        var result = await ProcessRunner.RunAsync(request, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.OutputWasTruncated) throw new InvalidDataException("The Grok Build CLI model catalog was incomplete.");
+        if (result.ExitCode != 0) throw new InvalidOperationException("Grok Build CLI (`grok`) did not return a model catalog. Run `grok login` to verify sign-in.");
+
+        var catalog = ParseModelCatalog(result.StandardOutput, Pack.ModelPrefix, out var slugs);
+        if (slugs.Count > 0)
+        {
+            Volatile.Write(ref _discoveredModelSlugs, slugs);
+        }
+
+        if (catalog.Models.Count == 0)
+        {
+            throw new InvalidOperationException("The installed Grok Build CLI did not return any models. Run `grok login` to verify sign-in.");
+        }
+
+        return catalog;
+    }
+
+    protected override SubscriptionCliProcessRequest BuildRequest(
+        string executable,
+        string prompt,
+        string routerModel,
+        string? normalizedCliModel,
+        Dictionary<string, object>? executionSettings)
+    {
+        var workingDirectory = GetWorkingDirectory();
+        var promptPath = WritePromptFile(workingDirectory, prompt);
+        var args = CliPack.InferenceArguments
+            .Select(argument => argument == "{promptPath}" ? promptPath : argument)
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(normalizedCliModel))
+        {
+            args.Add(CliPack.ModelArgument);
+            args.Add(normalizedCliModel);
+        }
+
+        return new SubscriptionCliProcessRequest(
+            executable,
+            args,
+            StandardInput: null,
+            WorkingDirectory: workingDirectory,
+            Timeout: GetTimeout(executionSettings))
+        {
+            // Owned and deleted in finally by OutputFileCleanupLease on every exit path.
+            ContainmentFilePath = promptPath,
+        };
+    }
+
+    private static string WritePromptFile(string workingDirectory, string prompt)
+    {
+        var directory = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
+            ? workingDirectory
+            : Path.GetTempPath();
+        var path = Path.Combine(directory, $"swarmcore-grok-prompt-{Guid.NewGuid():N}.txt");
+        File.WriteAllText(path, prompt, new UTF8Encoding(false));
+        if (!OperatingSystem.IsWindows())
+        {
+            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
+            catch { /* best effort on filesystems without POSIX permissions */ }
+        }
+        return path;
+    }
+
+    protected override string? CheckStructuredError(
+        SubscriptionCliProcessRequest request,
+        SubscriptionCliProcessResult result)
+        => TryReadJsonError(result.StandardOutput);
+
+    protected override Task<string> ExtractContentAsync(
+        SubscriptionCliProcessRequest request,
+        SubscriptionCliProcessResult result)
+    {
+        if (TryParseJsonOutput(result.StandardOutput, out var responseText, out _))
+        {
+            return Task.FromResult(responseText);
+        }
+
+        return base.ExtractContentAsync(request, result);
+    }
+
+    protected override ChatUsage? ReadReportedUsage(SubscriptionCliProcessResult result)
+        => TryParseJsonOutput(result.StandardOutput, out _, out var usage) ? usage : null;
+
+    internal static string? TryReadJsonError(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output)) return null;
+        var firstBrace = output.IndexOf('{');
+        var lastBrace = output.LastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) return null;
+
+        try
+        {
+            using var document = JsonDocument.Parse(output.Substring(firstBrace, lastBrace - firstBrace + 1));
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+
+            var errorText = ReadErrorElement(root);
+            var stopReason = ReadJsonString(root, "stopReason") ?? ReadJsonString(root, "stop_reason");
+            if (!string.IsNullOrWhiteSpace(stopReason))
+            {
+                if (stopReason.Equals("refusal", StringComparison.OrdinalIgnoreCase))
+                    return errorText ?? "Grok Build CLI declined the request (refusal).";
+                if (stopReason.Equals("cancelled", StringComparison.OrdinalIgnoreCase)
+                    || stopReason.Equals("canceled", StringComparison.OrdinalIgnoreCase))
+                    return errorText ?? "Grok Build CLI cancelled the request.";
+                if (stopReason.Equals("error", StringComparison.OrdinalIgnoreCase))
+                    return errorText ?? "Grok Build CLI returned an error.";
+            }
+
+            return !string.IsNullOrWhiteSpace(errorText) ? errorText : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadErrorElement(JsonElement root)
+    {
+        if (!root.TryGetProperty("error", out var err)) return null;
+        if (err.ValueKind == JsonValueKind.String)
+        {
+            var s = err.GetString()?.Trim();
+            return string.IsNullOrWhiteSpace(s) ? null : s;
+        }
+        if (err.ValueKind == JsonValueKind.Object)
+        {
+            return ReadJsonString(err, "message")
+                ?? ReadJsonString(err, "detail")
+                ?? ReadJsonString(err, "error");
+        }
+        return null;
+    }
+
+    internal static bool TryParseJsonOutput(
+        string? output,
+        out string responseText,
+        out ChatUsage? usage)
+    {
+        responseText = string.Empty;
+        usage = null;
+        if (string.IsNullOrWhiteSpace(output)) return false;
+
+        var firstBrace = output.IndexOf('{');
+        var lastBrace = output.LastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) return false;
+
+        var candidate = output.Substring(firstBrace, lastBrace - firstBrace + 1);
+        try
+        {
+            using var document = JsonDocument.Parse(candidate);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (ReadErrorElement(root) is not null) return false;
+            var stopReason = ReadJsonString(root, "stopReason") ?? ReadJsonString(root, "stop_reason");
+            if (!string.IsNullOrWhiteSpace(stopReason)
+                && (stopReason.Equals("refusal", StringComparison.OrdinalIgnoreCase)
+                    || stopReason.Equals("error", StringComparison.OrdinalIgnoreCase)
+                    || stopReason.Equals("cancelled", StringComparison.OrdinalIgnoreCase)
+                    || stopReason.Equals("canceled", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            string? extracted = null;
+            foreach (var key in new[] { "text", "response", "output", "content" })
+            {
+                if (root.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String)
+                {
+                    extracted = el.GetString();
+                    break;
+                }
+            }
+
+            if (extracted is null) return false;
+            responseText = extracted.Trim();
+            usage = TryReadUsage(root);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    internal static ChatUsage? TryReadUsage(JsonElement root)
+    {
+        var usageElement = root.TryGetProperty("usage", out var nested) && nested.ValueKind == JsonValueKind.Object
+            ? nested
+            : root;
+
+        var input = ReadNonNegativeInt(usageElement, "input_tokens")
+                    ?? ReadNonNegativeInt(usageElement, "inputTokens")
+                    ?? ReadNonNegativeInt(usageElement, "prompt_tokens");
+        var output = ReadNonNegativeInt(usageElement, "output_tokens")
+                     ?? ReadNonNegativeInt(usageElement, "outputTokens")
+                     ?? ReadNonNegativeInt(usageElement, "completion_tokens");
+        if (input is null || output is null) return null;
+
+        var cached = ReadNonNegativeInt(usageElement, "cache_read_input_tokens")
+                     ?? ReadNonNegativeInt(usageElement, "cached_input_tokens")
+                     ?? ReadNonNegativeInt(usageElement, "cachedInputTokens")
+                     ?? 0;
+        return new ChatUsage(input.Value, output.Value) { CachedInputTokens = cached };
+    }
+
+    private static int? ReadNonNegativeInt(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out var el) && el.TryGetInt32(out var value) && value >= 0 ? value : null;
+
+    /// <summary>
+    /// Parses <c>grok models</c> stdout (supporting JSON array/object or line-oriented
+    /// model listings) into a prefixed <see cref="LlmModelCatalog"/>.
+    /// </summary>
+    internal static LlmModelCatalog ParseModelCatalog(
+        string? standardOutput,
+        string modelPrefix,
+        out IReadOnlyList<string> slugs)
+    {
+        var parsedSlugs = new List<string>();
+        var models = new List<string>();
+        var details = new List<LlmCatalogModel>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddSlug(string? rawSlug, int? contextTokens = null)
+        {
+            var slug = rawSlug?.Trim();
+            if (string.IsNullOrWhiteSpace(slug) || !IsPlausibleGrokModelSlug(slug) || !seen.Add(slug)) return;
+            parsedSlugs.Add(slug);
+            var id = $"{modelPrefix}:{slug}";
+            models.Add(id);
+            details.Add(new LlmCatalogModel(
+                Id: id,
+                ContextTokens: contextTokens,
+                SupportsTools: true,
+                InputPricePerMillionUsd: null,
+                OutputPricePerMillionUsd: null,
+                EndpointModerated: null));
+        }
+
+        if (!string.IsNullOrWhiteSpace(standardOutput))
+        {
+            var trimmed = standardOutput.Trim();
+            var parsedJson = false;
+            var jsonStart = trimmed.IndexOfAny(['[', '{']);
+            if (jsonStart >= 0)
+            {
+                var openChar = trimmed[jsonStart];
+                var closeChar = openChar == '[' ? ']' : '}';
+                var jsonEnd = trimmed.LastIndexOf(closeChar);
+                if (jsonEnd > jsonStart)
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(trimmed.Substring(jsonStart, jsonEnd - jsonStart + 1));
+                        var items = doc.RootElement.ValueKind == JsonValueKind.Array
+                            ? doc.RootElement
+                            : doc.RootElement.TryGetProperty("models", out var m) && m.ValueKind == JsonValueKind.Array ? m
+                            : doc.RootElement.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Array ? d
+                            : default;
+                        if (items.ValueKind == JsonValueKind.Array)
+                        {
+                            parsedJson = true;
+                            foreach (var item in items.EnumerateArray())
+                            {
+                                if (item.ValueKind == JsonValueKind.String)
+                                {
+                                    AddSlug(item.GetString());
+                                }
+                                else if (item.ValueKind == JsonValueKind.Object)
+                                {
+                                    var slug = ReadJsonString(item, "id")
+                                        ?? ReadJsonString(item, "model")
+                                        ?? ReadJsonString(item, "modelId")
+                                        ?? ReadJsonString(item, "name");
+                                    var ctx = ReadNonNegativeInt(item, "context_window")
+                                        ?? ReadNonNegativeInt(item, "contextWindow");
+                                    AddSlug(slug, ctx is > 0 ? ctx : null);
+                                }
+                            }
+                        }
+                    }
+                    catch (JsonException) { }
+                }
+            }
+
+            if (!parsedJson)
+            {
+                foreach (var rawLine in standardOutput.Split('\n'))
+                {
+                    var line = rawLine.Trim();
+                    if (line.Length == 0) continue;
+                    // Strip leading bullets or active markers like "* grok-4.7  (default)".
+                    line = line.TrimStart('*', '-', '•', '>', ' ');
+                    if (line.Length == 0) continue;
+                    var end = line.IndexOfAny(['\t', ' ']);
+                    var token = end > 0 ? line[..end].Trim() : line;
+                    AddSlug(token);
+                }
+            }
+        }
+
+        slugs = parsedSlugs;
+        return new LlmModelCatalog(models, "Installed Grok Build CLI catalog")
+        {
+            Details = details,
+        };
+    }
+
+    private static string? ReadJsonString(JsonElement obj, string property)
+        => obj.TryGetProperty(property, out var el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()?.Trim()
+            : null;
+
+    private static bool IsPlausibleGrokModelSlug(string slug)
+    {
+        if (slug.Length < 4 || slug.Length > 128) return false;
+        if (!slug.Contains('-') && !slug.Contains('/')) return false;
+        if (slug.Contains("://", StringComparison.Ordinal) || slug.EndsWith(':')) return false;
+        if (!char.IsAsciiLetterLower(slug[0])) return false;
+        var hasDigit = false;
+        foreach (var c in slug)
+        {
+            if (char.IsAsciiDigit(c)) hasDigit = true;
+            if (!(char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '-' or '.' or '_' or '/')) return false;
+        }
+        return hasDigit || slug.StartsWith("grok-", StringComparison.Ordinal) || slug.StartsWith("xai/", StringComparison.Ordinal);
+    }
 }
 
 /// <summary>

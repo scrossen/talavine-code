@@ -22,7 +22,9 @@ public sealed class SwarmCodeUpdates : IDisposable
     public bool Busy { get; private set; }
     public string? Message { get; private set; }
     public string? AvailableVersion => _available?.Mac.Version;
-    public string CurrentVersion { get; } =
+    public string CurrentVersion { get; } = GetInstalledVersion();
+
+    internal static string GetInstalledVersion() =>
 #if MACOS
         NSBundle.MainBundle.ObjectForInfoDictionary("CFBundleShortVersionString")?.ToString() ?? "1.0.0";
 #elif WINDOWS

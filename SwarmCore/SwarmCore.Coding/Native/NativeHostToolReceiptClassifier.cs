@@ -29,9 +29,9 @@ public sealed class NativeHostToolReceiptClassifier(ICapabilityCatalog? catalog)
             bridgeName = toolName;
             arguments = supplied;
         }
-        else if (name.StartsWith(NativeToolSideEffects.ClaudeBridgePrefix, StringComparison.Ordinal))
+        else if (NativeToolSideEffects.TryStripHostBridgePrefix(name, out var strippedBridgeName))
         {
-            bridgeName = name[NativeToolSideEffects.ClaudeBridgePrefix.Length..];
+            bridgeName = strippedBridgeName;
             arguments = input;
         }
         else return null;
@@ -57,7 +57,7 @@ public sealed class NativeHostToolReceiptClassifier(ICapabilityCatalog? catalog)
     {
         if (evt is ToolCallStarted start)
         {
-            var ownBridge = start.ToolName.StartsWith(NativeToolSideEffects.ClaudeBridgePrefix, StringComparison.Ordinal)
+            var ownBridge = NativeToolSideEffects.TryStripHostBridgePrefix(start.ToolName, out _)
                 || start.ToolName == CodexNativeLaneRunner.McpToolName
                     && start.Input["server"] is JsonValue server && server.TryGetValue<string>(out var serverName)
                     && serverName == McpServerLaunch.DefaultServerName;

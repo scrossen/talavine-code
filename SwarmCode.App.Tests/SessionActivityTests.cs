@@ -199,4 +199,193 @@ public sealed class SessionActivityTests : BunitContext
         var queued = SessionActivityView.Create(true, "Running", null, [], localStatus: "Waiting for the local model slot", phase: "working");
         Assert.Equal("Waiting for the local model slot", queued.Action);
     }
+
+    [Fact]
+    public void Live_progress_card_renders_steps_telemetry_and_clickable_files_and_collapses_interactively()
+    {
+        var plan = new ConversationPlan(
+        [
+            new("Audit MCP surfaces against Talavine features", PlanItemStatus.Completed),
+            new("Fix MCP startup DI and loopback test bugs", PlanItemStatus.Completed),
+            new("Add Today, Signals, and Memory tools", PlanItemStatus.InProgress),
+            new("Update MCP docs and run full test verification", PlanItemStatus.Pending),
+        ], At.UtcDateTime);
+        var files = new SwarmCore.Coding.Files.LiveFileChange[]
+        {
+            new("Talavine.McpServer/CalendarTools.cs", SwarmCore.Coding.Files.LiveFileChangeKind.Created, At.UtcDateTime),
+            new("Talavine.McpServer/MeetingTools.cs", SwarmCore.Coding.Files.LiveFileChangeKind.Created, At.UtcDateTime),
+            new("Talavine.McpServer/MatterTools.cs", SwarmCore.Coding.Files.LiveFileChangeKind.Updated, At.UtcDateTime),
+        };
+        var activity = SessionActivityView.Create(true, "Running", null, [], phase: "working", plan: plan, jobStartedUtc: At.UtcDateTime, focus: "Adding briefing tools");
+        Assert.Equal("Adding briefing tools", activity.Action);
+
+        string? openedFile = null;
+        var openedChanges = false;
+        var view = Render<SessionActivity>(p => p
+            .Add(c => c.Activity, activity)
+            .Add(c => c.Plan, plan)
+            .Add(c => c.LiveFiles, files)
+            .Add(c => c.CompletedTools, 222)
+            .Add(c => c.ModelName, "gemini-4-neon-high")
+            .Add(c => c.ReportedCostUsd, 0m)
+            .Add(c => c.Elapsed, TimeSpan.FromMinutes(15))
+            .Add(c => c.OnOpenFile, Microsoft.AspNetCore.Components.EventCallback.Factory.Create<string>(this, path => openedFile = path))
+            .Add(c => c.OnOpenChanges, Microsoft.AspNetCore.Components.EventCallback.Factory.Create(this, () => openedChanges = true)));
+
+        var telemetry = view.Find(".sess-current__telemetry").TextContent;
+        Assert.Contains("2 of 4 steps done", telemetry);
+        Assert.Contains("Step 222", telemetry);
+        Assert.Contains("gemini-4-neon-high", telemetry);
+        Assert.Contains("$0.00", telemetry);
+        Assert.Contains("15m 0s", telemetry);
+
+        var renderedSteps = view.FindAll(".sess-current__step");
+        Assert.Equal(4, renderedSteps.Count);
+        Assert.Contains("done", renderedSteps[0].TextContent);
+        Assert.Contains("in progress", renderedSteps[2].TextContent);
+        Assert.Contains("pending", renderedSteps[3].TextContent);
+
+        Assert.Contains("New (2):", view.Markup);
+        Assert.Contains("Updated (1):", view.Markup);
+
+        view.FindAll("button.sess-current__file").Single(b => b.TextContent == "CalendarTools.cs").Click();
+        Assert.Equal("Talavine.McpServer/CalendarTools.cs", openedFile);
+
+        view.Find("button.sess-current__link-btn").Click();
+        Assert.True(openedChanges);
+
+        // Collapsing steps hides the checklist interactively and clicking again restores it.
+        view.Find("button.sess-current__toggle").Click();
+        Assert.Empty(view.FindAll(".sess-current__step"));
+        view.Find("button.sess-current__toggle").Click();
+        Assert.Equal(4, view.FindAll(".sess-current__step").Count);
+    }
+
+    [Fact]
+    public void Session_header_explains_temporary_chat_in_menu_and_shows_badge_only_when_active()
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        var toggled = false;
+        var projectOpened = false;
+        var view = Render<SessionHeader>(p => p
+            .Add(c => c.Title, "New session")
+            .Add(c => c.RepositoryName, "SwarmMarshal")
+            .Add(c => c.Lane, "gemini-cli")
+            .Add(c => c.ShowTemporaryControl, true)
+            .Add(c => c.Temporary, false)
+            .Add(c => c.CanShowProjectCommands, true)
+            .Add(c => c.OnOpenProjectCommands, () => { projectOpened = true; })
+            .Add(c => c.OnToggleTemporary, (Microsoft.AspNetCore.Components.ChangeEventArgs _) => { toggled = true; }));
+
+        Assert.Empty(view.FindAll(".sess-chip--warn"));
+        Assert.Contains("Temporary chat", view.Find(".sess-menu__list").TextContent);
+        Assert.Contains("Memory off", view.Find(".sess-menu__list").TextContent);
+
+        view.Find(".sess-menu__list input[type=checkbox]").Change(true);
+        Assert.True(toggled);
+
+        view.FindAll(".sess-menu__item").Single(b => b.TextContent.Trim() == "Build / Run / Test").Click();
+        Assert.True(projectOpened);
+
+        view.Render(p => p.Add(c => c.Temporary, true));
+        Assert.Contains("Temporary · memory off", view.Find(".sess-chip--warn").TextContent);
+    }
+
+    [Fact]
+    public void Inline_activity_card_stays_expanded_while_busy_compacts_when_finished_and_reexpands_on_click()
+    {
+        var plan = new ConversationPlan(
+        [
+            new("Review UI", PlanItemStatus.Completed),
+            new("Verify build", PlanItemStatus.InProgress),
+        ], At.UtcDateTime);
+        var files = new SwarmCore.Coding.Files.LiveFileChange[]
+        {
+            new("SwarmCode.App/Components/Pages/Session.razor", SwarmCore.Coding.Files.LiveFileChangeKind.Updated, At.UtcDateTime),
+        };
+        var busy = SessionActivityView.Create(true, "Running", null, [], phase: "working", plan: plan, jobStartedUtc: At.UtcDateTime);
+        var done = SessionActivityView.Create(false, "Completed", null, [], plan: plan, jobStartedUtc: At.UtcDateTime);
+
+        var view = Render<SessionActivity>(p => p
+            .Add(c => c.Inline, true)
+            .Add(c => c.ShowUpdatePreview, false)
+            .Add(c => c.Activity, busy)
+            .Add(c => c.Plan, plan)
+            .Add(c => c.LiveFiles, files));
+
+        Assert.Contains("sess-current--inline", view.Find("section").ClassList);
+        Assert.Equal(2, view.FindAll(".sess-current__step").Count);
+        Assert.Contains("Hide details", view.Find("button.sess-current__collapse").TextContent);
+
+        // When the turn finishes, the inline card compacts automatically into a tidy summary line.
+        view.Render(p => p.Add(c => c.Activity, done));
+        Assert.Contains("sess-current--collapsed", view.Find("section").ClassList);
+        Assert.Empty(view.FindAll(".sess-current__step"));
+        Assert.Contains("1 file changed", view.Find(".sess-current__telemetry").TextContent);
+        Assert.Empty(view.FindAll(".sess-current__update"));
+
+        // Clicking Show details expands the steps and changed files back on demand.
+        view.Find("button.sess-current__collapse").Click();
+        Assert.Equal(2, view.FindAll(".sess-current__step").Count);
+        Assert.Single(view.FindAll("button.sess-current__file"));
+    }
+
+    [Fact]
+    public void Independent_review_phase_shows_reviewing_state_instead_of_generic_local_model_working()
+    {
+        var plan = new ConversationPlan(
+        [
+            new("Add splitter logic", PlanItemStatus.Completed),
+            new("Wire layout", PlanItemStatus.Completed),
+            new("Verify tests", PlanItemStatus.Completed),
+        ], At.UtcDateTime);
+
+        var reviewing = SessionActivityView.Create(
+            running: true,
+            jobState: "Running",
+            goal: null,
+            entries: [],
+            localStatus: "Using local model",
+            phase: "Reviewing with Ollama/Qwen3.8-27B",
+            useGoalState: false,
+            plan: plan,
+            jobStartedUtc: At.UtcDateTime);
+
+        Assert.Equal("Reviewing", reviewing.State);
+        Assert.True(reviewing.Busy);
+        Assert.Equal("with Ollama/Qwen3.8-27B", reviewing.Action);
+
+        var view = Render<SessionActivity>(p => p
+            .Add(c => c.Activity, reviewing)
+            .Add(c => c.Plan, plan)
+            .Add(c => c.ModelName, "Ollama/Qwen3.8-27B"));
+        Assert.Contains("3 of 3 work steps done", view.Find(".sess-current__telemetry").TextContent);
+        Assert.Contains("Ollama/Qwen3.8-27B", view.Find(".sess-current__telemetry").TextContent);
+
+        var activeTool = new ToolCallEntry { ToolCallId = "diff", ToolName = "git.diff", AtUtc = At.AddSeconds(5).UtcDateTime };
+        var reviewingDiff = SessionActivityView.Create(
+            running: true,
+            jobState: "Running",
+            goal: null,
+            entries: [activeTool],
+            localStatus: "Using local model",
+            phase: "Reviewing with Ollama/Qwen3.8-27B",
+            useGoalState: false,
+            plan: plan,
+            jobStartedUtc: At.UtcDateTime);
+        Assert.Equal("Reviewing", reviewingDiff.State);
+        Assert.Equal("Inspecting git diff · with Ollama/Qwen3.8-27B", reviewingDiff.Action);
+
+        var waitingSlot = SessionActivityView.Create(
+            running: true,
+            jobState: "Running",
+            goal: null,
+            entries: [],
+            localStatus: "Waiting for the local model slot",
+            phase: "Reviewing with Ollama/Qwen3.8-27B",
+            useGoalState: false,
+            plan: plan,
+            jobStartedUtc: At.UtcDateTime);
+        Assert.Equal("with Ollama/Qwen3.8-27B (Waiting for the local model slot)", waitingSlot.Action);
+    }
 }

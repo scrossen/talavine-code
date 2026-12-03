@@ -172,6 +172,8 @@ public static class ServiceCollectionExtensions
 
         // Register the provider registry as singleton (providers don't change)
         services.AddSingleton<ILlmProviderRegistry, LlmProviderRegistry>();
+        services.TryAddSingleton<IProviderReadinessStore, InMemoryProviderReadinessStore>();
+        services.TryAddSingleton<IModelScoutRoutingSnapshotStore, InMemoryModelScoutRoutingSnapshotStore>();
         services.TryAddSingleton(_ => LlmProviderDiscoveryCoordinator.Shared);
         services.TryAddSingleton<LlmModelValidationCoordinator>();
         services.AddSingleton<LlmRoutingBenchmarkService>();
@@ -265,7 +267,10 @@ public static class ServiceCollectionExtensions
             sp.GetRequiredService<ILlmRoutingAuditStore>(),
             sp.GetService<IRoutingPolicyStore>(),
             sp.GetService<ILogger<CandidateSourceModelScout>>(),
-            sp.GetService<ISubscriptionQuotaTracker>()));
+            sp.GetService<ISubscriptionQuotaTracker>(),
+            sp.GetService<ILlmRouteLoadTracker>(),
+            snapshotStore: sp.GetService<IModelScoutRoutingSnapshotStore>(),
+            readinessStore: sp.GetService<IProviderReadinessStore>()));
         return services;
     }
 
@@ -396,14 +401,17 @@ public static class ServiceCollectionExtensions
             services.Configure<SubscriptionCliProviderOptions>(_ => { });
         }
 
+        services.TryAddSingleton<IProviderReadinessStore, InMemoryProviderReadinessStore>();
         services.TryAddSingleton<ISubscriptionCliProcessRunner, DefaultSubscriptionCliProcessRunner>();
         services.TryAddSingleton<ISubscriptionCliSetupService, SubscriptionCliSetupService>();
         services.AddSingleton<ClaudeCodeLlmProvider>();
         services.AddSingleton<CodexCliLlmProvider>();
         services.AddSingleton<GeminiCliLlmProvider>();
+        services.AddSingleton<GrokCliLlmProvider>();
         services.AddSingleton<ILlmProvider>(sp => sp.GetRequiredService<ClaudeCodeLlmProvider>());
         services.AddSingleton<ILlmProvider>(sp => sp.GetRequiredService<CodexCliLlmProvider>());
         services.AddSingleton<ILlmProvider>(sp => sp.GetRequiredService<GeminiCliLlmProvider>());
+        services.AddSingleton<ILlmProvider>(sp => sp.GetRequiredService<GrokCliLlmProvider>());
         return services;
     }
 

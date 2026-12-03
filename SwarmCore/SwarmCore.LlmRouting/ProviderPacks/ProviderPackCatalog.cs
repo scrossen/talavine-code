@@ -492,6 +492,11 @@ public static class ProviderPackCatalog
             RequireExclusiveKind(pack, subscriptionCli: true);
             ValidateGeminiCli(pack);
         }
+        else if (pack.ProviderName.Equals(SubscriptionCliProviders.GrokCli, StringComparison.OrdinalIgnoreCase))
+        {
+            RequireExclusiveKind(pack, subscriptionCli: true);
+            ValidateGrokCli(pack);
+        }
         else if (pack.ProviderName.Equals("OpenRouter", StringComparison.OrdinalIgnoreCase))
         {
             RequireExclusiveKind(pack, openRouter: true);
@@ -773,7 +778,19 @@ public static class ProviderPackCatalog
         var cli = pack.SubscriptionCli
                   ?? throw new InvalidDataException("Gemini CLI pack is missing subscriptionCli settings.");
         ValidateSubscriptionCliCommon(pack, cli);
-        if (cli.AutomaticRoutingEnabled
+        string[] expectedArguments =
+        [
+            "--skip-trust",
+            "--approval-mode",
+            "plan",
+            "--policy",
+            "{policyPath}",
+            "--output-format",
+            "json",
+            "--prompt",
+            "",
+        ];
+        if (!cli.AutomaticRoutingEnabled
             || cli.Command != "gemini"
             || cli.NpmPackage != "@google/gemini-cli"
             || !cli.EnvironmentVariables.SequenceEqual(
@@ -785,10 +802,58 @@ public static class ProviderPackCatalog
             || cli.RecognizedStatusMarkers.Count != 0
             || !cli.HelpArguments.SequenceEqual(["--help"], StringComparer.Ordinal)
             || cli.ModelConfigPaths.Count != 0
-            || !cli.InferenceArguments.SequenceEqual(["--skip-trust", "--prompt", "{prompt}"])
-            || cli.ModelArgument != "--model")
+            || !cli.InferenceArguments.SequenceEqual(expectedArguments, StringComparer.Ordinal)
+            || cli.ModelArgument != "--model"
+            || cli.RelativeCapacityWeights.Count != 3
+            || !HasRelativeCapacityWeight(cli, "gemini-cli:flash", 1m)
+            || !HasRelativeCapacityWeight(cli, "gemini-cli:default", 3m)
+            || !HasRelativeCapacityWeight(cli, "gemini-cli:pro", 10m))
         {
-            throw new InvalidDataException("Gemini CLI pack does not preserve its prompt-mode contract.");
+            throw new InvalidDataException("Gemini CLI pack does not preserve its contained prompt-mode contract.");
+        }
+    }
+
+    private static void ValidateGrokCli(ProviderPackDocument pack)
+    {
+        if (!pack.ExecutionDialect.Equals("grok-cli-headless-v1", StringComparison.Ordinal))
+            throw new InvalidDataException("Grok Build CLI pack has an unsupported execution dialect.");
+        var cli = pack.SubscriptionCli
+                  ?? throw new InvalidDataException("Grok Build CLI pack is missing subscriptionCli settings.");
+        ValidateSubscriptionCliCommon(pack, cli);
+        string[] expectedArguments =
+        [
+            "--deny",
+            "*",
+            "--disable-web-search",
+            "--no-memory",
+            "--no-subagents",
+            "--max-turns",
+            "1",
+            "--output-format",
+            "json",
+            "--prompt-file",
+            "{promptPath}",
+        ];
+        if (cli.AutomaticRoutingEnabled
+            || cli.Command != "grok"
+            || cli.NpmPackage != "@xai-official/grok"
+            || !cli.EnvironmentVariables.SequenceEqual(
+                ["SWARMCORE_GROK_CLI", "TALAVINE_GROK_CLI", "GROK_CLI"],
+                StringComparer.Ordinal)
+            || !cli.LoginArguments.SequenceEqual(["login", "--oauth"], StringComparer.Ordinal)
+            || cli.LoginStatusArguments.Count != 0
+            || cli.AuthenticatedStatusMarkers.Count != 0
+            || cli.RecognizedStatusMarkers.Count != 0
+            || !cli.HelpArguments.SequenceEqual(["--help"], StringComparer.Ordinal)
+            || !cli.ModelConfigPaths.SequenceEqual([".grok/config.toml"], StringComparer.Ordinal)
+            || !cli.InferenceArguments.SequenceEqual(expectedArguments, StringComparer.Ordinal)
+            || cli.ModelArgument != "--model"
+            || cli.RelativeCapacityWeights.Count != 3
+            || !HasRelativeCapacityWeight(cli, "grok-cli:grok-code-fast-1", 1m)
+            || !HasRelativeCapacityWeight(cli, "grok-cli:default", 3m)
+            || !HasRelativeCapacityWeight(cli, "grok-cli:grok-4.7", 10m))
+        {
+            throw new InvalidDataException("Grok Build CLI pack does not preserve its contained headless contract.");
         }
     }
 

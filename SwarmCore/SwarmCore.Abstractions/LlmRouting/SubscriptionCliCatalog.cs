@@ -16,10 +16,12 @@ public static class SubscriptionCliCatalog
     public const string ClaudeCodeProvider = "ClaudeCode";
     public const string CodexCliProvider = "CodexCli";
     public const string GeminiCliProvider = "GeminiCli";
+    public const string GrokCliProvider = "GrokCli";
 
     public const string ClaudeCodeModelPrefix = "claude-code";
     public const string CodexCliModelPrefix = "codex-cli";
     public const string GeminiCliModelPrefix = "gemini-cli";
+    public const string GrokCliModelPrefix = "grok-cli";
 
     /// <summary>
     /// True for subscription-CLI model ids: a family prefix with a variant tag
@@ -43,16 +45,18 @@ public static class SubscriptionCliCatalog
         return MatchesFamily(key, ClaudeCodeModelPrefix) ? ClaudeCodeProvider
             : MatchesFamily(key, CodexCliModelPrefix) ? CodexCliProvider
             : MatchesFamily(key, GeminiCliModelPrefix) ? GeminiCliProvider
+            : MatchesFamily(key, GrokCliModelPrefix) ? GrokCliProvider
             : null;
     }
 
     public static bool IsSubscriptionCliProvider(string providerName) =>
         providerName.Equals(ClaudeCodeProvider, StringComparison.OrdinalIgnoreCase)
         || providerName.Equals(CodexCliProvider, StringComparison.OrdinalIgnoreCase)
-        || providerName.Equals(GeminiCliProvider, StringComparison.OrdinalIgnoreCase);
+        || providerName.Equals(GeminiCliProvider, StringComparison.OrdinalIgnoreCase)
+        || providerName.Equals(GrokCliProvider, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The product the user signs in to ("Claude" / "ChatGPT" / "Gemini"), the
+    /// The product the user signs in to ("Claude" / "ChatGPT" / "Gemini" / "Grok"), the
     /// raw provider key for everything else. Never a plan tier: the same CLI
     /// serves Pro, Max, Team and Enterprise plans.
     /// </summary>
@@ -60,6 +64,7 @@ public static class SubscriptionCliCatalog
         providerName.Equals(ClaudeCodeProvider, StringComparison.OrdinalIgnoreCase) ? "Claude"
         : providerName.Equals(CodexCliProvider, StringComparison.OrdinalIgnoreCase) ? "ChatGPT"
         : providerName.Equals(GeminiCliProvider, StringComparison.OrdinalIgnoreCase) ? "Gemini"
+        : providerName.Equals(GrokCliProvider, StringComparison.OrdinalIgnoreCase) ? "Grok"
         : providerName;
 
     private static bool MatchesFamily(string key, string familyPrefix) =>

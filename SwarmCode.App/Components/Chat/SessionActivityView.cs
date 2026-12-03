@@ -18,7 +18,7 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
 
     public static SessionActivityView Create(bool running, string jobState, ContinualObjectiveSnapshot? goal,
         IReadOnlyList<TranscriptEntry> entries, string? localStatus = null, string? phase = null, bool useGoalState = true,
-        ConversationPlan? plan = null, DateTime? jobStartedUtc = null)
+        ConversationPlan? plan = null, DateTime? jobStartedUtc = null, string? focus = null)
     {
         if (!useGoalState) goal = null;
         var state = goal?.Status switch
@@ -35,7 +35,9 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
             ContinualObjectiveStatus.InProgress => running ? "Working" : "Not running",
             _ => running ? "Working" : jobState switch { "Failed" or "Interrupted" or "Incomplete" => "Needs attention", "Completed" => "Answer ready", _ => "Ready" },
         };
-        var busy = running && state is "Working" or "Checking results";
+        if (running && state == "Working" && AssistanceState(phase) is { } assistanceState)
+            state = assistanceState;
+        var busy = running && state is "Working" or "Checking results" or "Reviewing" or "Getting opinions" or "Addressing review";
         // Accepted continuations can arrive while a tool batch is still running. They do not start another job.
         var lastUser = entries.Select((entry, index) => (entry, index)).LastOrDefault(x => x.entry is UserEntry { IsContinuation: false }).index;
         var currentEntries = entries.Skip(lastUser).Where(e => jobStartedUtc is null || e.AtUtc >= jobStartedUtc.Value).ToArray();
@@ -51,10 +53,17 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
         var planIsCurrent = currentPlan is not null && (jobStartedUtc is null || plan!.UpdatedUtc >= jobStartedUtc.Value);
         var runtimePhase = UsefulPhase(localStatus, state);
         var runPhase = UsefulPhase(phase, state);
-        var planSuppliesAction = busy && tool is null && runtimePhase is null && !liveCommentary && runPhase is null && planIsCurrent;
+        var liveFocus = UsefulPhase(focus, state);
+        var toolAction = tool is not null ? ActionLabel(tool.ToolName) : null;
+        var hasSpecificTool = toolAction is not null && !string.Equals(toolAction, GenericToolAction, StringComparison.Ordinal);
+        var isAssistanceStage = busy && state is "Reviewing" or "Getting opinions" or "Addressing review";
+        var assistanceDetail = isAssistanceStage ? TrimAssistancePrefix(runPhase, state) : null;
+        var runtimeWait = runtimePhase is not null && runtimePhase.StartsWith("Waiting", StringComparison.OrdinalIgnoreCase) ? runtimePhase : null;
+        var planSuppliesAction = busy && !isAssistanceStage && tool is null && runtimePhase is null && liveFocus is null && !liveCommentary && runPhase is null && planIsCurrent;
         var action = recovering ? "Finding where the job stopped so it can continue without duplicating work."
-            : busy ? tool is not null ? ActionLabel(tool.ToolName)
-            : runtimePhase ?? (liveCommentary ? "Receiving agent commentary" : null)
+            : isAssistanceStage ? BuildAssistanceAction(assistanceDetail, hasSpecificTool ? toolAction : null, runtimeWait, runtimePhase)
+            : busy ? hasSpecificTool ? toolAction!
+            : liveFocus ?? toolAction ?? runtimePhase ?? (liveCommentary ? "Receiving agent commentary" : null)
                 ?? runPhase ?? (planIsCurrent ? $"Recorded plan · {plan!.CompletedCount}/{plan.Total} marked done: {Brief(currentPlan!.Content)}" : "No current action reported yet.")
             : state switch
             {
@@ -90,6 +99,8 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
 
     private static DateTimeOffset Utc(DateTime value) => new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
 
+    private const string GenericToolAction = "Working on the next step";
+
     private static string ActionLabel(string tool) => tool switch
     {
         "goal_marketing.research" => "Finding suitable businesses",
@@ -100,10 +111,50 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
         "goal_marketing.read" or "goal_prompt.read" => "Reviewing the goal and saved work",
         "goal_reports.list" or "goal_results.list" => "Reviewing earlier results",
         "fs.read_file" or "fs.read_json" => "Reading a saved file",
+        "fs.search" or "fs.grep" or "fs.glob" or "fs.list" => "Searching files",
+        "git.status" => "Checking git status",
+        "git.diff" => "Inspecting git diff",
+        "git.log" => "Checking git history",
         "browser.open" => "Opening the website",
         "desktop.inspect" => "Checking the open window",
-        _ => "Working on the next step",
+        _ => GenericToolAction,
     };
+
+    private static string? AssistanceState(string? phase)
+    {
+        var text = phase?.Trim();
+        if (string.IsNullOrEmpty(text)) return null;
+        if (text.StartsWith("Reviewing", StringComparison.OrdinalIgnoreCase)) return "Reviewing";
+        if (text.StartsWith("Getting opinion", StringComparison.OrdinalIgnoreCase)
+            || text.StartsWith("Selecting review", StringComparison.OrdinalIgnoreCase)) return "Getting opinions";
+        if (text.StartsWith("Addressing review", StringComparison.OrdinalIgnoreCase)) return "Addressing review";
+        return null;
+    }
+
+    private static string? TrimAssistancePrefix(string? runPhase, string state)
+    {
+        if (string.IsNullOrWhiteSpace(runPhase)) return null;
+        if (state == "Reviewing" && runPhase.StartsWith("Reviewing ", StringComparison.OrdinalIgnoreCase))
+            return runPhase["Reviewing ".Length..].Trim();
+        if (state == "Getting opinions" && runPhase.StartsWith("Getting opinion ", StringComparison.OrdinalIgnoreCase))
+            return runPhase["Getting opinion ".Length..].Trim();
+        if (state == "Addressing review" && runPhase.Equals("Addressing review findings", StringComparison.OrdinalIgnoreCase))
+            return "Applying findings from the independent review";
+        return runPhase;
+    }
+
+    private static string BuildAssistanceAction(string? detail, string? specificTool, string? runtimeWait, string? runtimePhase)
+    {
+        var primary = (specificTool, detail) switch
+        {
+            ({ Length: > 0 } t, { Length: > 0 } d) => $"{t} · {d}",
+            ({ Length: > 0 } t, _) => t,
+            (_, { Length: > 0 } d) => d,
+            _ => runtimePhase ?? GenericToolAction,
+        };
+        return runtimeWait is not null && !primary.Contains(runtimeWait, StringComparison.OrdinalIgnoreCase)
+            ? $"{primary} ({runtimeWait})" : primary;
+    }
 
     private static string? UsefulPhase(string? value, string state)
     {

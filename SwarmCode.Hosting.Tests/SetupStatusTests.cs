@@ -22,6 +22,9 @@ public sealed class SetupStatusTests : TempDirTest
         var cli = await SetupStatus.ReadAsync(Paths, new UserSettingsFile(Paths), _ => Task.FromResult(false), p => p == SubscriptionCliCatalog.CodexCliProvider);
         Assert.True(cli.HasStartingConfiguration); Assert.Equal(["Codex"], cli.Clis);
 
+        var allClis = await SetupStatus.ReadAsync(Paths, new UserSettingsFile(Paths), _ => Task.FromResult(false), _ => true);
+        Assert.Equal(["Claude Code", "Codex", "Gemini CLI", "Grok Build CLI"], allClis.Clis);
+
         var key = await SetupStatus.ReadAsync(Paths, new UserSettingsFile(Paths), p => Task.FromResult(p == "OpenRouter"), _ => false);
         Assert.True(key.HasStartingConfiguration); Assert.Equal(["OpenRouter"], key.KeyProviders);
 

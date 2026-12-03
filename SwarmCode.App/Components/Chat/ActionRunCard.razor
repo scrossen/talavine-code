@@ -1,0 +1,128 @@
+@using SwarmCore.Coding.Actions
+
+@if (Run is not null)
+{
+    var r = Run;
+    var statusClass = r.Status switch
+    {
+        CodingActionRunStatus.Succeeded => "sc-action-run--ok",
+        CodingActionRunStatus.Failed => "sc-action-run--err",
+        CodingActionRunStatus.Canceled => "sc-action-run--warn",
+        CodingActionRunStatus.NeedsApproval or CodingActionRunStatus.NeedsInput => "sc-action-run--warn",
+        _ => "sc-action-run--running",
+    };
+
+    <section class="sc-action-run @statusClass" aria-label="Action run status">
+        <div class="sc-action-run__head">
+            <div class="sc-action-run__title-group">
+                @if (r.IsActive)
+                {
+                    <span class="sc-spinner" aria-hidden="true"></span>
+                }
+                <strong class="sc-action-run__name">@r.ActionName</strong>
+                <span class="sc-chip">@r.Scope.ToString()</span>
+                <span class="sc-chip @(r.LlmCalls == 0 ? "sc-chip--ok" : "sc-chip--accent")">
+                    @(r.LlmCalls == 0 ? "0 tokens" : $"{r.LlmCalls} AI {(r.LlmCalls == 1 ? "call" : "calls")}")
+                </span>
+                <span class="sc-action-run__state">
+                    @(r.IsActive ? (r.StepLabel ?? "Running…") : (r.Summary ?? r.Status.ToString()))
+                </span>
+            </div>
+            <div class="sc-action-run__controls">
+                @if (r.IsActive)
+                {
+                    <button type="button" class="sess-btn sess-btn--danger" @onclick="() => OnStop.InvokeAsync(r.RunId)">Stop</button>
+                }
+                @if (r.Status == CodingActionRunStatus.Failed)
+                {
+                    <button type="button" class="sess-btn sess-btn--accent-soft" @onclick="() => OnFixWithAgent.InvokeAsync(r)">Fix with Agent</button>
+                }
+                @if (!string.IsNullOrWhiteSpace(r.Output))
+                {
+                    <button type="button" class="sess-btn" @onclick="() => _showOutput = !_showOutput">@(_showOutput ? "Hide output" : "Output")</button>
+                }
+                @if (!r.IsActive)
+                {
+                    <button type="button" class="sess-btn" aria-label="Dismiss action result" title="Dismiss" @onclick="() => OnDismiss.InvokeAsync()">×</button>
+                }
+            </div>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(r.Error) && r.Status is CodingActionRunStatus.Failed or CodingActionRunStatus.NeedsApproval)
+        {
+            <p class="sc-action-run__error">@r.Error</p>
+        }
+
+        @if (r.Status == CodingActionRunStatus.NeedsApproval && !string.IsNullOrEmpty(r.ApprovalSha256))
+        {
+            <div class="sc-action-run__prompt">
+                <span class="sc-muted">This project action lives in the repository and has not been approved yet.</span>
+                <button type="button" class="sess-btn sess-btn--primary" @onclick="() => OnApproveAndRun.InvokeAsync(r)">Approve &amp; run</button>
+            </div>
+        }
+
+        @if (r.Status == CodingActionRunStatus.NeedsInput && r.MissingParameters is { Count: > 0 } missing)
+        {
+            <div class="sc-action-run__inputs">
+                @foreach (var param in missing)
+                {
+                    var key = param.Name;
+                    _paramValues.TryGetValue(key, out var currentVal);
+                    <label class="sc-action-run__field">
+                        <span>@param.Name @if (!string.IsNullOrWhiteSpace(param.Description)) { <small class="sc-muted">(@param.Description)</small> }</span>
+                        @if (param.Choices is { Count: > 0 } choices)
+                        {
+                            <select class="sc-select" value="@(currentVal ?? "")" @onchange="e => _paramValues[key] = e.Value?.ToString() ?? string.Empty">
+                                <option value="">Choose…</option>
+                                @foreach (var c in choices)
+                                {
+                                    <option value="@c">@c</option>
+                                }
+                            </select>
+                        }
+                        else
+                        {
+                            <input class="sc-input" value="@(currentVal ?? "")" placeholder="@(param.DefaultValue ?? param.Name)"
+                                   @oninput="e => _paramValues[key] = e.Value?.ToString() ?? string.Empty" />
+                        }
+                    </label>
+                }
+                <button type="button" class="sess-btn sess-btn--primary" @onclick="SubmitInputsAsync">Run</button>
+            </div>
+        }
+
+        @if (_showOutput && !string.IsNullOrWhiteSpace(r.Output))
+        {
+            <pre class="sc-action-run__output">@r.Output</pre>
+        }
+    </section>
+}
+
+@code {
+    [Parameter] public CodingActionRunProgress? Run { get; set; }
+    [Parameter] public EventCallback<string> OnStop { get; set; }
+    [Parameter] public EventCallback<CodingActionRunProgress> OnFixWithAgent { get; set; }
+    [Parameter] public EventCallback<CodingActionRunProgress> OnApproveAndRun { get; set; }
+    [Parameter] public EventCallback<(CodingActionRunProgress Run, Dictionary<string, string> Arguments)> OnSubmitInputs { get; set; }
+    [Parameter] public EventCallback OnDismiss { get; set; }
+
+    private bool _showOutput;
+    private string? _lastRunId;
+    private readonly Dictionary<string, string> _paramValues = new(StringComparer.OrdinalIgnoreCase);
+
+    protected override void OnParametersSet()
+    {
+        if (Run?.RunId != _lastRunId)
+        {
+            _lastRunId = Run?.RunId;
+            _paramValues.Clear();
+            _showOutput = Run?.Status == CodingActionRunStatus.Failed;
+        }
+    }
+
+    private Task SubmitInputsAsync()
+    {
+        if (Run is null) return Task.CompletedTask;
+        return OnSubmitInputs.InvokeAsync((Run, new Dictionary<string, string>(_paramValues, StringComparer.OrdinalIgnoreCase)));
+    }
+}

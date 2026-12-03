@@ -165,9 +165,14 @@ public sealed class CodingHooks(
 public sealed class HookedToolInvocationGuard(IToolInvocationGuard? inner, CodingHooks hooks) : IToolInvocationGuard
 {
     public IToolInvocationGuard? Inner => inner;
+    public bool InspectsReadOnlyCalls => inner?.InspectsReadOnlyCalls == true;
 
     public async Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct = default)
     {
+        if (request.ReadOnlyLoopCheckOnly)
+            return inner is { InspectsReadOnlyCalls: true }
+                ? await inner.InspectAsync(request, ct).ConfigureAwait(false)
+                : ToolGuardDecision.Allow();
         var decision = inner is null ? ToolGuardDecision.Allow() : await inner.InspectAsync(request, ct).ConfigureAwait(false);
         if (!decision.Allowed) return decision;
         var outcome = await hooks.PreToolUseAsync(request.ToolId, request.Input, request.ConversationId, ct).ConfigureAwait(false);

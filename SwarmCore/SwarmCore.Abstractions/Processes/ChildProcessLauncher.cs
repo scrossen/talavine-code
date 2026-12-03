@@ -125,6 +125,7 @@ internal sealed class DiagnosticsChildProcess : IChildProcess
 
     public static DiagnosticsChildProcess Start(ProcessStartInfo startInfo)
     {
+        PrepareStartInfo(startInfo, OperatingSystem.IsWindows());
         var process = new Process { StartInfo = startInfo };
         var wrapper = new DiagnosticsChildProcess(process);
         try
@@ -143,6 +144,17 @@ internal sealed class DiagnosticsChildProcess : IChildProcess
                 $"Process.Start returned false for {startInfo.FileName}.");
         }
         return wrapper;
+    }
+
+    internal static void PrepareStartInfo(ProcessStartInfo startInfo, bool isWindows)
+    {
+        // Direct child launches from a Windows GUI host (such as Talavine Code) allocate
+        // and flash a visible console window for console-subsystem executables unless
+        // CREATE_NO_WINDOW is set. Windows ignores CREATE_NO_WINDOW for GUI executables.
+        if (isWindows && !startInfo.UseShellExecute)
+        {
+            startInfo.CreateNoWindow = true;
+        }
     }
 
     public int Id => _process.Id;

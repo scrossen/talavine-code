@@ -77,6 +77,7 @@ public static class WindowsBatchLaunch
 
         startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec")
                              ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
+        startInfo.CreateNoWindow = true;
         startInfo.ArgumentList.Clear();
         startInfo.Environment[executableVariable] = batchFile;
         for (var index = 0; index < arguments.Count; index++) startInfo.Environment[variables[index + 1]] = arguments[index];

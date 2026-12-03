@@ -41,6 +41,7 @@ public sealed class SharedChromeProcessTests
                 launches++;
                 Assert.Equal("controlled-child-only", start.FileName);
                 Assert.False(start.UseShellExecute);
+                Assert.True(start.CreateNoWindow);
                 Assert.Contains("--user-data-dir=" + root.Path, start.ArgumentList);
                 Assert.Contains("--remote-debugging-port=0", start.ArgumentList);
                 Assert.Contains("--remote-debugging-address=127.0.0.1", start.ArgumentList);

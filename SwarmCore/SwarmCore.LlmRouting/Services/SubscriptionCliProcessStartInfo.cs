@@ -40,7 +40,7 @@ internal static class SubscriptionCliProcessStartInfo
         // the versioned runtime binary it points at before launch.
         fileName = CodexCliLaunchPath.Resolve(fileName) ?? fileName;
 
-        var startInfo = new ProcessStartInfo { UseShellExecute = false };
+        var startInfo = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = true };
         if (childEnvironmentSnapshot is null)
         {
             ConfigureBundledNodePath(startInfo, fileName);

@@ -32,7 +32,8 @@ internal static class WindowsSuspendedProcess
             Check(UpdateProcThreadAttribute(list, 0, 0x0002000D, jobList, (nuint)nint.Size, 0, 0)); // JOB_LIST
             // Null standard handles with STARTF_USESTDHANDLES select the attached console,
             // including when the host itself has redirected stdin/stdout (CLI and test hosts).
-            var startup = new StartupInfoEx { Size = Marshal.SizeOf<StartupInfoEx>(), Flags = 0x100, Attributes = list, StdInput = input, StdOutput = output, StdError = output };
+            // For non-ConPTY launches, also set STARTF_USESHOWWINDOW with SW_HIDE alongside CREATE_NO_WINDOW.
+            var startup = new StartupInfoEx { Size = Marshal.SizeOf<StartupInfoEx>(), Flags = console == 0 ? 0x101 : 0x100, Show = 0, Attributes = list, StdInput = input, StdOutput = output, StdError = output };
             var environment = string.Join('\0', start.Environment.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
                 .Where(p => p.Value is not null).Select(p => p.Key + "=" + p.Value)) + "\0\0";
             var arguments = start.ArgumentList.Count == 0 ? start.Arguments : string.Join(" ", start.ArgumentList.Select(QuoteArgument));

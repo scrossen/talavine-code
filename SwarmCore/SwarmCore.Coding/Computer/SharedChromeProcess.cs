@@ -59,9 +59,17 @@ internal static class SharedChromeProcess
             var executable = findExecutable();
             var activePortFile = Path.Combine(profile, "DevToolsActivePort");
             var oldPortWrite = File.Exists(activePortFile) ? File.GetLastWriteTimeUtc(activePortFile) : DateTime.MinValue;
-            var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = options.Headless };
             foreach (var arg in new[] { "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check", "--new-window" }) start.ArgumentList.Add(arg);
-            if (options.Headless) start.ArgumentList.Add("--headless=new");
+            if (options.Headless)
+            {
+                start.ArgumentList.Add("--headless=new");
+                // Preview checks and screenshots need geometry/compositor callbacks even
+                // when another managed tab or native window owns the foreground.
+                start.ArgumentList.Add("--disable-background-timer-throttling");
+                start.ArgumentList.Add("--disable-renderer-backgrounding");
+                start.ArgumentList.Add("--disable-backgrounding-occluded-windows");
+            }
             start.ArgumentList.Add("about:blank");
             using var launched = startProcess(start) ?? throw new InvalidOperationException("Chrome could not start.");
             try

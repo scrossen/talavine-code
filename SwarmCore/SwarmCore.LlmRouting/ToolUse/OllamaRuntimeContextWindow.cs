@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
+using SwarmCore.LlmRouting.Providers;
 
 namespace SwarmCore.LlmRouting.ToolUse;
 
@@ -62,7 +63,9 @@ internal static partial class OllamaRuntimeContextWindow
         timeout.CancelAfter(ProbeTimeout);
         try
         {
-            using var http = httpClientFactory.CreateClient();
+            using var http = apiRoot.IsLoopback
+                ? httpClientFactory.CreateClient(OllamaLlmProvider.VerifiedLocalClient)
+                : httpClientFactory.CreateClient();
             using (var loaded = await http.GetAsync(new Uri(apiRoot, "api/ps"), timeout.Token).ConfigureAwait(false))
             {
                 if (loaded.IsSuccessStatusCode

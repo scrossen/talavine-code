@@ -22,6 +22,15 @@ public partial class LlmRouter
                 return (false, $"{pin.Provider} is not registered as an embedding provider");
             }
 
+            if (provider is ILlmProviderRuntimeReadiness runtimeReadiness)
+            {
+                var readiness = await runtimeReadiness.CheckRuntimeReadinessAsync(pin.Model).ConfigureAwait(false);
+                if (!readiness.IsReady)
+                {
+                    return (false, readiness.Message);
+                }
+            }
+
             return (true, $"Embedding pinned to {pin.Provider}/{pin.Model}");
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not SwarmCore.Abstractions.Budgets.MissionBudgetExceededException)

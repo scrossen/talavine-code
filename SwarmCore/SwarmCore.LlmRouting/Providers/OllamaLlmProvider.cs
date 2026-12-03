@@ -358,7 +358,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 }
 
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
-                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
+                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
 
                 var request = new OllamaChatRequest
                 {
@@ -876,7 +876,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 // embedding timeout starved big local vision models (first-load + prompt
                 // eval on a 27B model easily exceeds 30s).
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
-                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
+                using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
 
                 var request = new OllamaChatRequest
                 {
@@ -1393,7 +1393,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 }
 
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
-                using var client = CreateHttpClient(ResolveEmbeddingTimeout(executionSettings), verifiedLocal: artifact?.RequiredDigest is not null);
+                using var client = CreateHttpClient(ResolveEmbeddingTimeout(executionSettings), verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
 
                 // Ollama 0.4+ exposes the supported embeddings API at
                 // /api/embed with an `input` field and an `embeddings` array.
@@ -1616,7 +1616,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
 
         try
         {
-            using var client = CreateHttpClient(verifiedLocal: verifiedLocal);
+            using var client = CreateHttpClient(verifiedLocal: verifiedLocal, endpoint: node.Endpoint);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
             using var response = await client.GetAsync(
@@ -1786,7 +1786,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         {
             using var lease = await AcquireNodeLeaseAsync(executionSettings: null, ct).ConfigureAwait(false);
             using var artifact = await AdmitArtifactAsync(lease.Node, model, ct).ConfigureAwait(false);
-            using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null);
+            using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null, endpoint: lease.Node.Endpoint);
 
             // Sending an empty generate request loads the model into VRAM
             // without producing output. keep_alive keeps it resident.
@@ -1899,7 +1899,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
 
         try
         {
-            using var client = CreateHttpClient();
+            using var client = CreateHttpClient(endpoint: targetNode.Endpoint);
             client.Timeout = TimeSpan.FromMinutes(30); // Model pull can take time
 
             var request = new { name = model };
@@ -2022,9 +2022,17 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     /// </summary>
     private const int DefaultHeadersTimeoutSeconds = 30;
 
-    private HttpClient CreateHttpClient(TimeSpan? timeout = null, bool verifiedLocal = false)
+    internal static bool IsLoopbackEndpoint(string? endpoint)
+        => !string.IsNullOrWhiteSpace(endpoint)
+           && Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)
+           && uri.IsLoopback;
+
+    private HttpClient CreateHttpClient(TimeSpan? timeout = null, bool verifiedLocal = false, string? endpoint = null)
     {
-        var client = verifiedLocal ? _httpClientFactory.CreateClient(VerifiedLocalClient) : _httpClientFactory.CreateClient();
+        var useDirectLocalClient = verifiedLocal || IsLoopbackEndpoint(endpoint);
+        var client = useDirectLocalClient
+            ? _httpClientFactory.CreateClient(VerifiedLocalClient)
+            : _httpClientFactory.CreateClient();
         client.Timeout = timeout ?? TimeSpan.FromSeconds(_options.TimeoutSeconds);
         return client;
     }
@@ -2244,7 +2252,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     {
         try
         {
-            using var client = CreateHttpClient();
+            using var client = CreateHttpClient(endpoint: node.Endpoint);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(timeout);
             using var response = await client.GetAsync($"{node.Endpoint}/api/tags", cts.Token).ConfigureAwait(false);
@@ -2344,7 +2352,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     {
         try
         {
-            using var client = CreateHttpClient(timeout ?? TimeSpan.FromSeconds(2), verifiedLocal);
+            using var client = CreateHttpClient(timeout ?? TimeSpan.FromSeconds(2), verifiedLocal, endpoint: node.Endpoint);
             var requestJson = JsonSerializer.Serialize(new OllamaShowRequest { Model = model });
             using var response = await client.PostAsync(
                     $"{node.Endpoint}/api/show",
@@ -2824,7 +2832,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     {
         try
         {
-            using var client = CreateHttpClient(RequestMetadataTimeout);
+            using var client = CreateHttpClient(RequestMetadataTimeout, endpoint: node.Endpoint);
             using var response = await client.GetAsync($"{node.Endpoint}/api/tags", ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {

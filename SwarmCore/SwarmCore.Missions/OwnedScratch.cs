@@ -134,7 +134,7 @@ public static class OwnedScratch
     {
         try
         {
-            var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false, WorkingDirectory = repository };
+            var psi = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true, UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = repository };
             psi.ArgumentList.Add("-c"); psi.ArgumentList.Add("core.quotepath=off");
             foreach (var argument in arguments) psi.ArgumentList.Add(argument);
             // Always through the launcher: a raw Process.Start forks and can deadlock the Catalyst host.

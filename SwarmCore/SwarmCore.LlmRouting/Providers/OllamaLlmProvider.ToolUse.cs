@@ -20,7 +20,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// </summary>
 public partial class OllamaLlmProvider
 {
-    internal const string VerifiedLocalClient = "SwarmCore.VerifiedLocalInference";
+    public const string VerifiedLocalClient = "SwarmCore.VerifiedLocalInference";
     private OllamaNativeToolUseProvider? _toolUseProvider;
 
     // Whether each node's runtime serves an over-window request whole (it
@@ -86,7 +86,7 @@ public partial class OllamaLlmProvider
             using var artifact = await AdmitArtifactAsync(node, turn.Model, ct).ConfigureAwait(false);
             await VerifyDestinationAsync().ConfigureAwait(false);
             var (chat, payload) = BuildNativeToolChat(turn);
-            var client = turn.RequiredEndpoint is not null || turn.InertText || artifact?.RequiredDigest is not null
+            var client = turn.RequiredEndpoint is not null || turn.InertText || artifact?.RequiredDigest is not null || IsLoopbackEndpoint(node.Endpoint)
                 ? _httpClientFactory.CreateClient(VerifiedLocalClient) : _httpClientFactory.CreateClient();
             // The caller's token (the engine's turn deadline) is the only
             // deadline: loading a cold model and evaluating a long tool turn

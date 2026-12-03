@@ -61,7 +61,7 @@ internal static class ManagedChromeExecutable
     {
         var start = new ProcessStartInfo(executable)
         {
-            UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
         start.ArgumentList.Add("--version");
         using var process = Process.Start(start) ?? throw new IOException("The separate browser version could not be checked.");

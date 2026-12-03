@@ -53,7 +53,7 @@ public sealed class PeerHardwareProbe
             // PowerShell startup alone can exceed the budget on a busy peer.
             (cpu, memory) = ReadWindowsSystem();
             // CIM JSON avoids localized table parsing. AdapterRAM is a 32-bit legacy field and is not reliable VRAM evidence.
-            var data = await RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+            var data = await RunAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
                 "@{cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name);memory=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory;gpus=@(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name)} | ConvertTo-Json -Compress"], ct, TimeSpan.FromSeconds(8)).ConfigureAwait(false);
             try
             {

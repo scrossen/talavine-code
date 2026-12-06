@@ -20,31 +20,29 @@ internal static class SubscriptionCliProcessStartInfo
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
         ArgumentNullException.ThrowIfNull(arguments);
 
-        // Bare CLI names (e.g. "gemini" from model-catalog help discovery) fail
-        // CreateProcess with Win32Exception (2) on Windows when the CLI is an npm
-        // .cmd/.bat shim because UseShellExecute=false only searches .exe. Resolve
-        // bare names via SubscriptionCliDiscovery so .cmd shims route through
-        // WindowsBatchLaunch below. Frozen admitted launches carry a snapshot and
-        // keep their exact pre-resolved executable path.
-        if (OperatingSystem.IsWindows()
-            && childEnvironmentSnapshot is null
-            && !Path.IsPathRooted(fileName)
-            && fileName.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0
-            && string.IsNullOrEmpty(Path.GetExtension(fileName)))
+        if (childEnvironmentSnapshot is null)
         {
-            fileName = SubscriptionCliDiscovery.FindExecutableCandidates(fileName).FirstOrDefault() ?? fileName;
+            fileName = ResolveLaunchExecutable(fileName);
         }
-
-        // Codex resolves its codex-code-mode-host companion beside its launch
-        // path, so a convenient ~/.local/bin/codex symlink must be traded for
-        // the versioned runtime binary it points at before launch.
-        fileName = CodexCliLaunchPath.Resolve(fileName) ?? fileName;
+        else
+        {
+            // Frozen admitted launches carry a snapshot and keep their exact
+            // pre-resolved executable path, while resolving symlinks cleanly.
+            fileName = CodexCliLaunchPath.Resolve(fileName) ?? fileName;
+        }
 
         var startInfo = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = true };
         if (childEnvironmentSnapshot is null)
         {
-            ConfigureBundledNodePath(startInfo, fileName);
-            ConfigurePrivateWindowsChatGptCliHome(startInfo, fileName, privateCliDataRoot);
+            ConfigureHostEnvironment(startInfo, fileName, privateCliDataRoot);
+            // On Windows, agy's detached updater can open a foreground terminal
+            // even though the host starts the model or version probe headlessly.
+            if (OperatingSystem.IsWindows()
+                && arguments is ["models"] or ["--version"]
+                && Providers.AntigravityCliProtocol.IsAntigravityExecutable(fileName))
+            {
+                startInfo.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+            }
         }
         if (!WindowsBatchLaunch.IsBatchFile(fileName))
         {
@@ -62,6 +60,36 @@ internal static class SubscriptionCliProcessStartInfo
             throw new UnauthorizedAccessException("An admitted launch must use the direct executable, not a command shim.");
         WindowsBatchLaunch.Configure(startInfo, fileName, arguments);
         return startInfo;
+    }
+
+    internal static string ResolveLaunchExecutable(string fileName)
+    {
+        // Bare CLI names (e.g. "gemini" from model-catalog help discovery) fail
+        // CreateProcess with Win32Exception (2) on Windows when the CLI is an npm
+        // .cmd/.bat shim because UseShellExecute=false only searches .exe. Resolve
+        // bare names via SubscriptionCliDiscovery so .cmd shims route through
+        // WindowsBatchLaunch below.
+        if (OperatingSystem.IsWindows()
+            && !Path.IsPathRooted(fileName)
+            && fileName.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) < 0
+            && string.IsNullOrEmpty(Path.GetExtension(fileName)))
+        {
+            fileName = SubscriptionCliDiscovery.FindExecutableCandidates(fileName).FirstOrDefault() ?? fileName;
+        }
+
+        // Codex resolves its codex-code-mode-host companion beside its launch
+        // path, so a convenient ~/.local/bin/codex symlink must be traded for
+        // the versioned runtime binary it points at before launch.
+        return CodexCliLaunchPath.Resolve(fileName) ?? fileName;
+    }
+
+    internal static void ConfigureHostEnvironment(
+        ProcessStartInfo startInfo,
+        string resolvedFileName,
+        string? privateCliDataRoot)
+    {
+        ConfigureBundledNodePath(startInfo, resolvedFileName);
+        ConfigurePrivateWindowsChatGptCliHome(startInfo, resolvedFileName, privateCliDataRoot);
     }
 
     private static void ApplyExplicitEnvironment(ProcessStartInfo info,

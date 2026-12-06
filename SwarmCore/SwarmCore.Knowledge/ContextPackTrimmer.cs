@@ -35,7 +35,9 @@ public static class ContextPackTrimmer
         IReadOnlyList<string>? groupTagPrefixes = null,
         ContextTermFrequencies? termFrequencies = null,
         IReadOnlyList<ContextSource>? sources = null,
-        string? laneTagPrefix = null)
+        string? laneTagPrefix = null,
+        bool enableRelevanceOtsu = false,
+        List<ContextItem>? budgetDropped = null)
     {
         if (items.Count == 0) return [];
 
@@ -382,6 +384,60 @@ public static class ContextPackTrimmer
                 .ToArray();
         }
 
+        if (enableRelevanceOtsu && ordered.Length >= 4)
+        {
+            // Group by lane tag (when present) so each retrieval lane's score distribution is
+            // thresholded independently — a high-scoring chat title never suppresses the #1
+            // genuine hit from markdown, skills, or the symbol graph.
+            string ResolveLaneKey(ContextItem item)
+            {
+                if (!string.IsNullOrWhiteSpace(laneTagPrefix))
+                {
+                    var tag = item.Tags.FirstOrDefault(t => t.StartsWith(laneTagPrefix, StringComparison.OrdinalIgnoreCase));
+                    if (tag is not null) return tag;
+                }
+                return item.Kind;
+            }
+
+            var keepIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var group in ordered.GroupBy(ResolveLaneKey, StringComparer.OrdinalIgnoreCase))
+            {
+                var laneItems = group.ToArray();
+                if (laneItems.Length < 4)
+                {
+                    foreach (var item in laneItems) keepIds.Add(item.Id);
+                    continue;
+                }
+
+                var signals = laneItems
+                    .Select(i => AboutnessScore(i) + Math.Max(0.0, i.Relevance))
+                    .ToArray();
+                var distinct = signals.Distinct().OrderBy(static s => s).ToArray();
+                if (distinct.Length < 3 || distinct[^1] <= distinct[0] * 1.5)
+                {
+                    foreach (var item in laneItems) keepIds.Add(item.Id);
+                    continue;
+                }
+
+                var otsuThreshold = ComputeOtsuThreshold(signals);
+                for (var idx = 0; idx < laneItems.Length; idx++)
+                {
+                    var item = laneItems[idx];
+                    var pinned = idx == 0
+                        || item.Kind.Equals("coding-working-set", StringComparison.OrdinalIgnoreCase)
+                        || item.Tags.Any(static t => t.Equals("exact-phrase-match", StringComparison.OrdinalIgnoreCase));
+                    if (pinned || signals[idx] >= otsuThreshold)
+                        keepIds.Add(item.Id);
+                }
+            }
+
+            if (keepIds.Count > 0 && keepIds.Count < ordered.Length)
+            {
+                trace?.Invoke($"trim per-lane relevance-otsu: {ordered.Length} -> {keepIds.Count}");
+                ordered = ordered.Where(i => keepIds.Contains(i.Id)).ToArray();
+            }
+        }
+
         ordered = DiversifyGroups(ordered, groupTagPrefixes ?? DefaultGroupTagPrefixes);
         if (!string.IsNullOrWhiteSpace(laneTagPrefix))
         {
@@ -396,6 +452,7 @@ public static class ContextPackTrimmer
             var next = chars + item.Text.Length;
             if (EstimateTokens(next) > budget)
             {
+                budgetDropped?.Add(item);
                 continue;
             }
 
@@ -407,24 +464,68 @@ public static class ContextPackTrimmer
     }
 
     /// <summary>
+    /// Parameter-free Otsu (1979) 1D variance-maximizing threshold separating high-signal candidates
+    /// from low-relevance tail noise without an arbitrary item-count cap.
+    /// </summary>
+    internal static double ComputeOtsuThreshold(IReadOnlyList<double> scores)
+    {
+        if (scores.Count == 0) return double.PositiveInfinity;
+        var distinct = scores.Distinct().OrderBy(static s => s).ToArray();
+        if (distinct.Length <= 1) return distinct[0];
+
+        var n = (double)scores.Count;
+        var bestVar = -1.0;
+        var bestT = distinct[1];
+        for (var i = 1; i < distinct.Length; i++)
+        {
+            var t = distinct[i];
+            var lc = 0;
+            var ls = 0.0;
+            var hc = 0;
+            var hs = 0.0;
+            foreach (var s in scores)
+            {
+                if (s < t) { lc++; ls += s; }
+                else { hc++; hs += s; }
+            }
+            if (lc == 0 || hc == 0) continue;
+            var diff = (ls / lc) - (hs / hc);
+            var v = (lc / n) * (hc / n) * diff * diff;
+            if (v > bestVar)
+            {
+                bestVar = v;
+                bestT = t;
+            }
+        }
+        return bestT;
+    }
+
+    /// <summary>
     /// Enforces <see cref="ContextPolicy.MaxSources"/> greedily in rank order, dropping any item
     /// whose newly introduced source IDs would push the admitted source count over the cap.
     /// </summary>
     public static List<ContextItem> EnforceSourceCap(
         IReadOnlyList<ContextItem> items,
-        int maxSources)
+        int maxSources,
+        List<ContextItem>? dropped = null)
     {
         var admittedSources = new HashSet<string>(StringComparer.Ordinal);
-        return items.Where(item =>
+        var kept = new List<ContextItem>(items.Count);
+        foreach (var item in items)
         {
             var additional = item.SourceIds
                 .Where(id => !admittedSources.Contains(id))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
-            if (admittedSources.Count + additional.Length > maxSources) return false;
+            if (admittedSources.Count + additional.Length > maxSources)
+            {
+                dropped?.Add(item);
+                continue;
+            }
             admittedSources.UnionWith(additional);
-            return true;
-        }).ToList();
+            kept.Add(item);
+        }
+        return kept;
     }
 
     /// <summary>

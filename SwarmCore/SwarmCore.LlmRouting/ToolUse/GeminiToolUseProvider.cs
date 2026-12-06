@@ -84,10 +84,13 @@ public sealed class GeminiToolUseProvider : IToolUseProvider, IInertTextTranspor
         http.Timeout = Timeout.InfiniteTimeSpan;
         http.DefaultRequestHeaders.Add("x-goog-api-key", apiKey);
 
+        var retryPolicy = ToolUseHttpRetry.ResolvePolicy(request);
         using var response = await ToolUseHttpRetry.SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
             request.RequireInertTextTransport ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
-            _logger, "Gemini", ct, request.RequireInertTextTransport ? 1 : ToolUseHttpRetry.DefaultMaxAttempts);
+            _logger, "Gemini", ct, retryPolicy.MaxAttempts,
+            totalWaitBudget: retryPolicy.TotalWaitBudget,
+            maxRetryAfter: retryPolicy.MaxRetryAfter);
         var body = request.RequireInertTextTransport ? await InertTextProtocol.ReadBodyAsync(response, ct) : await response.Content.ReadAsStringAsync(ct);
 
         if (!response.IsSuccessStatusCode)
@@ -124,9 +127,13 @@ public sealed class GeminiToolUseProvider : IToolUseProvider, IInertTextTranspor
         http.Timeout = Timeout.InfiniteTimeSpan;
         http.DefaultRequestHeaders.Add("x-goog-api-key", apiKey);
 
+        var retryPolicy = ToolUseHttpRetry.ResolvePolicy(request);
         using var response = await ToolUseHttpRetry.SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
-            HttpCompletionOption.ResponseHeadersRead, _logger, "Gemini", ct);
+            HttpCompletionOption.ResponseHeadersRead, _logger, "Gemini", ct,
+            retryPolicy.MaxAttempts,
+            totalWaitBudget: retryPolicy.TotalWaitBudget,
+            maxRetryAfter: retryPolicy.MaxRetryAfter);
 
         if (!response.IsSuccessStatusCode)
         {

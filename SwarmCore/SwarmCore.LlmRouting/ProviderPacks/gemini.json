@@ -26,6 +26,8 @@
     "visionModelPatterns": ["gemini-1.5", "gemini-2", "gemini-3", "gemini-flash", "gemini-pro"],
     "modelScoutCandidates": [],
     "modelScoutSuggested": [],
+    "defaultCacheReadMultiplier": 0.25,
+    "defaultCacheCreationMultiplier": 1.0,
     "qualificationPriority": 30
   }
 }

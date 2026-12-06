@@ -68,10 +68,14 @@ public static class DesktopHost
 
         // Shared data directory with the console (SWARMCODE_HOME overrides it).
         ApplicationTitle = options?.ApplicationTitle ?? "Talavine Code";
-        MainWindowTitle = (options?.NativeRebuild ?? SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code)
+        var version = (options?.NativeRebuild ?? SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code)
             == SwarmCode.Hosting.Improvement.NativeRebuildProduct.Code
-            ? $"{ApplicationTitle} v{SwarmCodeUpdates.GetInstalledVersion()}"
-            : ApplicationTitle;
+            ? SwarmCodeUpdates.GetInstalledVersion()
+            : null;
+        MainWindowTitle = DesktopWindowTitleFormatter.FormatMainWindowTitle(
+            ApplicationTitle,
+            version,
+            typeof(DesktopHost).Assembly);
         WindowCreated = options?.WindowCreated;
         CommunityInvitationsEnabled = options?.EnableCommunityInvitations ?? true;
         var paths = options?.DataPaths ?? new SwarmCodeDataPaths();

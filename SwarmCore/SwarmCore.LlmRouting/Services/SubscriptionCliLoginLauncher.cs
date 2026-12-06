@@ -83,6 +83,26 @@ internal static class SubscriptionCliLoginLauncher
     internal static ProcessStartInfo CreateMacOsGeminiLoginStartInfo(string executablePath)
         => CreateMacOsLoginStartInfo(executablePath, []);
 
+    internal static ProcessStartInfo CreateWindowsLoginStartInfo(
+        string executablePath,
+        IReadOnlyList<string> arguments,
+        string? privateCliDataRoot = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
+        ArgumentNullException.ThrowIfNull(arguments);
+
+        var resolvedPath = SubscriptionCliProcessStartInfo.ResolveLaunchExecutable(executablePath);
+        var startInfo = new ProcessStartInfo
+        {
+            UseShellExecute = false,
+            CreateNoWindow = false,
+        };
+        SubscriptionCliProcessStartInfo.ConfigureHostEnvironment(startInfo, resolvedPath, privateCliDataRoot);
+        SubscriptionCliEnvironment.ScrubApiCredentialEnvironment(startInfo.Environment);
+        WindowsBatchLaunch.ConfigureInteractiveConsole(startInfo, resolvedPath, arguments);
+        return startInfo;
+    }
+
     /// <summary>
     /// Single-quotes a value for a POSIX shell. A quote inside the value closes the
     /// quoted string, adds an escaped quote, and reopens it: <c>a'b</c> becomes

@@ -85,3 +85,47 @@ public sealed class ContextAttemptObservation(string taskId, long turn, Action<C
             && !value.Contains("://", StringComparison.Ordinal) && !value.Contains('\\') && !value.StartsWith('/')
             && CredentialPatterns.Scrub(value, "[redacted]") == value ? value : null;
 }
+
+/// <summary>
+/// Thread-safe, bounded per-conversation store of recent <see cref="ContextAttemptView"/> snapshots
+/// published by <see cref="Routing.MultiLaneAgentTurnRunner"/> and coding turns.
+/// </summary>
+public sealed class ConversationContextObservationStore
+{
+    private const int MaxAttemptsPerConversation = 16;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<ContextAttemptView>> _byConversation =
+        new(StringComparer.Ordinal);
+    private readonly object _gate = new();
+
+    public event Action<string>? Changed;
+
+    public void Publish(string conversationId, ContextAttemptView attempt)
+    {
+        if (string.IsNullOrWhiteSpace(conversationId)) return;
+        lock (_gate)
+        {
+            var list = _byConversation.GetOrAdd(conversationId, _ => new List<ContextAttemptView>());
+            var existingIdx = list.FindIndex(a => a.Id == attempt.Id);
+            if (existingIdx >= 0)
+                list[existingIdx] = attempt;
+            else
+            {
+                list.Insert(0, attempt);
+                if (list.Count > MaxAttemptsPerConversation)
+                    list.RemoveRange(MaxAttemptsPerConversation, list.Count - MaxAttemptsPerConversation);
+            }
+        }
+        Changed?.Invoke(conversationId);
+    }
+
+    public IReadOnlyList<ContextAttemptView> Get(string? conversationId)
+    {
+        if (string.IsNullOrWhiteSpace(conversationId)) return [];
+        lock (_gate)
+        {
+            return _byConversation.TryGetValue(conversationId, out var list)
+                ? list.ToArray()
+                : [];
+        }
+    }
+}

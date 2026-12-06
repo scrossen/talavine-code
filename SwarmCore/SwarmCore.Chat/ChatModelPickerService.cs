@@ -1,5 +1,6 @@
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
+using SwarmCore.LlmRouting.ProviderPacks;
 
 namespace SwarmCore.Chat;
 
@@ -142,6 +143,7 @@ public sealed class ChatModelPickerService : IChatModelPickerService
         {
             ct.ThrowIfCancellationRequested();
             IEnumerable<string> models = string.IsNullOrWhiteSpace(p.DefaultModel) ? [] : [p.DefaultModel!];
+            IReadOnlyDictionary<string, LlmCatalogModel>? catalogDetails = null;
             var registered = _providers?.GetProvider(p.ProviderName);
             if (_providers is not null && registered is null) continue; // this host cannot run it
             if (registered is ICredentialFreeLlmProvider)
@@ -156,16 +158,124 @@ public sealed class ChatModelPickerService : IChatModelPickerService
                 continue; // a key this workspace does not have; choosing it could only fail
             }
 
-            foreach (var model in models.Distinct(StringComparer.OrdinalIgnoreCase))
+            if (registered is ILlmModelCatalogProvider catalogProvider)
+            {
+                var catalog = await TryGetCatalogAsync(catalogProvider, ct).ConfigureAwait(false);
+                if (catalog is not null)
+                {
+                    if (catalog.Details.Count > 0)
+                    {
+                        catalogDetails = catalog.Details
+                            .GroupBy(d => d.Id, StringComparer.OrdinalIgnoreCase)
+                            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+                    }
+
+                    if (catalog.Models.Count > 0)
+                    {
+                        models = models.Concat(catalog.Models);
+                    }
+                }
+            }
+
+            ProviderPackCatalog.TryGet(p.ProviderName, out var pack);
+            var modelFacts = pack?.DirectApi?.ModelFacts;
+
+            foreach (var model in models.Where(ChatModelPickerModel.IsChatSelectableModel).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 var isCurrent = current is not null
                     && string.Equals(current.Provider, p.ProviderName, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(current.Model, model, StringComparison.OrdinalIgnoreCase);
-                candidates.Add(new ChatModelCandidate(p.ProviderName, model, _capabilities.SupportsVision(p.ProviderName, model), isCurrent));
+
+                LlmCatalogModel? detail = null;
+                catalogDetails?.TryGetValue(model, out detail);
+                var facts = LookupModelFacts(modelFacts, p.ProviderName, model);
+
+                candidates.Add(new ChatModelCandidate(
+                    p.ProviderName,
+                    model,
+                    _capabilities.SupportsVision(p.ProviderName, model),
+                    isCurrent)
+                {
+                    DisplayName = facts?.DisplayName,
+                    ContextTokens = detail?.ContextTokens ?? facts?.MaxContextTokens,
+                    InputCostPerMTok = detail?.InputPricePerMillionUsd ?? (facts?.InputCostPer1K is decimal in1K ? in1K * 1000m : null),
+                    OutputCostPerMTok = detail?.OutputPricePerMillionUsd ?? (facts?.OutputCostPer1K is decimal out1K ? out1K * 1000m : null),
+                    Tier = ResolveTier(p, pack, model)
+                });
             }
         }
 
         return candidates;
+    }
+
+    private static ProviderModelFacts? LookupModelFacts(
+        IReadOnlyDictionary<string, ProviderModelFacts>? modelFacts,
+        string providerName,
+        string model)
+    {
+        if (modelFacts is null || modelFacts.Count == 0 || string.IsNullOrWhiteSpace(model))
+        {
+            return null;
+        }
+
+        if (modelFacts.TryGetValue(model, out var direct))
+        {
+            return direct;
+        }
+
+        var normalized = ModelDefaults.NormalizeModelId(providerName, model);
+        return modelFacts.TryGetValue(normalized, out var matched) ? matched : null;
+    }
+
+    private static string? ResolveTier(LlmProviderSettings settings, ProviderPackDocument? pack, string model)
+    {
+        if (settings.IsLocalProvider || ChatModelPickerModel.IsLocalProvider(settings.ProviderName))
+        {
+            return "Local";
+        }
+
+        if (ChatModelPickerModel.IsSubscriptionProvider(settings.ProviderName))
+        {
+            return "Subscription";
+        }
+
+        if (pack?.ModelDefaults is { } defaults)
+        {
+            var normalized = ModelDefaults.NormalizeModelId(settings.ProviderName, model);
+            if (!string.IsNullOrWhiteSpace(defaults.Frontier)
+                && string.Equals(normalized, ModelDefaults.NormalizeModelId(settings.ProviderName, defaults.Frontier), StringComparison.OrdinalIgnoreCase))
+            {
+                return "Frontier";
+            }
+
+            if (string.Equals(normalized, ModelDefaults.NormalizeModelId(settings.ProviderName, defaults.Balanced), StringComparison.OrdinalIgnoreCase))
+            {
+                return "Balanced";
+            }
+
+            if (!string.IsNullOrWhiteSpace(defaults.Economy)
+                && string.Equals(normalized, ModelDefaults.NormalizeModelId(settings.ProviderName, defaults.Economy), StringComparison.OrdinalIgnoreCase))
+            {
+                return "Budget";
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<LlmModelCatalog?> TryGetCatalogAsync(ILlmModelCatalogProvider provider, CancellationToken ct)
+    {
+        try
+        {
+            var catalogTask = provider.GetModelCatalogAsync(ct);
+            return await Task.WhenAny(catalogTask, Task.Delay(TimeSpan.FromSeconds(4), ct)).ConfigureAwait(false) == catalogTask
+                ? await catalogTask.ConfigureAwait(false)
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     private static async Task<IReadOnlyList<string>> ListServedModelsAsync(ILlmProvider provider, CancellationToken ct)

@@ -21,6 +21,8 @@
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/SideBySideDialog.razor" Link="Components/Shared/SideBySideDialog.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/SideBySideResultsDialog.razor" Link="Components/Shared/SideBySideResultsDialog.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/SideBySidePanel.razor" Link="Components/Chat/SideBySidePanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/ContextEngineTelemetryBar.razor" Link="Components/Chat/ContextEngineTelemetryBar.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/LearnedProcedurePanel.razor" Link="Components/Chat/LearnedProcedurePanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/OpenInEditorButton.razor" Link="Components/Shared/OpenInEditorButton.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/Spinner.razor" Link="Components/Shared/Spinner.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/AttachmentIntake.razor" Link="Components/Chat/AttachmentIntake.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
@@ -47,6 +49,7 @@
     <SessionComponentSource Include="../SwarmCode.App/Components/Pages/NewTask.razor" Link="Components/Pages/NewTask.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Pages/RepositorySearch.razor" Link="Components/Pages/RepositorySearch.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Pages/RepositorySymbols.razor" Link="Components/Pages/RepositorySymbols.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Pages/MemorySettings.razor" Link="Components/Pages/MemorySettings.razor" ComponentNamespace="SwarmCode.App.Components.Pages" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/QuestionCard.razor" Link="Components/Chat/QuestionCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <RazorComponent Include="../SwarmCode.App/Components/Chat/LocalRuntimeQueue.razor" Link="Components/LocalRuntimeQueue.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Chat/SessionWelcome.razor" Link="Components/SessionWelcome.razor" />
@@ -66,6 +69,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../SwarmCode.Hosting/SwarmCode.Hosting.csproj" />
     <Compile Include="../SwarmCode.App/Services/GoalDisplayText.cs" Link="Services/GoalDisplayText.cs" />
+    <Compile Include="../SwarmCode.App/Services/DesktopWindowTitleFormatter.cs" Link="Services/DesktopWindowTitleFormatter.cs" />
     <ProjectReference Include="../SwarmCore/SwarmCore.Chat.Components/SwarmCore.Chat.Components.csproj" />
     <PackageReference Include="bunit" Version="2.5.3" />
     <!-- bUnit permits 1.x; pin the patched parser for GHSA-pgww-w46g-26qg. -->
@@ -80,6 +84,7 @@
     <Compile Include="../SwarmCode.App/Services/TaskPreviewDraft.cs" Link="Services/TaskPreviewDraft.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.cs" Link="Services/AppState.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.Actions.cs" Link="Services/AppState.Actions.cs" />
+    <Compile Include="../SwarmCode.App/Services/AppState.Crystals.cs" Link="Services/AppState.Crystals.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.WebChat.cs" Link="Services/AppState.WebChat.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.CliSetup.cs" Link="Services/AppState.CliSetup.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.Supervision.cs" Link="Services/AppState.Supervision.cs" />
@@ -104,6 +109,7 @@
     <Compile Include="../SwarmCode.App/Services/MyAppsService.cs" Link="Services/MyAppsService.cs" />
     <Compile Include="../SwarmCode.App/Services/IdeIntegration.cs" Link="Services/IdeIntegration.cs" />
     <Compile Include="../SwarmCode.App/Services/IFolderPickerService.cs" Link="Services/IFolderPickerService.cs" />
+    <Compile Include="../SwarmCode.App/Services/RepositoryOpener.cs" Link="Services/RepositoryOpener.cs" />
   </ItemGroup>
   <UsingTask TaskName="PrepareSessionMarkup" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
     <ParameterGroup>

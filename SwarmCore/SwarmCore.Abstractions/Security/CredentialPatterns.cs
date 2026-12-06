@@ -133,12 +133,28 @@ public static partial class CredentialPatterns
         return false;
     }
 
-    /// <summary>True when the assignment value starting at <paramref name="valueStart"/> is a secret reference.</summary>
+    /// <summary>True when the entire assignment value starting at <paramref name="valueStart"/> consists solely of secret reference(s) and whitespace.</summary>
     private static bool AssignsSecretReference(string text, int valueStart)
     {
-        var rest = text.AsSpan(valueStart).TrimStart().TrimStart("\"'").ToString();
-        var match = SecretReferenceRegex().Match(rest);
-        return match.Success && match.Index == 0;
+        var rest = text.AsSpan(valueStart).TrimStart();
+        if (rest.IsEmpty) return false;
+
+        string candidate;
+        if (rest[0] is '"' or '\'')
+        {
+            var quote = rest[0];
+            var close = rest[1..].IndexOf(quote);
+            if (close < 0) return false;
+            candidate = rest.Slice(1, close).ToString();
+        }
+        else
+        {
+            var end = rest.IndexOfAny("\r\n;,");
+            candidate = (end >= 0 ? rest[..end] : rest).ToString();
+        }
+
+        if (!SecretReferenceRegex().IsMatch(candidate)) return false;
+        return string.IsNullOrWhiteSpace(BlankSecretReferences(candidate));
     }
 
     /// <summary>A credential value with any protected references kept: only the literal text around them is redacted.</summary>

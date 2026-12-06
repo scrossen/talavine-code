@@ -1,0 +1,184 @@
+@using SwarmCore.Coding.Context
+@implements IDisposable
+
+@if (ShowBar)
+{
+    <section class="ctx-telemetry" aria-label="Context Engine telemetry">
+        <button type="button"
+                class="@($"{ButtonClass} ctx-telemetry__pill ctx-telemetry__pill--{StatusCss}")"
+                aria-expanded="@(_open ? "true" : "false")"
+                aria-controls="@_panelId"
+                @onclick="Toggle">
+            <span class="ctx-telemetry__title">Context Engine</span>
+            <span class="ctx-telemetry__summary">@CollapsedSummary</span>
+        </button>
+
+        <div id="@_panelId" class="ctx-telemetry__panel" hidden="@(!_open)" role="region" aria-label="Context Engine sources">
+            @if (_open)
+            {
+                @if (_telemetry is { Status: "injected" } injected)
+                {
+                    <div class="ctx-telemetry__meta">
+                        <span><strong>@injected.SourceCount</strong> @(injected.SourceCount == 1 ? "source" : "sources") injected</span>
+                        <span>@injected.EstimatedTokens.ToString("N0") est. tokens</span>
+                        <span>@injected.WireCharacters.ToString("N0") / @((injected.MaxWireTokens * 4).ToString("N0")) wire chars</span>
+                        <span>@FormatMs(injected.ElapsedMs)</span>
+                    </div>
+                    <ul class="ctx-telemetry__list" aria-label="Injected Context Engine sources">
+                        @foreach (var chip in injected.Sources)
+                        {
+                            <li class="ctx-telemetry__item">
+                                <div class="ctx-telemetry__item-head">
+                                    <span class="ctx-telemetry__badge">@chip.LaneLabel</span>
+                                    @if (chip.CanOpenFile && OnOpenFile.HasDelegate && chip.RelativePath is { } relPath)
+                                    {
+                                        <button type="button"
+                                                class="ctx-telemetry__file-link"
+                                                title="@($"Open {relPath}")"
+                                                @onclick="() => OnOpenFile.InvokeAsync(relPath)">
+                                            @chip.Title
+                                        </button>
+                                    }
+                                    else
+                                    {
+                                        <span class="ctx-telemetry__source-title">@chip.Title</span>
+                                    }
+                                    @if (chip.Characters > 0)
+                                    {
+                                        <span class="ctx-telemetry__chars">@chip.Characters.ToString("N0") chars</span>
+                                    }
+                                </div>
+                                @if (!string.IsNullOrWhiteSpace(chip.Excerpt))
+                                {
+                                    <p class="ctx-telemetry__excerpt">@Clip(chip.Excerpt, 200)</p>
+                                }
+                            </li>
+                        }
+                    </ul>
+                }
+                else if (_telemetry is { Status: "skipped" } skipped)
+                {
+                    <p class="ctx-telemetry__note">
+                        Skipped automatic retrieval (@CodingContextTurnTelemetry.FormatReasonLabel(skipped.ReasonCode)) so this turn used zero extra tokens.
+                    </p>
+                }
+                else if (_telemetry is { Status: "empty" } empty)
+                {
+                    <p class="ctx-telemetry__note">
+                        Checked workspace lanes in @FormatMs(empty.ElapsedMs) and found no matching sources to inject.
+                    </p>
+                }
+                else if (_telemetry is { Status: "audit-blocked" })
+                {
+                    <p class="ctx-telemetry__note">
+                        Candidate sources were withheld by the grounding check before reaching the prompt.
+                    </p>
+                }
+                else
+                {
+                    <p class="ctx-telemetry__note">
+                        Automatic Context Engine retrieval is turned off. Turn it back on in <a href="/settings/memory">Memory settings</a>.
+                    </p>
+                }
+            }
+        </div>
+    </section>
+}
+
+@code {
+    [Parameter] public string? ConversationId { get; set; }
+    [Parameter] public CodingContextTelemetryStore? TelemetryStore { get; set; }
+    [Parameter] public bool ContextEngineEnabled { get; set; } = true;
+    [Parameter] public string ButtonClass { get; set; } = "sess-meta-btn";
+    [Parameter] public EventCallback<string> OnOpenFile { get; set; }
+
+    private readonly string _panelId = "ctx-telemetry-" + Guid.NewGuid().ToString("N");
+    private CodingContextTelemetryStore? _subscribedStore;
+    private string? _lastConversationId;
+    private CodingContextTurnTelemetry? _telemetry;
+    private bool _open;
+    private bool _disposed;
+
+    private bool ShowBar => _telemetry is not null || !ContextEngineEnabled;
+
+    private string StatusCss => _telemetry?.Status ?? (ContextEngineEnabled ? "idle" : "disabled");
+
+    private string CollapsedSummary
+    {
+        get
+        {
+            if (_telemetry is null)
+                return ContextEngineEnabled ? "Ready" : "Off";
+
+            return _telemetry.Status switch
+            {
+                "injected" => BuildInjectedSummary(_telemetry),
+                "skipped" => $"Skipped ({CodingContextTurnTelemetry.FormatReasonLabel(_telemetry.ReasonCode)}) · 0 tok",
+                "empty" => $"No matches · {FormatMs(_telemetry.ElapsedMs)}",
+                "audit-blocked" => "Withheld (grounding check)",
+                "disabled" => "Off",
+                _ => _telemetry.Status
+            };
+        }
+    }
+
+    protected override void OnParametersSet()
+    {
+        var storeChanged = !ReferenceEquals(_subscribedStore, TelemetryStore);
+        var conversationChanged = !string.Equals(_lastConversationId, ConversationId, StringComparison.Ordinal);
+
+        if (storeChanged)
+        {
+            if (_subscribedStore is not null)
+                _subscribedStore.Changed -= OnStoreChanged;
+            _subscribedStore = TelemetryStore;
+            if (_subscribedStore is not null)
+                _subscribedStore.Changed += OnStoreChanged;
+        }
+
+        if (storeChanged || conversationChanged)
+        {
+            _lastConversationId = ConversationId;
+            _open = false;
+        }
+
+        _telemetry = TelemetryStore?.TryGet(ConversationId);
+    }
+
+    private void OnStoreChanged(string conversationId)
+    {
+        if (_disposed) return;
+
+        _ = InvokeAsync(() =>
+        {
+            if (_disposed || !string.Equals(conversationId, ConversationId, StringComparison.Ordinal))
+                return;
+            _telemetry = _subscribedStore?.TryGet(ConversationId);
+            StateHasChanged();
+        });
+    }
+
+    private void Toggle() => _open = !_open;
+
+    private static string BuildInjectedSummary(CodingContextTurnTelemetry t)
+    {
+        var laneBreakdown = t.Lanes.Count > 0
+            ? $" ({string.Join(" · ", t.Lanes.Take(4).Select(static l => $"{l.Count} {l.Label}"))})"
+            : string.Empty;
+        return $"{t.SourceCount} {(t.SourceCount == 1 ? "source" : "sources")}{laneBreakdown} · {t.EstimatedTokens:N0} tok · {FormatMs(t.ElapsedMs)}";
+    }
+
+    private static string FormatMs(double ms)
+        => ms >= 1000 ? $"{ms / 1000.0:0.0} s" : $"{Math.Round(ms):0} ms";
+
+    private static string Clip(string text, int maxChars)
+        => text.Length <= maxChars ? text : text[..maxChars].TrimEnd() + " …";
+
+    public void Dispose()
+    {
+        _disposed = true;
+        if (_subscribedStore is not null)
+            _subscribedStore.Changed -= OnStoreChanged;
+        _subscribedStore = null;
+    }
+}

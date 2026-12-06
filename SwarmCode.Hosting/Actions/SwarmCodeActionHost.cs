@@ -1,10 +1,14 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using SwarmCode.Hosting.Procedures;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding;
 using SwarmCore.Coding.Actions;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Tools.BackgroundShell;
+using SwarmCore.Missions;
 
 namespace SwarmCode.Hosting.Actions;
 
@@ -167,9 +171,12 @@ public sealed class SwarmCodeActionLlmCallback(Func<IServiceProvider?> resolveWo
 public sealed class SessionCatalogActionRouteResolver(WorkspaceSessionCatalog sessions) : ICodingActionSessionRouteResolver
 {
     public (string? Lane, string? Model) Resolve(string? sessionId)
+        => ResolveAsync(sessionId, CancellationToken.None).GetAwaiter().GetResult();
+
+    public async Task<(string? Lane, string? Model)> ResolveAsync(string? sessionId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(sessionId)) return (null, null);
-        var info = sessions.ObserveAsync(sessionId).GetAwaiter().GetResult();
+        var info = await sessions.ObserveAsync(sessionId, ct).ConfigureAwait(false);
         var lane = info?.LaneName;
         string? model = null;
         if (info is not null && !string.IsNullOrEmpty(lane) && info.ModelChoices.TryGetValue(lane, out var chosen))
@@ -191,6 +198,17 @@ public static class SwarmCodeActionsRegistration
             sp.GetService<WorkspaceSessionCatalog>() is { } catalog
                 ? new SessionCatalogActionRouteResolver(catalog)
                 : new NullRouteResolver());
+        services.TryAddSingleton<ICodingActionCrystalExecutor>(sp =>
+            new CodingCrystalActionExecutor(
+                procedureStoreProvider: () => sp.GetService<IAgentProcedureStore>(),
+                shellExecutor: CodingProcedureHostExecutor.ExecuteAsync,
+                permissionPolicyResolver: (workRoot, ct) =>
+                    SwarmCodePermissions.PolicyAsync(
+                        SwarmCore.Coding.Permissions.CodingPermissionMode.AskRisky,
+                        sp,
+                        repositoryRoot: workRoot,
+                        ct: ct),
+                protectedPathsProvider: () => sp.GetService<IOptions<SandboxOptions>>()?.Value.ProtectedPaths?.ToArray() ?? []));
         services.AddSwarmCoreCodingActions();
         return services;
     }

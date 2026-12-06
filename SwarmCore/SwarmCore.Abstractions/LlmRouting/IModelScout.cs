@@ -197,6 +197,13 @@ public sealed class ModelScoutRecommendationRequest
     /// </summary>
     public decimal? SubscriptionQuotaThreshold { get; init; }
 
+    /// <summary>
+    /// Optional requested reasoning effort (e.g. "low", "medium", "high", "xhigh", "max")
+    /// used to select effort-specific benchmark/latency/cost variants and validate
+    /// effort support when declared by a provider pack.
+    /// </summary>
+    public string? RequestedReasoningEffort { get; init; }
+
     public LlmPrivacyClass PrivacyClass { get; init; } = LlmPrivacyClass.CloudOk;
     public bool RequiresVision { get; init; }
     /// <summary>
@@ -323,6 +330,14 @@ public sealed class ModelScoutCandidate
     public int? ReliabilitySampleCount { get; init; }
     public bool IsAvailable { get; init; } = true;
     public bool IsLocal { get; init; }
+    /// <summary>
+    /// True when this local candidate is the designated active local generative
+    /// model for its local host (one active LLM plus one pinned embedding model
+    /// per machine to prevent VRAM/RAM eviction thrashing). False when a
+    /// different local model is designated active on the same host; null for
+    /// remote candidates or when no single active local model is configured.
+    /// </summary>
+    public bool? IsActiveLocalModel { get; init; }
     public bool IsSubscription { get; init; }
     public bool? SupportsVision { get; init; }
     public bool? SupportsToolUse { get; init; }
@@ -352,7 +367,23 @@ public sealed class ModelScoutCandidate
     /// </summary>
     public ModelScoutRoutingPrior? RoutingPrior { get; init; }
     public ModelScoutFunctionEvidenceReceipt? FunctionEvidence { get; init; }
+    public string? ReasoningEffort { get; init; }
+    public IReadOnlyDictionary<string, ModelScoutEffortVariantEvidence>? EffortVariants { get; init; }
 }
+
+/// <summary>
+/// Effort-specific capability, latency, throughput, and cost evidence for
+/// reasoning models whose effective cost and quality vary sharply by effort level.
+/// </summary>
+public sealed record ModelScoutEffortVariantEvidence(
+    string Effort,
+    decimal? CapabilityScore = null,
+    decimal? EstimatedLatencyMs = null,
+    decimal? LatencySampleOutputTokens = null,
+    decimal? TokensPerSecond = null,
+    decimal? EstimatedCostUsd = null,
+    decimal? ReasoningOutputMultiplier = null,
+    bool IsEstimated = false);
 
 /// <summary>
 /// Auditable normalized score components for a ranked candidate.

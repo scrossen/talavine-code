@@ -17,6 +17,11 @@ public sealed class ContextPackEngineOptions
     public IContextTermSuppressionPolicy? TermSuppressionPolicy { get; init; }
     public IContextTermFrequencyProvider? TermFrequencyProvider { get; init; }
     public Func<ContextPack, int>? WireCharacterMeasurer { get; init; }
+    /// <summary>
+    /// When true, applies parameter-free Otsu (1979) relevance separation after ranking so large
+    /// dynamic headroom budgets never pad focused queries with low-relevance tail items.
+    /// </summary>
+    public bool EnableRelevanceOtsuCutoff { get; init; }
 }
 
 /// <summary>
@@ -187,6 +192,12 @@ public sealed class ContextPackEngine : IContextPackEngine
             ? message => _logger.LogDebug("{TrimTrace}", message)
             : null;
 
+        var preCollationSourcesById = sources
+            .Where(static s => !string.IsNullOrWhiteSpace(s.Id))
+            .GroupBy(static s => s.Id, StringComparer.Ordinal)
+            .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.Ordinal);
+        var budgetDropped = new List<ContextItem>();
+
         items = ContextPackTrimmer.TrimToBudget(
             items,
             request.Policy.MaxTokens,
@@ -198,9 +209,11 @@ public sealed class ContextPackEngine : IContextPackEngine
             _options.GroupDiversificationTagPrefixes,
             termFrequencies,
             sources,
-            _options.LaneDiversificationTagPrefix);
+            _options.LaneDiversificationTagPrefix,
+            _options.EnableRelevanceOtsuCutoff,
+            budgetDropped);
 
-        items = ContextPackTrimmer.EnforceSourceCap(items, request.Policy.MaxSources);
+        items = ContextPackTrimmer.EnforceSourceCap(items, request.Policy.MaxSources, budgetDropped);
 
         if (_logger?.IsEnabled(LogLevel.Debug) == true && itemsBeforeTrim.Count != items.Count)
         {
@@ -219,6 +232,23 @@ public sealed class ContextPackEngine : IContextPackEngine
         sources = CollateSources(items, sources, plan, request.Policy);
         var estimatedTokens = ContextPackTrimmer.EstimateTokens(items.Sum(static i => i.Text.Length));
         var coverage = await BuildCoverageAsync(request, plan, now, items, itemsBeforeTrim.Count > items.Count, attempts, ct);
+        var overflowManifest = budgetDropped
+            .DistinctBy(static i => i.Id, StringComparer.Ordinal)
+            .OrderByDescending(static i => i.Relevance)
+            .Select(item =>
+            {
+                var src = item.SourceIds
+                    .Select(id => preCollationSourcesById.TryGetValue(id, out var found) ? found : null)
+                    .FirstOrDefault(static s => s is not null);
+                return new ContextOverflowEntry(
+                    item.Id,
+                    src?.Kind ?? item.Kind,
+                    src?.Title ?? item.Id,
+                    src?.RecordId,
+                    item.Relevance,
+                    ContextPackTrimmer.EstimateTokens(item.Text.Length));
+            })
+            .ToArray();
 
         var pack = new ContextPack
         {
@@ -229,7 +259,8 @@ public sealed class ContextPackEngine : IContextPackEngine
             Policy = request.Policy,
             EstimatedTokens = estimatedTokens,
             Plan = plan,
-            Coverage = coverage
+            Coverage = coverage,
+            OverflowManifest = overflowManifest
         };
 
         pack = await AuditAndRepairAsync(request, pack, termFrequencies, ct);

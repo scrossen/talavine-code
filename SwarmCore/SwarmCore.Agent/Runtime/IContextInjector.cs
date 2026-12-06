@@ -72,6 +72,20 @@ public sealed record ContextInjectionRequest(
     /// <summary>Host-set: the turn continues a durable mission objective (unattended by definition).</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Guid? MissionObjectiveId { get; init; }
+
+    /// <summary>
+    /// Active route's physical context window in tokens (when known by the host/router).
+    /// Allows context injectors to size their output against real remaining headroom instead of a fixed magic ceiling.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? RouteContextWindowTokens { get; init; }
+
+    /// <summary>
+    /// Estimated tokens already consumed by the base system prompt, conversation transcript, and current user message
+    /// before injectors run.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int? EstimatedUsedContextTokens { get; init; }
 }
 
 /// <summary>

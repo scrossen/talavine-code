@@ -1,0 +1,580 @@
+@using SwarmCore.Agent.Procedures
+@using SwarmCore.Coding.Procedures
+
+<section class="proc-panel" aria-label="Learned repeatable procedures">
+    <header class="proc-panel__header">
+        <div>
+            <strong>Learned procedures</strong>
+            <span class="proc-panel__sub">Verified steps that replay with 0 LLM tokens.</span>
+        </div>
+        <div class="proc-panel__header-actions">
+            @if (Busy && OnStop.HasDelegate)
+            {
+                <button type="button" class="sess-btn" data-proc-stop @onclick="OnStop">Stop</button>
+            }
+            <button type="button" class="sess-btn" @onclick="OnClose" aria-label="Close procedures panel">Close</button>
+        </div>
+    </header>
+
+    @if (Proposals.Count > 0)
+    {
+        <div class="proc-panel__proposals" aria-label="Suggested Crystals">
+            <div class="proc-panel__proposals-head">
+                <strong>Suggested Crystals</strong>
+                <span class="proc-panel__sub">Detected recurring workflows ready to verify locally.</span>
+            </div>
+            <ul class="proc-panel__proposal-list">
+                @foreach (var proposal in Proposals)
+                {
+                    var prop = proposal;
+                    var isVerifying = Busy && string.Equals(ActiveProcedureSlug, prop.Document.Slug, StringComparison.OrdinalIgnoreCase);
+                    <li class="proc-panel__proposal" data-crystal-proposal="@prop.ProposalId">
+                        <div class="proc-panel__proposal-head">
+                            <div class="proc-panel__item-meta">
+                                <strong>@prop.Document.Name</strong>
+                                <code class="proc-panel__slug">@prop.Document.Slug</code>
+                                <span class="proc-panel__badge proc-panel__badge--ok">Seen in @prop.ObservedCount turns</span>
+                            </div>
+                            <div class="proc-panel__proposal-actions">
+                                @if (OnAcceptProposal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn sess-btn--primary"
+                                            data-crystal-accept="@prop.ProposalId"
+                                            disabled="@Busy"
+                                            @onclick="() => OnAcceptProposal.InvokeAsync(prop)">
+                                        @(isVerifying ? "Verifying…" : "Verify & crystallize")
+                                    </button>
+                                }
+                                @if (OnDismissProposal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn"
+                                            data-crystal-dismiss="@prop.ProposalId"
+                                            disabled="@Busy"
+                                            @onclick="() => OnDismissProposal.InvokeAsync(prop.ProposalId)">
+                                        Dismiss
+                                    </button>
+                                }
+                            </div>
+                        </div>
+                        <ol class="proc-panel__steps proc-panel__proposal-steps">
+                            @foreach (var step in prop.Document.Steps)
+                            {
+                                <li><code>@FormatCrystalStepSummary(step)</code></li>
+                            }
+                        </ol>
+                        @if (prop.Trigger is not null)
+                        {
+                            <p>When you ask <code>@prop.Trigger</code></p>
+                        }
+                        @if (prop.Document.Parameters is { Count: > 0 })
+                        {
+                            <div class="proc-panel__proposal-params">
+                                <span class="proc-panel__label">Parameters:</span>
+                                @foreach (var kv in prop.Document.Parameters)
+                                {
+                                    <code class="proc-panel__slug">@kv.Key (@CrystalWireNames.ToWire(kv.Value.Type)@(kv.Value.Default is not null ? $" = {kv.Value.Default.ToJsonString().Trim('"')}" : ""))</code>
+                                }
+                            </div>
+                        }
+                    </li>
+                }
+            </ul>
+        </div>
+    }
+
+    @if (CanSaveCandidate)
+    {
+        <div class="proc-panel__save">
+            <label class="proc-panel__label" for="proc-save-name">Save recent verified commands as a procedure:</label>
+            <div class="proc-panel__save-row">
+                <input id="proc-save-name"
+                       type="text"
+                       class="proc-panel__input"
+                       placeholder="e.g. context-tests"
+                       @bind="_saveName"
+                       @bind:event="oninput"
+                       disabled="@Busy" />
+                <button type="button"
+                        class="sess-btn sess-btn--primary"
+                        data-proc-save
+                        disabled="@(Busy || string.IsNullOrWhiteSpace(_saveName))"
+                        @onclick="SaveAsync">
+                    @(Busy && ActiveProcedureSlug == "__save__" ? "Verifying…" : "Verify & save")
+                </button>
+            </div>
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(ErrorMessage))
+    {
+        <p class="proc-panel__error" role="alert">@ErrorMessage</p>
+    }
+
+    @if (LastResult is { } res)
+    {
+        <div class="proc-panel__result @(res.Passed ? "proc-panel__result--pass" : "proc-panel__result--fail")" role="status">
+            <div class="proc-panel__result-head">
+                <strong>@(res.Passed ? "Passed" : "Needs repair")</strong>
+                <span>@res.Summary</span>
+                @if (res.IsReplay && res.Passed)
+                {
+                    <span class="proc-panel__badge proc-panel__badge--ok">0 LLM tokens</span>
+                }
+            </div>
+            @if (res.NeedsRepair && !string.IsNullOrWhiteSpace(res.RepairPrompt) && OnRepairWithAi.HasDelegate)
+            {
+                <div class="proc-panel__result-actions">
+                    <button type="button"
+                            class="sess-btn sess-btn--primary"
+                            data-proc-repair
+                            disabled="@Busy"
+                            @onclick="() => OnRepairWithAi.InvokeAsync(res.RepairPrompt!)">
+                        Repair with AI
+                    </button>
+                </div>
+            }
+            @if (res.PreparedEvidence is { } prepared)
+            {
+                @foreach (var item in prepared.Evidence)
+                {
+                    <details><summary>@item.ToolId (@item.StepId)</summary><pre>@item.Result?.ToJsonString()</pre></details>
+                }
+            }
+            @if (res.Outcomes.Count > 0)
+            {
+                <ol class="proc-panel__outcomes">
+                    @foreach (var step in res.Outcomes)
+                    {
+                        <li>
+                            <code>@step.Command</code>
+                            <span> · @(step.Passed ? "PASS" : $"FAIL (exit {step.ExitCode})") · @step.Elapsed.TotalSeconds.ToString("0.0")s</span>
+                            @if (!string.IsNullOrWhiteSpace(step.FailureMessage))
+                            {
+                                <div class="proc-panel__outcome-err">@step.FailureMessage</div>
+                            }
+                        </li>
+                    }
+                </ol>
+            }
+        </div>
+    }
+
+    @if (Crystals.Count > 0)
+    {
+        <ul class="proc-panel__list" aria-label="Saved Agent Crystals">
+            @foreach (var crystal in Crystals)
+            {
+                var c = crystal;
+                var crystalParamNames = c.Document.Parameters?.Keys.ToArray() ?? [];
+                var isThisRunning = Busy && string.Equals(ActiveProcedureSlug, c.Slug, StringComparison.OrdinalIgnoreCase);
+                <li class="proc-panel__item" data-crystal-item="@c.Slug">
+                    <div class="proc-panel__item-head">
+                        <div class="proc-panel__item-meta">
+                            <strong>@c.Name</strong>
+                            <code class="proc-panel__slug">@c.Slug</code>
+                            <span class="proc-panel__badge">v@(c.Version)</span>
+                            <span class="proc-panel__badge">@c.Document.Steps.Count @(c.Document.Steps.Count == 1 ? "step" : "steps")</span>
+                            <span class="proc-panel__badge">@(c.Mode == CrystalMode.EvidencePreparation ? "Evidence prep" : "Crystal")</span>
+                            @if (c.IsUnverifiedImport)
+                            {
+                                <span class="proc-panel__badge proc-panel__badge--warn">Unverified import</span>
+                            }
+                            else if (c.HasUncertainOutcome)
+                            {
+                                <span class="proc-panel__badge proc-panel__badge--warn">Inspection required</span>
+                            }
+                            else if (c.ActiveRevisionId is null)
+                            {
+                                <span class="proc-panel__badge proc-panel__badge--warn">Needs repair</span>
+                            }
+                        </div>
+                        <div class="proc-panel__item-actions">
+                            @if (c.IsUnverifiedImport)
+                            {
+                                @if (OnVerifyImportedCrystal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn sess-btn--primary"
+                                            data-crystal-verify="@c.Slug"
+                                            disabled="@Busy"
+                                            @onclick="() => OnVerifyImportedCrystal.InvokeAsync(c.Slug)">
+                                        @(isThisRunning ? "Verifying…" : "Verify & approve")
+                                    </button>
+                                }
+                            }
+                            else if (c.HasUncertainOutcome)
+                            {
+                                @if (OnUnlockCrystal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn"
+                                            data-crystal-unlock="@c.Slug"
+                                            disabled="@Busy"
+                                            title="Confirm you inspected the workspace after a timed-out step so you can roll back or re-verify"
+                                            @onclick="() => OnUnlockCrystal.InvokeAsync((c.Slug, c.Version))">
+                                        Confirm inspected &amp; unlock
+                                    </button>
+                                }
+                            }
+                            else
+                            {
+                                @if (c.ActiveRevisionId is not null && OnPinCrystalAsAction.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn"
+                                            data-crystal-pin-action="@c.Slug"
+                                            disabled="@Busy"
+                                            title="Pin this verified Crystal as a 0-token Action in the sidebar and slash menu"
+                                            @onclick="() => OnPinCrystalAsAction.InvokeAsync(c)">
+                                        Pin as Action
+                                    </button>
+                                }
+                                @if (c.ActiveRevisionId is not null && OnExportCrystal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn"
+                                            data-crystal-export="@c.Slug"
+                                            disabled="@Busy"
+                                            title="Export portable .crystal.json inside this workspace"
+                                            @onclick="() => OnExportCrystal.InvokeAsync(c.Slug)">
+                                        Export
+                                    </button>
+                                }
+                                @if (OnReplayCrystal.HasDelegate)
+                                {
+                                    <button type="button"
+                                            class="sess-btn sess-btn--primary"
+                                            data-crystal-run="@c.Slug"
+                                            disabled="@(Busy || c.ActiveRevisionId is null)"
+                                            @onclick="() => ReplayCrystalAsync(c, crystalParamNames)">
+                                        @(isThisRunning ? "Running…" : "Run (0 tokens)")
+                                    </button>
+                                }
+                            }
+                        </div>
+                    </div>
+
+                    @if (c.IsUnverifiedImport)
+                    {
+                        @if (c.EffectiveQueriedEnvVars.Count > 0)
+                        {
+                            <p class="proc-panel__env-warn" role="note" data-crystal-env-vars="@c.Slug">
+                                Queries environment variables: <code>@string.Join(", ", c.EffectiveQueriedEnvVars)</code>
+                            </p>
+                        }
+                        <ol class="proc-panel__steps proc-panel__proposal-steps">
+                            @foreach (var s in c.Document.Steps)
+                            {
+                                <li><code>@FormatCrystalStepSummary(s)</code></li>
+                            }
+                        </ol>
+                    }
+
+                    @if (!c.IsUnverifiedImport && crystalParamNames.Length > 0)
+                    {
+                        <div class="proc-panel__params">
+                            @foreach (var paramName in crystalParamNames)
+                            {
+                                var pn = paramName;
+                                var inputId = $"crystal-param-{c.Slug}-{pn}";
+                                var currentVal = GetCrystalParamValue(c, pn);
+                                <label class="proc-panel__param" for="@inputId">
+                                    <span>@pn</span>
+                                    <input id="@inputId"
+                                           type="text"
+                                           class="proc-panel__input proc-panel__input--sm"
+                                           value="@currentVal"
+                                           disabled="@Busy"
+                                           @oninput="e => SetCrystalParamValue(c.Slug, pn, e.Value?.ToString() ?? string.Empty)" />
+                                </label>
+                            }
+                        </div>
+                    }
+
+                    <details class="proc-panel__details">
+                        <summary>Steps &amp; revision history (@c.EffectiveRevisions.Count)</summary>
+                        <ol class="proc-panel__steps">
+                            @foreach (var s in c.Document.Steps)
+                            {
+                                <li><code>@FormatCrystalStepSummary(s)</code></li>
+                            }
+                        </ol>
+                        @if (c.EffectiveRevisions.Count > 1)
+                        {
+                            <ul class="proc-panel__revisions">
+                                @foreach (var rev in c.EffectiveRevisions.Take(5))
+                                {
+                                    var r = rev;
+                                    <li>
+                                        <span title="@r.RevisionId">@r.RevisionId.ToString("N")[..8] · @r.State · @r.CreatedAt.ToLocalTime().ToString("g")</span>
+                                        @if (r.RevisionId != c.ActiveRevisionId && r.StepCount > 0 && r.VerifiedAt is not null && OnRollbackCrystal.HasDelegate)
+                                        {
+                                            <button type="button"
+                                                    class="sess-btn"
+                                                    data-crystal-rollback="@r.RevisionId.ToString("N")"
+                                                    disabled="@Busy"
+                                                    @onclick="() => OnRollbackCrystal.InvokeAsync((c.Slug, c.Version, r.RevisionId))">
+                                                Roll back
+                                            </button>
+                                        }
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    </details>
+                </li>
+            }
+        </ul>
+    }
+
+    @if (Procedures.Count == 0 && Crystals.Count == 0 && Proposals.Count == 0)
+    {
+        <p class="proc-panel__empty">No saved procedures for this repository yet. Run a repeatable command in chat, then click <strong>Verify &amp; save</strong> or type <code>/procedure save &lt;name&gt;</code>.</p>
+    }
+    else if (Procedures.Count > 0)
+    {
+        <ul class="proc-panel__list" aria-label="Saved repository procedures">
+            @foreach (var proc in Procedures)
+            {
+                var p = proc;
+                var paramNames = CodingProcedureSafetyPolicy.ExtractParameterNames(p.ActiveSteps);
+                var isThisRunning = Busy && string.Equals(ActiveProcedureSlug, p.Slug, StringComparison.OrdinalIgnoreCase);
+                <li class="proc-panel__item">
+                    <div class="proc-panel__item-head">
+                        <div class="proc-panel__item-meta">
+                            <strong>@p.Name</strong>
+                            <code class="proc-panel__slug">@p.Slug</code>
+                            <span class="proc-panel__badge">v@(p.Version)</span>
+                            <span class="proc-panel__badge">@p.ActiveSteps.Count @(p.ActiveSteps.Count == 1 ? "step" : "steps")</span>
+                            @if (p.HasUncertainOutcome)
+                            {
+                                <span class="proc-panel__badge proc-panel__badge--warn">Inspection required</span>
+                            }
+                            else if (p.ActiveRevisionId is null)
+                            {
+                                <span class="proc-panel__badge proc-panel__badge--warn">Needs repair</span>
+                            }
+                        </div>
+                        <div class="proc-panel__item-actions">
+                            @if (p.HasUncertainOutcome && OnResolveUncertainty.HasDelegate)
+                            {
+                                <button type="button"
+                                        class="sess-btn"
+                                        data-proc-unlock="@p.Slug"
+                                        disabled="@Busy"
+                                        title="Confirm you inspected the workspace after a timed-out step so you can roll back or re-save"
+                                        @onclick="() => OnResolveUncertainty.InvokeAsync((p.Slug, p.Version))">
+                                    Confirm inspected &amp; unlock
+                                </button>
+                            }
+                            else
+                            {
+                                <button type="button"
+                                        class="sess-btn sess-btn--primary"
+                                        data-proc-run="@p.Slug"
+                                        disabled="@Busy"
+                                        @onclick="() => ReplayAsync(p, paramNames)">
+                                    @(isThisRunning ? "Running…" : "Run (0 tokens)")
+                                </button>
+                            }
+                        </div>
+                    </div>
+                    @if (paramNames.Count > 0)
+                    {
+                        <div class="proc-panel__params">
+                            @foreach (var paramName in paramNames)
+                            {
+                                var pn = paramName;
+                                var inputId = $"proc-param-{p.Slug}-{pn}";
+                                var currentVal = GetParamValue(p, pn);
+                                <label class="proc-panel__param" for="@inputId">
+                                    <span>@pn</span>
+                                    <input id="@inputId"
+                                           type="text"
+                                           class="proc-panel__input proc-panel__input--sm"
+                                           value="@currentVal"
+                                           disabled="@Busy"
+                                           @oninput="e => SetParamValue(p.Slug, pn, e.Value?.ToString() ?? string.Empty)" />
+                                </label>
+                            }
+                        </div>
+                    }
+                    <details class="proc-panel__details">
+                        <summary>Steps &amp; revision history (@p.Revisions.Count)</summary>
+                        <ol class="proc-panel__steps">
+                            @foreach (var s in p.ActiveSteps)
+                            {
+                                <li><code>@s.Command</code></li>
+                            }
+                        </ol>
+                        @if (p.Revisions.Count > 1)
+                        {
+                            <ul class="proc-panel__revisions">
+                                @foreach (var rev in p.Revisions.Take(5))
+                                {
+                                    var r = rev;
+                                    <li>
+                                        <span title="@r.RevisionId">@r.RevisionId.ToString("N")[..8] · @r.State · @r.CreatedAt.ToLocalTime().ToString("g")</span>
+                                        @if (r.RevisionId != p.ActiveRevisionId && r.StepCount > 0 && r.VerifiedAt is not null && OnRollback.HasDelegate)
+                                        {
+                                            <button type="button"
+                                                    class="sess-btn"
+                                                    data-proc-rollback="@r.RevisionId.ToString("N")"
+                                                    disabled="@Busy"
+                                                    @onclick="() => OnRollback.InvokeAsync((p.Slug, p.Version, r.RevisionId))">
+                                                Roll back
+                                            </button>
+                                        }
+                                    </li>
+                                }
+                            </ul>
+                        }
+                    </details>
+                </li>
+            }
+        </ul>
+    }
+</section>
+
+@code {
+    [Parameter] public IReadOnlyList<CodingSavedProcedureSummary> Procedures { get; set; } = [];
+    [Parameter] public IReadOnlyList<CodingCrystalSummary> Crystals { get; set; } = [];
+    [Parameter] public IReadOnlyList<CrystalProposal> Proposals { get; set; } = [];
+    [Parameter] public CodingProcedureReplayResult? LastResult { get; set; }
+    [Parameter] public bool CanSaveCandidate { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public string? ActiveProcedureSlug { get; set; }
+    [Parameter] public string? ErrorMessage { get; set; }
+    [Parameter] public EventCallback<string> OnSave { get; set; }
+    [Parameter] public EventCallback<(string Slug, IReadOnlyDictionary<string, string>? Parameters)> OnReplay { get; set; }
+    [Parameter] public EventCallback<(string Slug, long ExpectedVersion, Guid TargetRevisionId)> OnRollback { get; set; }
+    [Parameter] public EventCallback<(string Slug, long ExpectedVersion)> OnResolveUncertainty { get; set; }
+    [Parameter] public EventCallback<string> OnRepairWithAi { get; set; }
+    [Parameter] public EventCallback<CrystalProposal> OnAcceptProposal { get; set; }
+    [Parameter] public EventCallback<string> OnDismissProposal { get; set; }
+    [Parameter] public EventCallback<(string Slug, IReadOnlyDictionary<string, string>? Parameters)> OnReplayCrystal { get; set; }
+    [Parameter] public EventCallback<string> OnVerifyImportedCrystal { get; set; }
+    [Parameter] public EventCallback<(string Slug, long ExpectedVersion, Guid TargetRevisionId)> OnRollbackCrystal { get; set; }
+    [Parameter] public EventCallback<(string Slug, long ExpectedVersion)> OnUnlockCrystal { get; set; }
+    [Parameter] public EventCallback<string> OnExportCrystal { get; set; }
+    [Parameter] public EventCallback<CodingCrystalSummary> OnPinCrystalAsAction { get; set; }
+    [Parameter] public EventCallback OnStop { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private readonly Dictionary<string, Dictionary<string, string>> _paramValues = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, string>> _crystalParamValues = new(StringComparer.OrdinalIgnoreCase);
+    private string _saveName = string.Empty;
+    private Guid? _lastClearedSaveRevisionId;
+
+    protected override void OnParametersSet()
+    {
+        if (LastResult is { IsReplay: false, Passed: true, RevisionId: { } revId } && revId != _lastClearedSaveRevisionId)
+        {
+            _lastClearedSaveRevisionId = revId;
+            _saveName = string.Empty;
+        }
+    }
+
+    private string GetParamValue(CodingSavedProcedureSummary proc, string paramName)
+    {
+        if (_paramValues.TryGetValue(proc.Slug, out var map) && map.TryGetValue(paramName, out var v))
+            return v;
+        return proc.DefaultParameters.TryGetValue(paramName, out var def) ? def : string.Empty;
+    }
+
+    private void SetParamValue(string slug, string paramName, string value)
+    {
+        if (!_paramValues.TryGetValue(slug, out var map))
+        {
+            map = new Dictionary<string, string>(StringComparer.Ordinal);
+            _paramValues[slug] = map;
+        }
+        map[paramName] = value;
+    }
+
+    private string GetCrystalParamValue(CodingCrystalSummary crystal, string paramName)
+    {
+        if (_crystalParamValues.TryGetValue(crystal.Slug, out var map) && map.TryGetValue(paramName, out var v))
+            return v;
+        if (crystal.Document.Parameters is not null
+            && crystal.Document.Parameters.TryGetValue(paramName, out var spec)
+            && spec.Default is not null)
+        {
+            return CrystalJsonNodes.TryGetString(spec.Default, out var s) ? s : spec.Default.ToJsonString();
+        }
+        return string.Empty;
+    }
+
+    private void SetCrystalParamValue(string slug, string paramName, string value)
+    {
+        if (!_crystalParamValues.TryGetValue(slug, out var map))
+        {
+            map = new Dictionary<string, string>(StringComparer.Ordinal);
+            _crystalParamValues[slug] = map;
+        }
+        map[paramName] = value;
+    }
+
+    private Task SaveAsync()
+    {
+        var name = _saveName.Trim();
+        if (name.Length == 0) return Task.CompletedTask;
+        return OnSave.InvokeAsync(name);
+    }
+
+    private Task ReplayAsync(CodingSavedProcedureSummary proc, IReadOnlyList<string> paramNames)
+    {
+        if (paramNames.Count == 0)
+            return OnReplay.InvokeAsync((proc.Slug, null));
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pn in paramNames)
+        {
+            var val = GetParamValue(proc, pn).Trim();
+            if (val.Length > 0) map[pn] = val;
+        }
+        return OnReplay.InvokeAsync((proc.Slug, map.Count > 0 ? map : null));
+    }
+
+    private Task ReplayCrystalAsync(CodingCrystalSummary crystal, IReadOnlyList<string> paramNames)
+    {
+        if (paramNames.Count == 0)
+            return OnReplayCrystal.InvokeAsync((crystal.Slug, null));
+
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pn in paramNames)
+        {
+            var val = GetCrystalParamValue(crystal, pn).Trim();
+            if (val.Length > 0) map[pn] = val;
+        }
+        return OnReplayCrystal.InvokeAsync((crystal.Slug, map.Count > 0 ? map : null));
+    }
+
+    private static string FormatElapsedSeconds(double elapsedMs)
+    {
+        var secs = Math.Max(0, elapsedMs) / 1000.0;
+        return secs >= 10 ? $"{secs:0}s" : $"{secs:0.0}s";
+    }
+
+    private static string FormatTokenCount(double tokens)
+    {
+        var t = Math.Max(0, tokens);
+        if (t >= 1000)
+            return $"{t / 1000.0:0.#}k tok";
+        return $"{t:0} tok";
+    }
+
+    private static string FormatCrystalStepSummary(CrystalStep step)
+    {
+        var tmpl = step.Bindings?.FirstOrDefault(static b => b.Kind == CrystalBindingKind.Template)?.Template;
+        if (!string.IsNullOrWhiteSpace(tmpl))
+            return $"{step.ToolId}: {tmpl}";
+        if (step.Arguments.TryGetPropertyValue("command", out var cmd) && CrystalJsonNodes.TryGetString(cmd, out var cmdStr))
+            return $"{step.ToolId}: {cmdStr}";
+        if (step.Arguments.TryGetPropertyValue("path", out var path) && CrystalJsonNodes.TryGetString(path, out var pathStr))
+            return $"{step.ToolId}: {pathStr}";
+        return $"{step.ToolId} ({CrystalWireNames.ToWire(step.SideEffect)})";
+    }
+}

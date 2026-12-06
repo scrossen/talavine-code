@@ -10,7 +10,7 @@
                 <button type="button" class="sess-btn" @onclick="Close">Close</button>
             </header>
 
-            <p class="sess-muted">Both models answer the same prompt at the same time. They can read the workspace.</p>
+            <p class="sess-muted">Both panes answer the same question.</p>
 
             <div class="sess-split-dialog__modes" role="radiogroup" aria-label="Comparison mode">
                 <label class="sess-split-dialog__mode @(_mode == SideBySideComparisonMode.ModelVersus ? "sess-split-dialog__mode--active" : "")">
@@ -23,11 +23,25 @@
                            @onchange="() => _mode = SideBySideComparisonMode.ContextEngineAb" />
                     <span><strong>Context Engine test</strong> · Same model, Left ON vs. Right OFF</span>
                 </label>
+                <label class="sess-split-dialog__mode @(_mode == SideBySideComparisonMode.MarkdownCrystal ? "sess-split-dialog__mode--active" : "")">
+                    <input type="radio" name="sbs-mode" checked="@(_mode == SideBySideComparisonMode.MarkdownCrystal)"
+                           @onchange="() => _mode = SideBySideComparisonMode.MarkdownCrystal" />
+                    <span><strong>Crystal test</strong> · Compare answers and input tokens on one model</span>
+                </label>
             </div>
 
-            @if (_mode == SideBySideComparisonMode.ContextEngineAb)
+            @if (_mode != SideBySideComparisonMode.ModelVersus)
             {
-                <p class="sess-muted">The same model runs with <strong>Context Engine ON</strong> on the left and <strong>Context Engine OFF</strong> on the right. Shortcut <span class="sc-mono">@($"/{SideBySideComparisonParser.ContextEngineCommandName}")</span>.</p>
+                @if (_mode == SideBySideComparisonMode.MarkdownCrystal)
+                {
+                    <label for="sbs-markdown">Workspace Markdown file</label>
+                    <input id="sbs-markdown" class="sc-input" placeholder="docs/guide.md" @bind="_markdownFile" @bind:event="oninput" />
+                    <p class="sess-muted">One answer uses the full document. The other uses its crystal query results. Both use the selected model without workspace tools.</p>
+                }
+                else
+                {
+                    <p class="sess-muted">The same model runs with <strong>Context Engine ON</strong> on the left and <strong>Context Engine OFF</strong> on the right. Shortcut <span class="sc-mono">@($"/{SideBySideComparisonParser.ContextEngineCommandName}")</span>.</p>
+                }
                 <div class="sess-split-dialog__row">
                     <label for="sbs-single-lane">Model / lane</label>
                     <select id="sbs-single-lane" class="sess-lane-select" @bind="_leftLane" @bind:after="ResetLeftModel">
@@ -74,6 +88,16 @@
                 <textarea id="sbs-prompt" class="sc-input" rows="4" @ref="_promptInput" @bind="_prompt" @bind:event="oninput"></textarea>
             </div>
 
+            <label class="sess-split-dialog__check">
+                <input id="sbs-blind-mode" type="checkbox" @bind="_blindMode" />
+                <span><strong>Blind mode</strong> — hide model and Context Engine labels until I pick a winner</span>
+            </label>
+
+            @if (WinSummary?.FormatBriefLine() is { } winLine)
+            {
+                <p class="sess-muted sess-split-dialog__wins" role="status">@winLine</p>
+            }
+
             @if (_error is not null)
             {
                 <p class="sess-error" role="alert">@_error</p>
@@ -81,7 +105,7 @@
 
             <footer class="sess-split-dialog__footer">
                 <button type="button" class="sess-btn sess-btn--primary" @onclick="SubmitAsync">
-                    @(_mode == SideBySideComparisonMode.ContextEngineAb ? "Run Context Engine test" : "Run model comparison")
+                    @(_mode == SideBySideComparisonMode.ContextEngineAb ? "Run Context Engine test" : _mode == SideBySideComparisonMode.MarkdownCrystal ? "Run crystal test" : "Run model comparison")
                 </button>
             </footer>
         </div>
@@ -93,6 +117,7 @@
     [Parameter] public string? CurrentLane { get; set; }
     [Parameter] public string? CurrentModel { get; set; }
     [Parameter] public bool DefaultContextEngineEnabled { get; set; } = true;
+    [Parameter] public SideBySideWinSummary? WinSummary { get; set; }
     [Parameter] public EventCallback<SideBySideComparisonRequest> OnStartComparison { get; set; }
 
     private bool _open;
@@ -101,7 +126,9 @@
     private string _rightLane = "";
     private string _leftModel = "";
     private string _rightModel = "";
+    private bool _blindMode;
     private string _prompt = "";
+    private string _markdownFile = "";
     private string? _error;
     private ElementReference _promptInput;
     private bool _focusPrompt;
@@ -174,9 +201,29 @@
 
         SideBySideComparisonRequest req;
         var leftModel = string.IsNullOrWhiteSpace(_leftModel) ? left.Model : _leftModel.Trim();
-        if (_mode == SideBySideComparisonMode.ContextEngineAb)
+        if (_mode == SideBySideComparisonMode.MarkdownCrystal)
         {
-            req = SideBySideComparisonParser.CreateContextEngineAbRequest(prompt, choices, left.Name, leftModel);
+            if (left.IsNative)
+            {
+                _error = "Choose an API or tool-loop model for a crystal test.";
+                return;
+            }
+            if (!SideBySideComparisonParser.IsMarkdownFile(_markdownFile.Trim()))
+            {
+                _error = "Enter a workspace .md or .markdown file.";
+                return;
+            }
+            req = SideBySideComparisonParser.CreateCrystalRequest(_markdownFile.Trim(), prompt, left.Name, leftModel, _blindMode);
+        }
+        else if (_mode == SideBySideComparisonMode.ContextEngineAb)
+        {
+            var modelTag = string.IsNullOrWhiteSpace(leftModel) ? left.Name : leftModel;
+            req = new SideBySideComparisonRequest(
+                SideBySideComparisonMode.ContextEngineAb,
+                prompt,
+                new SideBySidePaneSpec($"Context Engine ON · {modelTag}", left.Name, leftModel, ContextEngineEnabled: true),
+                new SideBySidePaneSpec($"Context Engine OFF · {modelTag}", left.Name, leftModel, ContextEngineEnabled: false),
+                BlindMode: _blindMode);
         }
         else
         {
@@ -192,7 +239,8 @@
                 SideBySideComparisonMode.ModelVersus,
                 prompt,
                 new SideBySidePaneSpec($"{left.Name} ({leftModel})", left.Name, leftModel, DefaultContextEngineEnabled),
-                new SideBySidePaneSpec($"{right.Name} ({rightModel})", right.Name, rightModel, DefaultContextEngineEnabled));
+                new SideBySidePaneSpec($"{right.Name} ({rightModel})", right.Name, rightModel, DefaultContextEngineEnabled),
+                BlindMode: _blindMode);
         }
 
         _open = false;

@@ -23,6 +23,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
     /// <summary>The app's state once built (crash handlers report through it without resolving services).</summary>
     internal static AppState? Instance { get; private set; }
 
+    private readonly SwarmCore.Coding.Procedures.CrystalTraceObserver _crystalTraces = new();
     private readonly Dictionary<string, ConversationRunner> _runners = new();
     private readonly object _gate = new();
     private readonly SemaphoreSlim _workspaceGate = new(1, 1);
@@ -150,6 +151,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         // an open repository, and every workspace shares the same store instance (one file under SWARMCODE_HOME).
         MemoryStore = new SwarmCode.Hosting.Memory.FilePersonalMemoryStore(paths);
         InitializeActions(credentialStore);
+        InitializeCrystals();
         MemoryOptions = SwarmCode.Hosting.Memory.SwarmCodePersonalMemoryRegistration.BindOptions(configuration);
         MemoryScope = SwarmCode.Hosting.Memory.SwarmCodeMemoryScope.ForCurrentUser();
         var memoryAvailability = new SwarmCode.Hosting.Memory.SwarmCodeMemoryAvailability(preferences);
@@ -161,6 +163,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         // Saved sessions across every repository, for the History view: search works without an open workspace;
         // a model-written summary needs the open workspace's lanes (WorkSummaryService lives in its services).
         History = new ConversationHistorySource(paths, sessions);
+        ComparisonWins = new SwarmCode.Hosting.Comparison.FileSideBySideWinStore(paths);
 
         // One agent team for the app: the Agents view lists agents across workspace switches, and each open workspace
         // binds its session host to it while it runs.
@@ -221,6 +224,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
             SelfImprovement = SelfImprovementAvailable,
             ConfigureServices = services =>
             {
+                services.AddSingleton(_crystalTraces);
                 services.AddSingleton(_runtimeWork);
                 services.AddSingleton(_desktopReads);
                 services.AddSingleton(_runAdmission);
@@ -247,6 +251,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
                 services.AddSingleton<SwarmCore.PersonalMemory.IPersonalMemoryStore>(MemoryStore);
                 services.AddSingleton<SwarmCore.Coding.Memory.IRepoMemoryProposalStore>(RepoMemoryProposals);
                 RegisterActionsInWorkspace(services);
+                RegisterCrystalsInWorkspace(services);
                 services.AddSingleton(Schedules!);
                 if (SelfImprovementAvailable) services.AddSingleton(SelfImprovementBacklog!);
                 if (SelfImprovementReporter is not null) services.AddSingleton(SelfImprovementReporter);
@@ -834,6 +839,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
 
     /// <summary>Saved sessions across every repository, with their turns, for the History view (no workspace needed).</summary>
     public ConversationHistorySource History { get; }
+    public SwarmCode.Hosting.Comparison.FileSideBySideWinStore ComparisonWins { get; }
     public UserSettingsFile UserSettings { get; }
     public WorkspaceHostManager Workspaces { get; }
     public UiPermissionBroker PermissionBroker => _broker;
@@ -1247,6 +1253,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         await _goalMailboxServer.DisposeAsync().ConfigureAwait(false);
         Workspaces.Changed -= OnWorkspaceActivityChanged;
         Preferences.Changed -= OnPreferencesChanged;
+        DisposeCrystals();
         if (_activityShells is not null) _activityShells.Changed -= OnShellActivityChanged;
         _learningLifetime.Cancel();
         await _learningWorkspaceTask.ConfigureAwait(false);

@@ -69,6 +69,9 @@ public static partial class ContinualObjectiveRequestForm
                 && NominalListConjunction().Split(clause).Length == coordinated.Length
                 && coordinated.Skip(1).All(part => DeterminedQuestionTerm().IsMatch(part.Trim())))
                 return IsSingleInformationClause(coordinated[0]);
+            if (NominalListConjunction().Split(clause).Length == coordinated.Length
+                && IsCoordinatedQuestionWithNominalList(coordinated, clause.EndsWith('?')))
+                return true;
             // Questions can carry another instruction just as imperatives can.
             // Ambiguous coordinated noun lists take the semantic audit path;
             // a question word cannot waive a later independent action.
@@ -84,6 +87,46 @@ public static partial class ContinualObjectiveRequestForm
         return sentence.EndsWith('?')
                && AuxiliaryQuestion().IsMatch(sentence)
                && !PoliteCommand().IsMatch(sentence);
+    }
+
+    private static bool IsCoordinatedQuestionWithNominalList(string[] parts, bool endsWithQuestionMark)
+    {
+        var sawInformationClause = false;
+        var inQuestion = false;
+        var prevEndedWithDeterminedNoun = false;
+
+        foreach (var rawPart in parts)
+        {
+            var part = rawPart.Trim();
+            if (part.Length == 0) return false;
+
+            if (InformationClause().IsMatch(part) && !PoliteCommand().IsMatch(part))
+            {
+                sawInformationClause = true;
+                inQuestion = QuestionOpening().IsMatch(part);
+                prevEndedWithDeterminedNoun = EndsWithDeterminedNoun().IsMatch(part);
+                continue;
+            }
+
+            if (inQuestion && DeterminedQuestionTerm().IsMatch(part))
+            {
+                prevEndedWithDeterminedNoun = true;
+                continue;
+            }
+
+            if (inQuestion
+                && SingleQuestionTerm().IsMatch(part)
+                && (endsWithQuestionMark || prevEndedWithDeterminedNoun)
+                && !SingleWordImperative().IsMatch(part))
+            {
+                prevEndedWithDeterminedNoun = false;
+                continue;
+            }
+
+            return false;
+        }
+
+        return sawInformationClause;
     }
 
     private static bool TrySkipLeadIn(ref string clause)
@@ -154,4 +197,10 @@ public static partial class ContinualObjectiveRequestForm
 
     [GeneratedRegex(@"\s+and\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NominalListConjunction();
+
+    [GeneratedRegex(@"(?:^|\s)(?:my|your|his|her|its|our|their|this|that|these|those|a|an|the)\s+\p{L}+\??$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex EndsWithDeterminedNoun();
+
+    [GeneratedRegex(@"^(?:stop|continue|proceed|wait|retry|reply|send|delete|remove|erase|clear|purge|archive|submit|publish|post|run|execute|fix|repair|apply|cancel|close|upload|download|email|mail|draft|write|edit|update|save|create|open|check|verify|test|build|deploy|install|sync|refresh|restart|quit|exit|act|do)\??$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SingleWordImperative();
 }

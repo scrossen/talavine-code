@@ -12,6 +12,7 @@ public sealed record OllamaInstalledModel(string Name, string Digest, long SizeB
 {
     public bool HasInstalledWeights { get; init; }
     public bool SupportsTools => Capabilities.Contains("tools", StringComparer.OrdinalIgnoreCase);
+    public bool SupportsVision => Capabilities.Contains("vision", StringComparer.OrdinalIgnoreCase);
 }
 public sealed record OllamaInventory(string Version, IReadOnlyList<OllamaInstalledModel> Models);
 public sealed record OllamaPullProgress(string Status, long Completed, long Total)
@@ -123,6 +124,27 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
     /// <summary>A small real tool-call probe, not a coding benchmark or a grant of tool authority.</summary>
     public async Task<OllamaModelTest> TestAsync(string endpoint, string model, CancellationToken ct = default) =>
         (await TestCoreAsync(endpoint, model, null, null, ct).ConfigureAwait(false)).AsModelTest();
+
+    /// <summary>Removes an installed model from the local Ollama server via its native DELETE /api/delete endpoint.</summary>
+    public async Task DeleteModelAsync(string endpoint, string model, CancellationToken ct = default)
+    {
+        endpoint = ValidateEndpoint(endpoint);
+        model = NormalizeModel(model);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var client = Client();
+        using var request = new HttpRequestMessage(HttpMethod.Delete, endpoint + "/api/delete")
+        {
+            Content = JsonContent.Create(new { model })
+        };
+        using var response = await client.SendAsync(request, timeout.Token).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
+            throw new InvalidOperationException(
+                $"Ollama could not delete '{model}' ({(int)response.StatusCode}): {body}");
+        }
+    }
 
     public async Task<OllamaModelTest> TestExactAsync(string endpoint, string model, string expectedDigest, Action checkBeforeDispatch, CancellationToken ct) =>
         (await ProbeExactAsync(endpoint, model, expectedDigest, checkBeforeDispatch, ct).ConfigureAwait(false)).AsModelTest();

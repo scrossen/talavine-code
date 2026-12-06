@@ -388,4 +388,60 @@ public sealed class SessionActivityTests : BunitContext
             jobStartedUtc: At.UtcDateTime);
         Assert.Equal("with Ollama/Qwen3.8-27B (Waiting for the local model slot)", waitingSlot.Action);
     }
+
+    [Fact]
+    public void Live_heartbeat_renders_while_busy_and_falls_back_during_quiet_periods()
+    {
+        var checkedAt = At.AddMinutes(3).UtcDateTime;
+        var withSubprocess = SessionActivityView.Create(
+            running: true,
+            jobState: "Running",
+            goal: null,
+            entries: [new ToolCallEntry { ToolCallId = "cmd-1", ToolName = "run_command", AtUtc = At.UtcDateTime }],
+            phase: "working",
+            useGoalState: false,
+            jobStartedUtc: At.UtcDateTime,
+            heartbeat: "Still working · running notarytool submit (2m 34s) — process alive",
+            heartbeatAtUtc: checkedAt);
+
+        Assert.Equal("Running a command", withSubprocess.Action);
+        Assert.Equal("Still working · running notarytool submit (2m 34s) — process alive", withSubprocess.Heartbeat);
+
+        var view = Render<SessionActivity>(p => p
+            .Add(c => c.Inline, true)
+            .Add(c => c.Activity, withSubprocess)
+            .Add(c => c.Elapsed, TimeSpan.FromMinutes(10)));
+
+        var heartbeatEl = view.Find("[data-testid=session-heartbeat]");
+        Assert.Contains("Heartbeat", heartbeatEl.TextContent);
+        Assert.Contains("running notarytool submit (2m 34s)", heartbeatEl.TextContent);
+        Assert.Contains("checked", heartbeatEl.TextContent);
+        Assert.Contains("10m 0s", view.Find(".sess-current__telemetry").TextContent);
+
+        // Quiet-period fallback when no native process monitor heartbeat has arrived yet (e.g. API/engine turn).
+        var fallback = SessionActivityView.Create(
+            running: true,
+            jobState: "Running",
+            goal: null,
+            entries: [],
+            phase: "working",
+            useGoalState: false,
+            jobStartedUtc: At.UtcDateTime,
+            lastProgressEventUtc: At.UtcDateTime,
+            nowUtc: At.AddSeconds(45).UtcDateTime);
+
+        Assert.NotNull(fallback.Heartbeat);
+        Assert.Contains("45s since last update", fallback.Heartbeat);
+
+        // Completed runs never show a live heartbeat strip.
+        var finished = SessionActivityView.Create(
+            running: false,
+            jobState: "Completed",
+            goal: null,
+            entries: [],
+            useGoalState: false,
+            heartbeat: "Still working · stale",
+            heartbeatAtUtc: checkedAt);
+        Assert.Null(finished.Heartbeat);
+    }
 }

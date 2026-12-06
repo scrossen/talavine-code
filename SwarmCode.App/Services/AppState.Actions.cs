@@ -1,8 +1,18 @@
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using SwarmCode.Hosting;
 using SwarmCode.Hosting.Actions;
+using SwarmCode.Hosting.Procedures;
+using SwarmCore.Abstractions.Security;
+using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding.Actions;
+using SwarmCore.Coding.Permissions;
+using SwarmCore.Coding.Procedures;
 using SwarmCore.Coding.Tools.BackgroundShell;
+using SwarmCore.Missions;
 using SwarmCore.Services.Abstractions;
+using FileCodingActionStore = SwarmCode.Hosting.Actions.FileCodingActionStore;
 
 namespace SwarmCode.App.Services;
 
@@ -20,6 +30,9 @@ public sealed partial class AppState
 
     /// <summary>Shared zero-token-by-default Action execution engine (shared across UI, slash commands, and agent tools).</summary>
     public CodingActionRunner ActionRunner { get; private set; } = default!;
+
+    /// <summary>Native <c>crystal/0.1</c> executor for Crystal actions backed by <see cref="CrystalRuntime"/>.</summary>
+    public CodingCrystalActionExecutor ActionCrystalExecutor { get; private set; } = default!;
 
     /// <summary>Fast 1-shot natural-language Action builder/editor (no repo scan or multi-turn coding loop).</summary>
     public CodingActionAuthoringService ActionAuthoring { get; private set; } = default!;
@@ -40,6 +53,18 @@ public sealed partial class AppState
         var backgroundStarter = new SwarmCodeActionBackgroundStarter(() => Workspace?.Services.GetService<BackgroundShellManager>());
         var llmCallback = new SwarmCodeActionLlmCallback(() => Workspace?.Services);
         var builtInHandler = new DesktopBuiltInActionHandler(this);
+        ActionCrystalExecutor = new CodingCrystalActionExecutor(
+            procedureStoreProvider: () => Workspace?.Services.GetService<IAgentProcedureStore>(),
+            shellExecutor: CodingProcedureHostExecutor.ExecuteAsync,
+            permissionPolicyResolver: async (workRoot, ct) =>
+            {
+                var services = Workspace?.Services;
+                var mode = Preferences.Current.Mode;
+                if (services is not null)
+                    return await SwarmCodePermissions.PolicyAsync(mode, services, repositoryRoot: workRoot, ct: ct).ConfigureAwait(false);
+                return await RepositoryPermissionRules.ReadForWorkspaceAsync(workRoot, mode, userRules: null, approvals: null, ct: ct).ConfigureAwait(false);
+            },
+            protectedPathsProvider: () => Workspace?.Services.GetService<IOptions<SandboxOptions>>()?.Value.ProtectedPaths?.ToArray() ?? []);
 
         ActionRunner = new CodingActionRunner(
             ActionStore,
@@ -47,7 +72,8 @@ public sealed partial class AppState
             () => credentialStore,
             () => llmCallback,
             () => backgroundStarter,
-            () => builtInHandler);
+            () => builtInHandler,
+            () => ActionCrystalExecutor);
 
         ActionAuthoring = new CodingActionAuthoringService(
             ActionStore,
@@ -75,6 +101,7 @@ public sealed partial class AppState
     {
         services.AddSingleton<ICodingActionStore>(ActionStore);
         services.AddSingleton(ActionScriptHost);
+        services.AddSingleton<ICodingActionCrystalExecutor>(ActionCrystalExecutor);
         services.AddSingleton(ActionRunner);
         services.AddSingleton(ActionAuthoring);
     }
@@ -87,6 +114,7 @@ public sealed partial class AppState
         string? sessionId = null,
         string? sessionLane = null,
         string? sessionModel = null,
+        CodingActionScope? preferredScope = null,
         CancellationToken ct = default)
     {
         if (Workspace is null)
@@ -111,7 +139,7 @@ public sealed partial class AppState
 
         var repoRoot = HasProject ? RepositoryRoot : null;
         return await Task.Run(() => ActionAuthoring.AuthorAsync(
-            new CodingActionAuthoringRequest(prompt, repoRoot, lane, model), ct), ct).ConfigureAwait(false);
+            new CodingActionAuthoringRequest(prompt, repoRoot, lane, model, preferredScope), ct), ct).ConfigureAwait(false);
     }
 
     private void OnActionsChanged()
@@ -139,9 +167,44 @@ public sealed partial class AppState
         PendingActionPrompt = prompt;
     }
 
-    /// <summary>Lists all Global and active Project actions (with personal pins resolved).</summary>
+    /// <summary>Lists all Global and active Project actions (with personal pins resolved) off the UI dispatcher.</summary>
     public Task<IReadOnlyList<CodingActionResolved>> ListActionsAsync(string? repositoryRoot = null, CancellationToken ct = default)
-        => ActionStore.ListAsync(repositoryRoot ?? RepositoryRoot, ct);
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(() => ActionStore.ListAsync(repo, ct), ct);
+    }
+
+    /// <summary>Gets a single resolved Action off the UI dispatcher.</summary>
+    public Task<CodingActionResolved?> GetActionAsync(string actionId, CodingActionScope? scope = null, string? repositoryRoot = null, CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(() => ActionStore.GetAsync(actionId, scope, repo, ct), ct);
+    }
+
+    /// <summary>Approves a project Action for its exact content SHA-256 off the UI dispatcher.</summary>
+    public Task ApproveProjectActionAsync(string repositoryRoot, string actionId, string contentSha256, CancellationToken ct = default)
+        => Task.Run(() => ActionStore.ApproveProjectActionAsync(repositoryRoot, actionId, contentSha256, ct), ct);
+
+    /// <summary>Updates UI placements or hidden state for an Action off the UI dispatcher.</summary>
+    public Task<CodingActionResolved> SetActionPlacementsAsync(
+        string actionId,
+        CodingActionScope scope,
+        IReadOnlyList<CodingActionPlacement> placements,
+        bool personalOverrideOnly,
+        bool hidden = false,
+        string? repositoryRoot = null,
+        CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(() => ActionStore.SetPlacementsAsync(actionId, scope, repo, placements, personalOverrideOnly, hidden, ct), ct);
+    }
+
+    /// <summary>Deletes (or hides if default-installed) an Action off the UI dispatcher.</summary>
+    public Task<bool> DeleteActionAsync(string actionId, CodingActionScope scope, string? repositoryRoot = null, CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(() => ActionStore.DeleteAsync(actionId, scope, repo, ct), ct);
+    }
 
     /// <summary>Runs an action immediately in the active session's checkout/worktree (or the open repository).</summary>
     public async Task<CodingActionRunResult> RunActionAsync(
@@ -152,6 +215,8 @@ public sealed partial class AppState
         string? sessionModel = null,
         IReadOnlyDictionary<string, string>? arguments = null,
         bool bypassApproval = false,
+        bool confirmed = false,
+        bool isUserInitiated = true,
         CancellationToken ct = default)
     {
         var effectiveSessionId = sessionId ?? _activeSessionId;
@@ -183,18 +248,109 @@ public sealed partial class AppState
             SessionModel = model,
             Arguments = arguments,
             BypassRepoApproval = bypassApproval,
+            Confirmed = confirmed,
+            IsUserInitiated = isUserInitiated,
         }, ct), ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Imports a portable <c>crystal/0.1</c> JSON document as a Talavine Code Action off the UI dispatcher.</summary>
+    public Task<CodingActionResolved> ImportCrystalActionAsync(
+        string crystalJson,
+        CodingActionScope scope,
+        string? overrideId = null,
+        string? repositoryRoot = null,
+        CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(async () =>
+        {
+            var def = CodingActionCrystalBridge.FromPortableCrystal(crystalJson, scope, overrideId);
+            // Imported Project Crystals MUST go through the explicit approval gate before running.
+            return await ActionStore.SaveAsync(def, repo, expectedRevision: null, ct, autoApproveProject: false).ConfigureAwait(false);
+        }, ct);
+    }
+
+    /// <summary>Exports a deterministic Crystal or Commands Action as portable zero-secret <c>crystal/0.1</c> JSON off the UI dispatcher.</summary>
+    public Task<string> ExportCrystalActionAsync(
+        string actionId,
+        CodingActionScope? scope = null,
+        string? repositoryRoot = null,
+        CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        return Task.Run(async () =>
+        {
+            var existing = await ActionStore.GetAsync(actionId, scope, repo, ct).ConfigureAwait(false)
+                ?? throw new InvalidOperationException($"Action '{actionId}' was not found.");
+            var (_, json) = CodingActionCrystalBridge.ToPortableCrystal(existing.Definition, indented: true);
+            return json;
+        }, ct);
+    }
+
+    /// <summary>Promotes a verified learned Crystal into a pinned Talavine Code Action off the UI dispatcher.</summary>
+    public Task<CodingActionResolved> PromoteProcedureToActionAsync(
+        CodingCrystalSummary crystal,
+        CodingActionScope scope = CodingActionScope.Project,
+        string? repositoryRoot = null,
+        CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        var effectiveScope = scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repo)
+            ? CodingActionScope.Global
+            : scope;
+        return Task.Run(async () =>
+        {
+            var def = CodingActionCrystalBridge.FromLearnedProcedure(crystal, effectiveScope);
+            return await ActionStore.SaveAsync(def, repo, expectedRevision: null, ct).ConfigureAwait(false);
+        }, ct);
+    }
+
+    /// <summary>Promotes a verified learned procedure history into a pinned Talavine Code Action off the UI dispatcher.</summary>
+    public Task<CodingActionResolved> PromoteProcedureToActionAsync(
+        AgentProcedureHistory history,
+        CodingActionScope scope = CodingActionScope.Project,
+        string? repositoryRoot = null,
+        CancellationToken ct = default)
+    {
+        var repo = repositoryRoot ?? RepositoryRoot;
+        var effectiveScope = scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repo)
+            ? CodingActionScope.Global
+            : scope;
+        return Task.Run(async () =>
+        {
+            var def = CodingActionCrystalBridge.FromLearnedProcedure(history, effectiveScope);
+            return await ActionStore.SaveAsync(def, repo, expectedRevision: null, ct).ConfigureAwait(false);
+        }, ct);
     }
 
     /// <summary>Builds a concise natural-language handoff prompt when an action fails and the user clicks "Fix with Agent".</summary>
     public static string BuildFailureHandoffPrompt(CodingActionRunProgress run)
     {
-        var tail = string.IsNullOrWhiteSpace(run.Output)
+        var scrubbedOutput = CredentialPatterns.Scrub(run.Output ?? "", "[redacted]");
+        var tail = string.IsNullOrWhiteSpace(scrubbedOutput)
             ? ""
-            : run.Output.Length <= 4000 ? run.Output : "…\n" + run.Output[^4000..];
+            : scrubbedOutput.Length <= 4000 ? scrubbedOutput : "…\n" + scrubbedOutput[^4000..];
+        var scrubbedError = CredentialPatterns.Scrub(run.Error ?? "Unknown error", "[redacted]");
+
+        var repairSection = "";
+        if (run.RepairPacket is { } packet)
+        {
+            var packetJson = CredentialPatterns.Scrub(JsonSerializer.Serialize(packet, CodingActionJson.Options), "[redacted]");
+            if (packetJson.Length > 6000)
+                packetJson = packetJson[..6000] + "\n…";
+            repairSection = $"""
+
+            Crystal FailureCode: `{run.FailureCode ?? packet.FailureCode}`
+            Scrubbed CrystalRepairPacket:
+            ```json
+            {packetJson}
+            ```
+            """;
+        }
+
         return $"""
             The Action "{run.ActionName}" (`{run.ActionId}`, {run.Scope.ToString().ToLowerInvariant()} scope) failed.
-            Error: {run.Error ?? "Unknown error"}
+            Error: {scrubbedError}{repairSection}
 
             Output:
             ```

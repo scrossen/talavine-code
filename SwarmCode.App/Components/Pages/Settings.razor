@@ -350,6 +350,66 @@
     </section>
     </SettingsDialog>
     <SettingsDialog Open="@OpenDialog" Id="connections" Title="Connected apps and tools" Description="MCP servers and your account connectors." Filter="@_settingsSearch" Message="@_message" IsError="@_messageIsError">
+    <section class="sc-card" data-testid="ecosystem-bridges-card">
+        <div class="sc-row sc-row--between">
+            <div>
+                <h2 class="sc-card__title">Talavine family bridges</h2>
+                <p class="sc-card__copy">Each tool works on its own. Connect your local Talavine data hub, your hosted Talavine CRM, or paired SwarmSpan computers when a coding task needs context or another machine. <a href="@SwarmCore.Abstractions.Ecosystem.SwarmProductFamily.TogetherUrl" target="_blank" rel="noopener">How all 4 connect ↗</a></p>
+            </div>
+            <button type="button" class="sc-btn sc-btn--sm" disabled="@(_busy || State.AnyTurnRunning)" @onclick="RefreshMcpServersAsync">Check status</button>
+        </div>
+        <div class="sc-list">
+            <div class="sc-list__row">
+                <div class="sc-grow">
+                    <div>
+                        <strong>Talavine</strong>
+                        <span class="sc-chip @(HasTalavineBridge ? "sc-chip--ok" : _ecosystemSnapshot?.Talavine.IsBridgeReady == true ? "sc-chip--warn" : "")">
+                            @(HasTalavineBridge ? "Connected" : _ecosystemSnapshot?.Talavine.StatusLabel ?? "Optional")
+                        </span>
+                    </div>
+                    <div class="sc-muted">
+                        @(HasTalavineBridge
+                            ? "Connected in mcp-servers.json. Sessions can search permitted emails, files, and notes."
+                            : _ecosystemSnapshot?.Talavine.IsBridgeReady == true
+                                ? "Running on this computer. Connect in one click so sessions can ask across your hub."
+                                : "Open Talavine on this computer to connect its live app bridge, or add Talavine from its MCP Connectors page.")
+                    </div>
+                </div>
+                @if (_ecosystemSnapshot?.Talavine.IsBridgeReady == true)
+                {
+                    <button type="button" class="sc-btn sc-btn--primary sc-btn--sm" data-testid="connect-running-talavine"
+                            disabled="@(_busy || State.AnyTurnRunning)" @onclick="ConnectRunningTalavineAsync">
+                        @(HasTalavineBridge ? "Reconnect" : "Connect running Talavine")
+                    </button>
+                }
+            </div>
+            <div class="sc-list__row">
+                <div class="sc-grow">
+                    <div>
+                        <strong>Talavine CRM</strong>
+                        <span class="sc-chip @(HasCrmBridge ? "sc-chip--ok" : "")">@(HasCrmBridge ? "Connected" : "Hosted OAuth")</span>
+                    </div>
+                    <div class="sc-muted">Sign in over OAuth 2.1 MCP to read permitted customer tickets, deals, and context, or build JSON Extension SDK packages for <code>/extensions</code>.</div>
+                </div>
+                <input class="sc-input sc-input--mono" style="max-width: 18rem;" aria-label="Talavine CRM MCP endpoint"
+                       placeholder="https://crm.talavine.com/mcp" @bind="_crmMcpEndpoint" />
+                <button type="button" class="sc-btn sc-btn--sm" data-testid="connect-crm-oauth"
+                        disabled="@(_busy || State.AnyTurnRunning)" @onclick="ConnectCrmOAuthAsync">
+                    Sign in to CRM
+                </button>
+            </div>
+            <div class="sc-list__row">
+                <div class="sc-grow">
+                    <div>
+                        <strong>SwarmSpan</strong>
+                        <span class="sc-chip @(_ecosystemSnapshot?.SwarmSpan.IsBridgeReady == true ? "sc-chip--ok" : "")">@(_ecosystemSnapshot?.SwarmSpan.StatusLabel ?? "LAN peers")</span>
+                    </div>
+                    <div class="sc-muted">@(_ecosystemSnapshot?.SwarmSpan.StatusDetail ?? "Pair Macs and Windows PCs in SwarmSpan to delegate builds, native checks, and file transfers.")</div>
+                </div>
+                <a class="sc-btn sc-btn--sm" href="/peers">Open Peers</a>
+            </div>
+        </div>
+    </section>
     <section class="sc-card">
         <h2 class="sc-card__title">Connected data (MCP servers)</h2>
         <p class="sc-card__copy">
@@ -1329,6 +1389,12 @@ pytest
 
     private List<SwarmCode.Hosting.Mcp.ExternalMcpServer> _mcpServers = [];
     private List<string> _mcpProblems = [];
+    private SwarmCore.Abstractions.Ecosystem.SwarmLocalEcosystemSnapshot? _ecosystemSnapshot;
+    private string _crmMcpEndpoint = SwarmCore.Abstractions.Ecosystem.SwarmProductFamily.DefaultCrmMcpEndpoint;
+    private bool HasTalavineBridge => _mcpServers.Any(s => string.Equals(s.Name, "talavine", StringComparison.OrdinalIgnoreCase));
+    private bool HasCrmBridge => _ecosystemSnapshot?.CodeHasCrmMcpConfigured == true
+        || _mcpServers.Any(s => string.Equals(s.Name, "crm", StringComparison.OrdinalIgnoreCase)
+            || (s.Url is not null && s.Url.Contains(".crm.talavine.com", StringComparison.OrdinalIgnoreCase)));
     private string _mcpTransport = "stdio";
     private bool _mcpHttp => string.Equals(_mcpTransport, "http", StringComparison.Ordinal);
     private string _mcpUrl = "";
@@ -1344,9 +1410,53 @@ pytest
 
     private async Task RefreshMcpServersAsync()
     {
-        var snapshot = await Task.Run(() => McpFile.Read());
+        var (snapshot, ecosystem) = await Task.Run(() =>
+        {
+            var env = SwarmCore.Abstractions.Ecosystem.SwarmLocalEnvironment.FromCurrentProcess() with
+            {
+                SwarmCodeHomeOverride = State.Paths.RootDirectory,
+            };
+            return (McpFile.Read(), SwarmCore.Abstractions.Ecosystem.SwarmProductFamily.ProbeLocalEcosystem(env));
+        });
         _mcpServers = [.. snapshot.Servers];
         _mcpProblems = [.. snapshot.Problems];
+        _ecosystemSnapshot = ecosystem;
+    }
+
+    private async Task ConnectRunningTalavineAsync()
+    {
+        _busy = true;
+        try
+        {
+            var connectedApps = State.Workspace?.Services.GetService(typeof(SwarmCode.Hosting.Apps.ConnectedApps)) as SwarmCode.Hosting.Apps.ConnectedApps
+                ?? new SwarmCode.Hosting.Apps.ConnectedApps(State.Paths, State.Vault);
+            var summary = await Task.Run(() => connectedApps.ConnectAsync("talavine", name: null, tokenSecret: null, scope: null));
+            await RefreshMcpServersAsync();
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, summary, summary + " (Saved, but the repository failed to reload.)");
+        }
+        catch (Exception ex) { Show("Could not connect to Talavine: " + ex.Message, true); }
+        finally { _busy = false; }
+    }
+
+    private async Task ConnectCrmOAuthAsync()
+    {
+        var endpoint = _crmMcpEndpoint.Trim();
+        if (endpoint.Length == 0) { Show("Enter your Talavine CRM MCP URL (for example https://crm.talavine.com/mcp).", true); return; }
+        if (!endpoint.EndsWith("/mcp", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(endpoint, UriKind.Absolute, out var baseUri))
+            endpoint = baseUri.AbsoluteUri.TrimEnd('/') + "/mcp";
+        _busy = true;
+        try
+        {
+            var connectedApps = State.Workspace?.Services.GetService(typeof(SwarmCode.Hosting.Apps.ConnectedApps)) as SwarmCode.Hosting.Apps.ConnectedApps
+                ?? new SwarmCode.Hosting.Apps.ConnectedApps(State.Paths, State.Vault);
+            var summary = await Task.Run(() => connectedApps.ConnectOAuthAsync(endpoint, "crm", ""));
+            await RefreshMcpServersAsync();
+            var ok = await State.ReloadWorkspaceAsync();
+            ShowRuntimeSaved(ok, summary, summary + " (Saved, but the repository failed to reload.)");
+        }
+        catch (Exception ex) { Show("Could not sign in to Talavine CRM: " + ex.Message, true); }
+        finally { _busy = false; }
     }
 
     private async Task SaveMcpServerAsync()

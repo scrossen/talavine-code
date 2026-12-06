@@ -6,16 +6,23 @@
 {
     var (left, right) = Comparison.Snapshot();
     var running = IsActive(left) || IsActive(right);
+    var hidden = Comparison.LabelsHidden;
+    var leftSideName = hidden ? "Option A" : "Left";
+    var rightSideName = hidden ? "Option B" : "Right";
     <section class="sess-split" aria-label="Side-by-side comparison">
         <header class="sess-split__header">
             <div class="sess-split__title-group">
                 <span class="sess-split__mode-badge">
-                    @(Comparison.Request.Mode == SideBySideComparisonMode.ContextEngineAb ? "Context Engine test · ON vs. OFF" : "Model vs. Model")
+                    @SideBySideComparisonRecord.Describe(Comparison.Request.Mode)
                 </span>
-                @if (Comparison.Request.Mode == SideBySideComparisonMode.ContextEngineAb)
+                @if (hidden)
                 {
-                    <span class="sess-split__badge sess-split__badge--ce-on">Left: Context Engine ON</span>
-                    <span class="sess-split__badge sess-split__badge--ce-off">Right: Context Engine OFF</span>
+                    <span class="sess-split__badge sess-split__badge--blind">Blind mode · labels hidden</span>
+                }
+                else if (Comparison.Request.Mode == SideBySideComparisonMode.ContextEngineAb)
+                {
+                    <span class="sess-split__badge @(left.ContextEngineEnabled == true ? "sess-split__badge--ce-on" : "sess-split__badge--ce-off")">Left: Context Engine @(left.ContextEngineEnabled == true ? "ON" : "OFF")</span>
+                    <span class="sess-split__badge @(right.ContextEngineEnabled == true ? "sess-split__badge--ce-on" : "sess-split__badge--ce-off")">Right: Context Engine @(right.ContextEngineEnabled == true ? "ON" : "OFF")</span>
                 }
                 else
                 {
@@ -27,6 +34,10 @@
                 <span class="sess-split__prompt" title="@Comparison.Request.Prompt">@Comparison.Request.Prompt</span>
             </div>
             <div class="sess-split__actions">
+                @if (hidden)
+                {
+                    <button type="button" class="sess-btn" data-sbs-reveal @onclick="() => Comparison.RevealLabels()">Reveal labels</button>
+                }
                 <button type="button" class="sess-btn" @onclick="CopyMarkdownAsync">@(_copied ? "Copied!" : "Copy Markdown")</button>
                 @if (running)
                 {
@@ -41,8 +52,8 @@
         }
 
         <div class="sess-split__grid">
-            @RenderPane("Left", left, Comparison.CancelLeft)
-            @RenderPane("Right", right, Comparison.CancelRight)
+            @RenderPane(leftSideName, left, hidden, Comparison.CancelLeft)
+            @RenderPane(rightSideName, right, hidden, Comparison.CancelRight)
         </div>
 
         @if (!running)
@@ -52,26 +63,54 @@
             var canCombine = canLeft && canRight;
             <footer class="sess-split__footer" aria-label="Comparison summary">
                 <div class="sess-split__footer-stats">
-                    <span><strong>Elapsed:</strong> Left @FormatSeconds(left.Elapsed) vs. Right @FormatSeconds(right.Elapsed)</span>
-                    <span><strong>Tools:</strong> Left @left.CompletedToolCalls vs. Right @right.CompletedToolCalls</span>
-                    <span><strong>Tokens:</strong> Left @FormatTokens(left.TotalTokens) vs. Right @FormatTokens(right.TotalTokens)
+                    <span><strong>Elapsed:</strong> @leftSideName @FormatSeconds(left.Elapsed) vs. @rightSideName @FormatSeconds(right.Elapsed)</span>
+                    <span><strong>Tools:</strong> @leftSideName @left.CompletedToolCalls vs. @rightSideName @right.CompletedToolCalls</span>
+                    @if (Comparison.Request.Mode == SideBySideComparisonMode.MarkdownCrystal)
+                    {
+                        <span data-crystal-input><strong>Input tokens:</strong> @leftSideName @SideBySideComparisonRecord.ReportedInput(left) vs. @rightSideName @SideBySideComparisonRecord.ReportedInput(right)</span>
+                    }
+                    <span><strong>Tokens:</strong> @leftSideName @FormatTokens(left.TotalTokens) vs. @rightSideName @FormatTokens(right.TotalTokens)
                         @(left.Status == SideBySidePaneStatus.Completed && right.Status == SideBySidePaneStatus.Completed ? FormatTokenDelta(left.TotalTokens, right.TotalTokens) : "")</span>
                 </div>
-                @if (OnContinue.HasDelegate && (canLeft || canRight))
+                @if ((OnImplement.HasDelegate || OnContinue.HasDelegate) && (canLeft || canRight))
                 {
-                    <div class="sess-split__continue" role="group" aria-label="Continue session from comparison">
-                        <button type="button" class="sess-btn" data-sbs-continue="left"
-                                disabled="@(!CanContinue || !canLeft)"
-                                title="Close split and continue the session using the Left answer"
-                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Left)">Continue with Left</button>
-                        <button type="button" class="sess-btn" data-sbs-continue="right"
-                                disabled="@(!CanContinue || !canRight)"
-                                title="Close split and continue the session using the Right answer"
-                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Right)">Continue with Right</button>
-                        <button type="button" class="sess-btn sess-btn--primary" data-sbs-continue="combine"
-                                disabled="@(!CanContinue || !canCombine)"
-                                title="Close split and ask the active model to combine the strongest parts of both answers"
-                                @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Combine)">Combine best of both</button>
+                    <div class="sess-split__footer-actions">
+                        @if (OnImplement.HasDelegate)
+                        {
+                            <div class="sess-split__continue" role="group" aria-label="Pick winner and implement">
+                                <span class="sess-muted">Pick winner &amp; implement:</span>
+                                <button type="button" class="sess-btn sess-btn--primary" data-sbs-implement="left"
+                                        disabled="@(!CanContinue || !canLeft)"
+                                        title="Pick @leftSideName as the winner, reveal labels, and implement it now"
+                                        @onclick="() => OnImplement.InvokeAsync(SideBySideContinueChoice.Left)">Pick @leftSideName &amp; implement</button>
+                                <button type="button" class="sess-btn sess-btn--primary" data-sbs-implement="right"
+                                        disabled="@(!CanContinue || !canRight)"
+                                        title="Pick @rightSideName as the winner, reveal labels, and implement it now"
+                                        @onclick="() => OnImplement.InvokeAsync(SideBySideContinueChoice.Right)">Pick @rightSideName &amp; implement</button>
+                                <button type="button" class="sess-btn sess-btn--accent-soft" data-sbs-implement="combine"
+                                        disabled="@(!CanContinue || !canCombine)"
+                                        title="Combine the strongest parts of both answers and implement them now"
+                                        @onclick="() => OnImplement.InvokeAsync(SideBySideContinueChoice.Combine)">Combine &amp; implement</button>
+                            </div>
+                        }
+                        @if (OnContinue.HasDelegate)
+                        {
+                            <div class="sess-split__continue" role="group" aria-label="Continue session from comparison">
+                                <span class="sess-muted">Or continue in chat:</span>
+                                <button type="button" class="sess-btn" data-sbs-continue="left"
+                                        disabled="@(!CanContinue || !canLeft)"
+                                        title="Close split and continue the session using the @leftSideName answer"
+                                        @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Left)">Continue with @leftSideName</button>
+                                <button type="button" class="sess-btn" data-sbs-continue="right"
+                                        disabled="@(!CanContinue || !canRight)"
+                                        title="Close split and continue the session using the @rightSideName answer"
+                                        @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Right)">Continue with @rightSideName</button>
+                                <button type="button" class="sess-btn" data-sbs-continue="combine"
+                                        disabled="@(!CanContinue || !canCombine)"
+                                        title="Close split and ask the active model to combine the strongest parts of both answers"
+                                        @onclick="() => OnContinue.InvokeAsync(SideBySideContinueChoice.Combine)">Combine best of both</button>
+                            </div>
+                        }
                     </div>
                 }
             </footer>
@@ -84,6 +123,7 @@
     [Parameter] public bool? DefaultContextEngineEnabled { get; set; }
     [Parameter] public bool CanContinue { get; set; } = true;
     [Parameter] public EventCallback<SideBySideContinueChoice> OnContinue { get; set; }
+    [Parameter] public EventCallback<SideBySideContinueChoice> OnImplement { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
 
     private SideBySideComparisonSession? _subscribed;
@@ -115,8 +155,18 @@
 
     private async Task TickAsync(PeriodicTimer timer, SideBySideComparisonSession comparison)
     {
-        while (await timer.WaitForNextTickAsync() && ReferenceEquals(_subscribed, comparison) && comparison.IsRunning)
-            StateHasChanged();
+        try
+        {
+            while (await timer.WaitForNextTickAsync() && ReferenceEquals(_subscribed, comparison) && comparison.IsRunning)
+                StateHasChanged();
+        }
+        finally
+        {
+            if (ReferenceEquals(_ticker, timer))
+                StopTicker();
+            else
+                timer.Dispose();
+        }
     }
 
     private void StopTicker()
@@ -149,24 +199,31 @@
         _copyFailed = !copied;
     }
 
-    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane, Action cancel) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant()">
+    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane, bool hidden, Action cancel) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant()">
         <header class="sess-split__pane-header">
             <div class="sess-split__pane-heading">
-                <strong class="sess-split__pane-label">@(pane.ModelDisplay ?? pane.Label)</strong>
+                <strong class="sess-split__pane-label">@(hidden ? sideLabel : (pane.ModelDisplay ?? pane.Label))</strong>
                 <div class="sess-split__pane-badges">
-                    <span class="sess-split__badge">@sideLabel</span>
-                    @{ var effectiveCe = ResolveContextEngineState(pane.ContextEngineEnabled); }
-                    @if (effectiveCe is true)
+                    @if (!hidden)
                     {
-                        <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
-                    }
-                    else if (effectiveCe is false)
-                    {
-                        <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
-                    }
-                    else
-                    {
-                        <span class="sess-split__badge">Context Engine: app setting</span>
+                        <span class="sess-split__badge">@sideLabel</span>
+                        @if (Comparison.Request.Mode == SideBySideComparisonMode.MarkdownCrystal)
+                        {
+                            <span class="sess-split__badge">@pane.Label</span>
+                        }
+                        var effectiveCe = ResolveContextEngineState(pane.ContextEngineEnabled);
+                        @if (effectiveCe is true)
+                        {
+                            <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
+                        }
+                        else if (effectiveCe is false)
+                        {
+                            <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
+                        }
+                        else
+                        {
+                            <span class="sess-split__badge">Context Engine: app setting</span>
+                        }
                     }
                     <span class="sess-split__badge sess-split__badge--status">@StatusText(pane.Status)</span>
                 </div>
@@ -178,7 +235,7 @@
                 {
                     <span>· @pane.TotalTokens.ToString("N0") tok</span>
                 }
-                @if (pane.ContextSourceCount > 0)
+                @if (!hidden && pane.ContextSourceCount > 0)
                 {
                     <span>· @pane.ContextSourceCount context source@(pane.ContextSourceCount == 1 ? "" : "s")</span>
                 }

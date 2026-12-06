@@ -132,6 +132,9 @@ public sealed record DirectApiProviderPack
     public IReadOnlyList<string> ModelScoutSuggested { get; init; } = [];
     public IReadOnlyList<string> AutomaticMeteredCandidates { get; init; } = [];
     public int QualificationPriority { get; init; } = 100;
+    public decimal? DefaultCacheReadMultiplier { get; init; }
+    public decimal? DefaultCacheCreationMultiplier { get; init; }
+    public decimal? DefaultLongCacheCreationMultiplier { get; init; }
     /// <summary>
     /// Reviewed billing fact: true only when the provider never bills an input
     /// token (including a prompt-cache write) above the model's listed input
@@ -141,6 +144,17 @@ public sealed record DirectApiProviderPack
     /// </summary>
     public bool ListedPricesBoundCost { get; init; }
 }
+
+public sealed record ProviderContextPriceTier(
+    int MinInputTokens,
+    decimal InputCostPer1K,
+    decimal OutputCostPer1K);
+
+public sealed record ProviderOffPeakPricing(
+    int StartHourUtc,
+    int EndHourUtc,
+    decimal InputMultiplier,
+    decimal OutputMultiplier);
 
 /// <summary>
 /// Reviewed bootstrap facts for a model listed by a provider pack. Live catalog
@@ -159,6 +173,11 @@ public sealed record ProviderModelFacts
     public int? MaxContextTokens { get; init; }
     public decimal? InputCostPer1K { get; init; }
     public decimal? OutputCostPer1K { get; init; }
+    public decimal? CacheReadMultiplier { get; init; }
+    public decimal? CacheCreationMultiplier { get; init; }
+    public decimal? LongCacheCreationMultiplier { get; init; }
+    public IReadOnlyList<ProviderContextPriceTier>? ContextPricingTiers { get; init; }
+    public ProviderOffPeakPricing? OffPeakSchedule { get; init; }
     public string? Description { get; init; }
     public string? RecommendedFor { get; init; }
 }
@@ -1003,6 +1022,10 @@ public static class ProviderPackCatalog
             || direct.ModelFacts.Any(item =>
                 IsMutableModelAlias(item.Key)
                 && (item.Value.InputCostPer1K is not null || item.Value.OutputCostPer1K is not null))
+            || !ValidCacheMultipliers(
+                direct.DefaultCacheReadMultiplier,
+                direct.DefaultCacheCreationMultiplier,
+                direct.DefaultLongCacheCreationMultiplier)
             || direct.QualificationPriority is < 0 or > 1000)
         {
             throw new InvalidDataException($"{pack.ProviderName} direct API provider pack is invalid.");
@@ -1020,9 +1043,52 @@ public static class ProviderPackCatalog
            && (facts.MaxContextTokens is null or >= 1 and <= 10_000_000)
            && (facts.InputCostPer1K is null or >= 0m and <= 10_000m)
            && (facts.OutputCostPer1K is null or >= 0m and <= 10_000m)
+           && ValidCacheMultipliers(
+               facts.CacheReadMultiplier,
+               facts.CacheCreationMultiplier,
+               facts.LongCacheCreationMultiplier)
+           && ValidContextPricingTiers(facts.ContextPricingTiers)
+           && ValidOffPeakSchedule(facts.OffPeakSchedule)
            && IsBoundedText(facts.DisplayName, 200)
            && IsBoundedText(facts.Description, 500)
            && IsBoundedText(facts.RecommendedFor, 300);
+
+    private static bool ValidCacheMultipliers(
+        decimal? cacheRead,
+        decimal? cacheCreation,
+        decimal? longCacheCreation)
+        => (cacheRead is null or >= 0m and <= 1m)
+           && (cacheCreation is null or >= 0m and <= 5m)
+           && (longCacheCreation is null or >= 0m and <= 5m);
+
+    private static bool ValidContextPricingTiers(IReadOnlyList<ProviderContextPriceTier>? tiers)
+    {
+        if (tiers is null) return true;
+        var previousThreshold = 0;
+        foreach (var tier in tiers)
+        {
+            if (tier.MinInputTokens < 1
+                || tier.MinInputTokens > 10_000_000
+                || tier.MinInputTokens <= previousThreshold
+                || tier.InputCostPer1K < 0m
+                || tier.InputCostPer1K > 10_000m
+                || tier.OutputCostPer1K < 0m
+                || tier.OutputCostPer1K > 10_000m)
+            {
+                return false;
+            }
+            previousThreshold = tier.MinInputTokens;
+        }
+        return true;
+    }
+
+    private static bool ValidOffPeakSchedule(ProviderOffPeakPricing? schedule)
+        => schedule is null
+           || (schedule.StartHourUtc is >= 0 and <= 23
+               && schedule.EndHourUtc is >= 0 and <= 23
+               && schedule.StartHourUtc != schedule.EndHourUtc
+               && schedule.InputMultiplier is > 0m and <= 1m
+               && schedule.OutputMultiplier is > 0m and <= 1m);
 
     private static bool IsBoundedText(string? value, int maxLength)
         => value is null

@@ -211,17 +211,11 @@ public interface ICodingTurnOrchestrator
 
 /// <summary>
 /// Optional host seam: rewrites the provider transcript so the next lane does not read a
-/// previous lane's refusal verbatim. The default file and in-memory session stores in a
-/// host implement this; without it the orchestrator leaves the transcript as is.
+/// previous lane's refusal verbatim. Inherits <see cref="IAgentTranscriptRewriter"/> so
+/// shared agent orchestration and coding orchestration use one contract.
 /// </summary>
-public interface ITranscriptRewriter
+public interface ITranscriptRewriter : IAgentTranscriptRewriter
 {
-    /// <summary>
-    /// Replaces the text of the most recent assistant message whose text equals (or contains)
-    /// <paramref name="matchText"/> with <paramref name="replacementText"/>. Tool receipts are kept.
-    /// Returns false when no such message exists.
-    /// </summary>
-    Task<bool> ReplaceLastAssistantTextAsync(string conversationId, string matchText, string replacementText, CancellationToken ct = default);
 }
 
 /// <summary>Emitted before a lane's turn starts.</summary>

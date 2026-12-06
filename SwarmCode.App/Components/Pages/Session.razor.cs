@@ -4,6 +4,8 @@ using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using SwarmCode.App.Services;
 using SwarmCode.Hosting;
+using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Chat;
 using SwarmCore.Chat.Components;
 using SwarmCore.Coding.Comparison;
 using SwarmCore.Coding.Routing;
@@ -37,7 +39,9 @@ public partial class Session
         new(CodingGoalCommand.Name, CodingGoalCommand.Description),
         new("compare", "Send one prompt to two or more models you pick; they review each other and a judge settles disagreements: /compare [prompt]"),
         new("versus", "Compare two models side by side with identical settings: /versus gemini-cli vs codex: <prompt>"),
+        new(SideBySideComparisonParser.CrystalCommandName, "Compare full Markdown and crystal answers: /crystal-test docs/guide.md: your question"),
         new(SideBySideComparisonParser.ContextEngineCommandName, "Compare Context Engine ON vs. OFF on the same model and prompt"),
+        new(SwarmCore.Coding.Procedures.CodingProcedureSlashParser.CommandName, "Save, replay (0 tokens), roll back, verify, or import/export learned procedures: /procedure [list | save <name> | run <slug> [k=v ...] | rollback <slug> <rev> | unlock <slug> | verify <slug> | export <slug> <path> | import <path>]"),
         new("review", "Same as /compare"),
         new("diff", "Open the Changes panel"),
         new("status", "Refresh git status"),
@@ -122,6 +126,8 @@ public partial class Session
     private bool _attachmentsBusy;
     private string _model = "", _sendMode = "queue";
     private IReadOnlyList<string> _models = [];
+    private readonly Dictionary<string, SwarmCore.Abstractions.LlmRouting.LlmModelCatalog> _laneCatalogs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _laneCatalogErrors = new(StringComparer.Ordinal);
     private IReadOnlyDictionary<string, IReadOnlyList<string>> _catalogEfforts = new Dictionary<string, IReadOnlyList<string>>();
     private bool _modelsLoading, _showArtifacts;
     private string? _modelError, _artifactPath;
@@ -379,6 +385,7 @@ public partial class Session
                     RegisterSessionBuiltInActionHost();
                     await LoadCustomCommandsAsync(_session.RepositoryRoot);
                     await LoadSessionActionsAsync(_session.RepositoryRoot);
+                    await RefreshProceduresAndCandidateAsync();
                     SyncSessionActionRun();
                     await LoadModelsAsync();
                     _forceScroll = true;
@@ -433,6 +440,7 @@ public partial class Session
             _draft = "";
             _attachments = [];
             _attachmentsBusy = false;
+            ResetProceduresState();
         }
         if (_runner is { } runner)
         {
@@ -486,7 +494,7 @@ public partial class Session
                 _appChangedDuringAttach = true;
                 return;
             }
-            if (App.IsOpeningWorkspace) { RequestRender(); return; }
+            if (_openingProject || App.IsOpeningWorkspace) { RequestRender(); return; }
             var root = App.Workspace?.RepositoryRoot;
             // Stale when the open repository changed, the session's runner was swapped, or a background run's runner
             // appeared for a session this page could not attach yet (its workspace was still being created).
@@ -558,6 +566,7 @@ public partial class Session
             if (!await RefreshSessionRecordAsync(SessionId)) return;
             _lane = ResolveLane(_session?.LaneName);
             await LoadSessionActionsAsync(_session?.RepositoryRoot ?? App.RepositoryRoot);
+            await RefreshProceduresAndCandidateAsync();
             App.NotifyActionsMayHaveChangedOnDisk();
             await LoadModelsAsync();
             StateHasChanged();
@@ -684,6 +693,17 @@ public partial class Session
             StartSideBySide(sbsRequest!);
             return;
         }
+        string? crystalEvidence = null;
+        if (!leadingFile && !text.StartsWith('@') && !runner.IsRunning && attachments.Length == 0 && !runner.PlanMode)
+        {
+            var crystal = await TryRunExplicitCrystalCommandAsync(text);
+            if (crystal.Handled)
+            {
+                draftSend?.Complete(true, retireFiles: false);
+                return;
+            }
+            crystalEvidence = crystal.Evidence;
+        }
         if (!leadingFile && text.StartsWith('@'))
         {
             var split = text.IndexOfAny([' ', '\t', '\n']);
@@ -721,7 +741,7 @@ public partial class Session
             CompleteComposerSend(accepted, raw ?? text, attachments, composerGeneration, draftRevision, draftSend);
             return;
         }
-        await StartTurnAsync(runner, text, lane, attachments, composerGeneration, draftRevision, raw ?? text, draftSend);
+        await StartTurnAsync(runner, text, lane, attachments, composerGeneration, draftRevision, raw ?? text, draftSend, crystalEvidence);
     }
 
     private async Task TogglePlanMode()
@@ -749,12 +769,12 @@ public partial class Session
     }
 
     private async Task StartTurnAsync(ConversationRunner? runner, string text, string? lane,
-        IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments, int composerGeneration, long draftRevision, string restoreText, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend = null)
+        IReadOnlyList<SwarmCore.Coding.Files.CodingAttachment> attachments, int composerGeneration, long draftRevision, string restoreText, SwarmCore.Coding.Files.SessionComposerDraftStore.Send? draftSend = null, string? crystalEvidence = null)
     {
         if (runner is null || !CanDeliverTo(runner)) return;
         var prefs = App.Preferences.Current;
         var model = string.Equals(lane, _lane, StringComparison.OrdinalIgnoreCase) ? _model : Lanes.FirstOrDefault(l => l.Name == lane)?.Model;
-        if (!runner.TrySend(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments: attachments))
+        if (!runner.TrySend(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments: attachments, crystalEvidence: crystalEvidence))
         {
             var accepted = await runner.EnqueueAsync(text, lane, prefs.Mode, prefs.HandOffOnRefusal, model, attachments);
             CompleteComposerSend(accepted, restoreText, attachments, composerGeneration, draftRevision, draftSend);
@@ -933,18 +953,22 @@ public partial class Session
                 if (_compare is not null) await _compare.OpenAsync(arg);
                 break;
             case "versus":
+            case SideBySideComparisonParser.CrystalCommandName:
             case SideBySideComparisonParser.ContextEngineCommandName:
                 if (string.IsNullOrWhiteSpace(arg))
                 {
                     _sideBySideDialog?.Open(mode: command == "versus"
                         ? SideBySideComparisonMode.ModelVersus
-                        : SideBySideComparisonMode.ContextEngineAb);
+                        : command == SideBySideComparisonParser.CrystalCommandName ? SideBySideComparisonMode.MarkdownCrystal : SideBySideComparisonMode.ContextEngineAb);
                 }
                 else if (SideBySideComparisonParser.TryParseSlashCommand(command, arg, Lanes, _lane, _model, out var slashSbs, out var slashSbsErr))
                 {
                     if (slashSbsErr is not null) AddNote("warn", slashSbsErr);
                     else StartSideBySide(slashSbs!);
                 }
+                break;
+            case SwarmCore.Coding.Procedures.CodingProcedureSlashParser.CommandName:
+                await HandleProcedureSlashCommandAsync(arg);
                 break;
             case "diff":
                 _showChanges = true;
@@ -1132,6 +1156,7 @@ public partial class Session
     private SwarmCore.Coding.Comparison.SideBySideComparisonSession? _sideBySide;
     private ConversationRunner? _sideBySideRunner;
     private SwarmCore.Coding.Comparison.SideBySideComparisonRecord? _sideBySideResults;
+    private SwarmCore.Coding.Comparison.SideBySideWinSummary? _sideBySideWinSummary;
 
     private bool EffectiveContextEngineEnabled
         => App.Preferences.Current.ContextEngineEnabled
@@ -1140,7 +1165,29 @@ public partial class Session
     private void OpenSideBySide()
     {
         if (CanDeliverTo(_runner) && !ComparisonInProgress && _runner?.IsRunning == false)
+        {
+            RefreshSideBySideWinSummary();
             _sideBySideDialog?.Open(_draft, SwarmCore.Coding.Comparison.SideBySideComparisonMode.ModelVersus);
+        }
+    }
+
+    private void RefreshSideBySideWinSummary()
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var summary = await App.ComparisonWins.ReadSummaryAsync().ConfigureAwait(false);
+                if (_disposed) return;
+                await InvokeAsync(() =>
+                {
+                    if (_disposed) return;
+                    _sideBySideWinSummary = summary;
+                    StateHasChanged();
+                });
+            }
+            catch { }
+        });
     }
 
     private void OpenSideBySideResults(SwarmCore.Coding.Comparison.SideBySideComparisonRecord record)
@@ -1149,19 +1196,37 @@ public partial class Session
     private void CloseSideBySideResults()
         => _sideBySideResults = null;
 
+    private void RevealSavedSideBySideLabels(SwarmCore.Coding.Comparison.SideBySideComparisonRecord record)
+    {
+        var revealed = record.WithLabelsRevealed();
+        _sideBySideResults = revealed;
+        _runner?.RecordSideBySideComparison(revealed);
+    }
+
     private Task ContinueFromActiveSideBySideAsync(SwarmCore.Coding.Comparison.SideBySideContinueChoice choice)
     {
         if (_sideBySide is not { } split || split.IsRunning) return Task.CompletedTask;
-        return ContinueFromSideBySideAsync(split.ToRecord(), choice);
+        return ContinueFromSideBySideAsync(split.ToRecord(), choice, SwarmCore.Coding.Comparison.SideBySideContinueAction.Continue);
+    }
+
+    private Task ImplementFromActiveSideBySideAsync(SwarmCore.Coding.Comparison.SideBySideContinueChoice choice)
+    {
+        if (_sideBySide is not { } split || split.IsRunning) return Task.CompletedTask;
+        return ContinueFromSideBySideAsync(split.ToRecord(), choice, SwarmCore.Coding.Comparison.SideBySideContinueAction.Implement);
     }
 
     private Task ContinueFromSavedSideBySideAsync(
         (SwarmCore.Coding.Comparison.SideBySideComparisonRecord Record, SwarmCore.Coding.Comparison.SideBySideContinueChoice Choice) args)
-        => ContinueFromSideBySideAsync(args.Record, args.Choice);
+        => ContinueFromSideBySideAsync(args.Record, args.Choice, SwarmCore.Coding.Comparison.SideBySideContinueAction.Continue);
+
+    private Task ImplementFromSavedSideBySideAsync(
+        (SwarmCore.Coding.Comparison.SideBySideComparisonRecord Record, SwarmCore.Coding.Comparison.SideBySideContinueChoice Choice) args)
+        => ContinueFromSideBySideAsync(args.Record, args.Choice, SwarmCore.Coding.Comparison.SideBySideContinueAction.Implement);
 
     private async Task ContinueFromSideBySideAsync(
         SwarmCore.Coding.Comparison.SideBySideComparisonRecord record,
-        SwarmCore.Coding.Comparison.SideBySideContinueChoice choice)
+        SwarmCore.Coding.Comparison.SideBySideContinueChoice choice,
+        SwarmCore.Coding.Comparison.SideBySideContinueAction action)
     {
         var runner = _runner;
         if (runner is null || !CanDeliverTo(runner) || runner.IsRunning || ComparisonInProgress)
@@ -1175,12 +1240,37 @@ public partial class Session
             return;
         }
 
-        var plan = record.BuildContinuation(choice);
+        var winEntry = SwarmCore.Coding.Comparison.SideBySideWinEntry.FromRecord(record, choice, action);
+        var decided = record.WithWinner(choice, action);
+        var plan = decided.BuildContinuation(choice, action);
         var sessionId = SessionId;
         var generation = _composerGeneration;
+        var temporary = _session?.Temporary == true;
 
         CloseSideBySide();
         _sideBySideResults = null;
+
+        // Persist the chosen winner (and revealed labels) onto the transcript card after closing the live split.
+        runner.RecordSideBySideComparison(decided);
+
+        if (!temporary)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await App.ComparisonWins.RecordAsync(winEntry).ConfigureAwait(false);
+                    var summary = await App.ComparisonWins.ReadSummaryAsync().ConfigureAwait(false);
+                    if (_disposed) return;
+                    await InvokeAsync(() =>
+                    {
+                        if (_disposed) return;
+                        _sideBySideWinSummary = summary;
+                    });
+                }
+                catch { }
+            });
+        }
 
         var sendLane = string.IsNullOrEmpty(_lane) ? null : _lane;
         var sendModel = _model.Length > 0 ? _model : null;
@@ -1215,6 +1305,8 @@ public partial class Session
         }
 
         _notes.Clear();
+        if (action == SwarmCore.Coding.Comparison.SideBySideContinueAction.Implement && runner.PlanMode)
+            AddNote("info", "Plan first is on, so this run stays read-only. Turn off Plan first if you want edits applied directly.");
         _forceScroll = true;
         StateHasChanged();
     }
@@ -1255,6 +1347,7 @@ public partial class Session
         session.Start(orchestrator, workspace, permissions: null, localInferenceOnly: owner.LocalInferenceOnly || owner.InheritedLocalInferenceOnly,
             ownerSessionId: owner.Id, suppressSavedChats: owner.Temporary,
             bindTurn: (turn, ct) => SwarmCodePermissions.BindComparisonTurnAsync(turn, mode, host.Services, owner, ct),
+            crystalBenchmark: host.Services.GetService<MarkdownCrystalBenchmark>(),
             releasePane: async id =>
             {
                 await using var scope = host.Services.CreateAsyncScope();
@@ -1262,6 +1355,8 @@ public partial class Session
                 await services.GetRequiredService<IConversationStore>().DeleteAsync(id).ConfigureAwait(false);
                 await services.GetRequiredService<FileAgentSessionStore>().ClearAsync(id).ConfigureAwait(false);
                 await services.GetRequiredService<SwarmCore.Agent.ToolUseEngine.IPendingToolCallJournal>().ClearAsync(id).ConfigureAwait(false);
+                services.GetService<SwarmCore.Coding.Context.CodingWorkingSetStore>()?.Clear(id);
+                services.GetService<SwarmCore.Coding.Context.CodingContextTelemetryStore>()?.Clear(id);
             });
     }
 
@@ -1297,16 +1392,18 @@ public partial class Session
 
     private static string FormatSideBySideCardSummary(SwarmCore.Coding.Comparison.SideBySideComparisonRecord rec)
     {
-        static string SideBrief(string side, SwarmCore.Coding.Comparison.SideBySidePaneSnapshot p)
+        var hidden = rec.LabelsHidden;
+        static string SideBrief(string side, bool hideLabel, SwarmCore.Coding.Comparison.SideBySidePaneSnapshot p)
         {
             var elapsed = p.Elapsed.TotalSeconds < 60
                 ? $"{p.Elapsed.TotalSeconds:0.0}s"
                 : $"{(int)p.Elapsed.TotalMinutes}m {p.Elapsed.Seconds:00}s";
             var tok = p.TotalTokens > 0 ? $" · {p.TotalTokens:N0} tok" : "";
-            return $"{side}: {p.Label} ({elapsed} · {p.CompletedToolCalls} tool{(p.CompletedToolCalls == 1 ? "" : "s")}{tok})";
+            var label = hideLabel ? side : $"{side}: {p.Label}";
+            return $"{label} ({elapsed} · {p.CompletedToolCalls} tool{(p.CompletedToolCalls == 1 ? "" : "s")}{tok})";
         }
 
-        var summary = $"{SideBrief("Left", rec.Left)}  vs.  {SideBrief("Right", rec.Right)}";
+        var summary = $"{SideBrief(hidden ? "Option A" : "Left", hidden, rec.Left)}  vs.  {SideBrief(hidden ? "Option B" : "Right", hidden, rec.Right)}";
         if (rec.Left.TotalTokens > 0 && rec.Right.TotalTokens > 0)
         {
             var pct = (rec.Left.TotalTokens - rec.Right.TotalTokens) / (double)rec.Right.TotalTokens;
@@ -1405,6 +1502,163 @@ public partial class Session
     }
 
     private string? _modelSource;
+    private IReadOnlyList<ChatModelPickerItem> SessionModelPickerItems
+    {
+        get
+        {
+            var pinned = SessionPinnedKeys;
+            var items = new List<ChatModelPickerItem>();
+            foreach (var lane in Lanes)
+            {
+                _laneCatalogs.TryGetValue(lane.Name, out var catalog);
+                var currentBaseModel = lane.Name == _lane
+                    ? ModelReasoningSelection.Split(_model).Model
+                    : _session?.ModelChoices.GetValueOrDefault(lane.Name);
+                var rawModels = catalog?.Models ?? (lane.Name == _lane ? _models : [lane.Model]);
+                var detailById = catalog?.Details.ToDictionary(d => d.Id, StringComparer.OrdinalIgnoreCase);
+
+                foreach (var model in rawModels.Prepend(lane.Model).Prepend(currentBaseModel)
+                    .Where(m => ChatModelPickerModel.IsChatSelectableModel(m))
+                    .Distinct(StringComparer.Ordinal))
+                {
+                    SwarmCore.Abstractions.LlmRouting.LlmCatalogModel? detail = null;
+                    detailById?.TryGetValue(model!, out detail);
+                    SwarmCore.LlmRouting.ProviderPacks.ProviderModelFacts? packFacts = null;
+                    SwarmCore.LlmRouting.ProviderPacks.ProviderPackCatalog.TryGet(lane.Provider, out var pack);
+                    pack?.DirectApi?.ModelFacts.TryGetValue(model!, out packFacts);
+
+                    var vision = detail?.InputModalities?.Any(m => string.Equals(m, "image", StringComparison.OrdinalIgnoreCase)) == true;
+                    var isLocal = lane.ModelLocation == CodingModelLocation.ThisDevice
+                        || lane.LocalInferenceRoute is not null
+                        || ChatModelPickerModel.IsLocalProvider(lane.Provider);
+
+                    items.Add(new ChatModelPickerItem(
+                        Key: $"{lane.Name}|{model}",
+                        Label: $"{lane.SelectionLabel} / {model}",
+                        Provider: lane.SelectionLabel,
+                        Model: model!,
+                        Vision: vision,
+                        Availability: ChatModelAvailability.Ready,
+                        StatusLabel: "Ready",
+                        StatusDetail: catalog?.UnavailableReason,
+                        IsSubscription: ChatModelPickerModel.IsSubscriptionProvider(lane.Provider),
+                        IsLocal: isLocal,
+                        IsFrontier: ChatModelPickerModel.IsFrontierModel(lane.Provider, model!),
+                        IsVerified: string.Equals(model, lane.Model, StringComparison.OrdinalIgnoreCase),
+                        QualityScore: null,
+                        ContextTokens: detail?.ContextTokens ?? packFacts?.MaxContextTokens,
+                        RouteName: lane.Name,
+                        DisplayName: packFacts?.DisplayName,
+                        InputCostPerMTok: detail?.InputPricePerMillionUsd ?? (packFacts?.InputCostPer1K is { } in1k ? in1k * 1000m : null),
+                        OutputCostPerMTok: detail?.OutputPricePerMillionUsd ?? (packFacts?.OutputCostPer1K is { } out1k ? out1k * 1000m : null),
+                        ProviderKey: lane.Provider));
+                }
+            }
+
+            return ChatModelPickerModel.Rank(items, pinned);
+        }
+    }
+
+    private IReadOnlyList<ChatModelPickerUnavailableProvider> SessionUnavailableProviders
+    {
+        get
+        {
+            var unavailable = new List<ChatModelPickerUnavailableProvider>();
+            foreach (var lane in Lanes)
+            {
+                string? reason = null;
+                if (_laneCatalogErrors.TryGetValue(lane.Name, out var errorReason) && !string.IsNullOrWhiteSpace(errorReason))
+                {
+                    reason = errorReason;
+                }
+                else if (_laneCatalogs.TryGetValue(lane.Name, out var cat) && !string.IsNullOrWhiteSpace(cat.UnavailableReason))
+                {
+                    reason = cat.UnavailableReason;
+                }
+
+                if (!string.IsNullOrWhiteSpace(reason))
+                {
+                    unavailable.Add(new ChatModelPickerUnavailableProvider(
+                        lane.Provider,
+                        lane.SelectionLabel,
+                        reason,
+                        null));
+                }
+            }
+
+            return unavailable;
+        }
+    }
+
+    private async Task OnModelControlOpeningAsync()
+    {
+        await LoadModelFavoritesAsync();
+        await LoadAllLaneCatalogsAsync();
+    }
+
+    private async Task RefreshAllSessionModelsAsync()
+    {
+        if (App.Workspace is { } host)
+            await Task.Run(() => host.DiscoverLocalModelsAsync());
+        await LoadAllLaneCatalogsAsync();
+    }
+
+    private async Task LoadAllLaneCatalogsAsync()
+    {
+        var host = App.Workspace;
+        if (host is null) return;
+
+        var activeLoad = LoadModelsAsync();
+        var lanes = Lanes.ToArray();
+        await Task.WhenAll(lanes.Select(async lane =>
+        {
+            try
+            {
+                var catalog = await Task.Run(async () =>
+                {
+                    using var scope = host.Services.CreateScope();
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    return await scope.ServiceProvider.GetRequiredService<CodingModelCatalog>().GetCatalogAsync(lane, timeout.Token);
+                });
+                if (_disposed) return;
+                _laneCatalogs[lane.Name] = catalog;
+                if (string.IsNullOrWhiteSpace(catalog.UnavailableReason))
+                    _laneCatalogErrors.Remove(lane.Name);
+                else
+                    _laneCatalogErrors[lane.Name] = catalog.UnavailableReason;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (!_disposed) _laneCatalogErrors[lane.Name] = ex.Message;
+            }
+        }));
+        await activeLoad;
+    }
+
+    private async Task SelectSessionPickerModelAsync(string key, long observedRevision)
+    {
+        var sep = key.IndexOf('|');
+        if (sep <= 0 || sep >= key.Length - 1) return;
+        var laneName = key[..sep];
+        var model = key[(sep + 1)..];
+        if (!Lanes.Any(l => l.Name == laneName)) return;
+
+        var sessionId = SessionId;
+        var previousLane = _lane;
+        _lane = laneName;
+        if (!await SaveStartingChoiceAsync(sessionId, laneName, model, observedRevision)) return;
+        if (_disposed || SessionId != sessionId) return;
+        _lane = laneName;
+        _model = model;
+        if (!string.Equals(previousLane, laneName, StringComparison.Ordinal) || !_laneCatalogs.ContainsKey(laneName))
+        {
+            await LoadModelsAsync();
+        }
+    }
+
+    private Task SelectSessionCustomModelAsync(string customModel, long observedRevision)
+        => SaveModelAsync(_lane, customModel, observedRevision);
+
     private async Task RefreshModelsAsync()
     {
         if (App.Workspace is { } host)
@@ -1429,6 +1683,7 @@ public partial class Session
             });
             if (!_disposed && generation == _modelGeneration)
             {
+                _laneCatalogs[lane.Name] = models;
                 _models = models.Models;
                 _catalogEfforts = models.ReasoningEfforts;
                 _modelDetails = models.Details;
@@ -1476,6 +1731,79 @@ public partial class Session
         catch (Exception ex)
         {
             AddNote("error", "Could not create a session.", ex.Message);
+        }
+    }
+
+    private bool _openingProject;
+    private RepositoryOpener? ProjectOpener => PreviewServices.GetService<RepositoryOpener>();
+    private bool CanOpenProjectFromSession => ProjectOpener is not null && _session?.ParentSessionId is null;
+
+    private async Task OpenProjectFromSessionAsync()
+    {
+        if (_openingProject || App.IsOpeningWorkspace || ProjectOpener is not { } opener) return;
+        if (_runner?.IsRunning == true || App.AnyTurnRunning || App.Agents.RunningCount > 0)
+        {
+            AddNote("warn", "Finish or stop the current run before opening another project.");
+            return;
+        }
+
+        string? chosen;
+        try { chosen = await opener.PickFolderAsync("Open project folder"); }
+        catch (Exception ex)
+        {
+            DesktopHost.LogToFile($"Open project picker failed: {ex.Message}");
+            AddNote("error", "Could not open the folder picker.", ex.Message);
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(chosen)) return;
+        if (App.HasProject && App.RepositoryRoot is { } current && SameRepository(chosen, current)) return;
+        if (App.Paths.IsChatWorkspace(chosen))
+        {
+            AddNote("warn", "Choose a project folder outside Talavine Code's internal chat workspace.");
+            return;
+        }
+
+        var previousSessionId = _session?.Id;
+        var previousWasUntouchedChat = _session is not null
+            && App.Paths.IsChatWorkspace(_session.RepositoryRoot)
+            && _session.ParentSessionId is null
+            && _runner is { Entries.Count: 0, HasActiveOrQueuedWork: false, Goal: null }
+            && _attachments.Count == 0;
+        var pendingDraft = previousWasUntouchedChat ? _draft : null;
+
+        var navigated = false;
+        _openingProject = true;
+        StateHasChanged();
+        try
+        {
+            if (!await opener.OpenAsync(chosen)) return;
+            var created = await App.NewSessionAsync();
+            if (!string.IsNullOrWhiteSpace(pendingDraft) && App.Workspace is { } workspace)
+            {
+                using var draftEditor = App.ComposerDrafts.Store.Open(new(created.RepositoryRoot, workspace.RuntimeReloadScope, created.Id));
+                draftEditor.SetText(pendingDraft);
+            }
+            if (previousWasUntouchedChat && previousSessionId is not null)
+            {
+                try { await App.DeleteSessionAsync(previousSessionId); }
+                catch (Exception ex) { DesktopHost.LogToFile($"Could not clean up empty chat session {previousSessionId}: {ex.Message}"); }
+            }
+            navigated = true;
+            Nav.NavigateTo(AppNavigation.SessionUrl(created.Id));
+        }
+        catch (Exception ex)
+        {
+            DesktopHost.LogToFile($"Open project from session failed: {ex.Message}");
+            AddNote("error", "Could not open the project.", ex.Message);
+        }
+        finally
+        {
+            _openingProject = false;
+            if (!navigated && !_disposed
+                && _attachedSessionId == SessionId && (_runner is null || !ReferenceEquals(App.TryGetRunner(SessionId), _runner)))
+            {
+                await AttachAsync(preserveComposer: true);
+            }
         }
     }
 

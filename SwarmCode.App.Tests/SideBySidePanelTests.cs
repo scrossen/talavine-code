@@ -70,7 +70,8 @@ public sealed class SideBySidePanelTests : BunitContext
 
         Assert.Contains("Side-by-side comparison", cut.Markup);
         Assert.Contains("Both sides use identical settings", cut.Markup);
-        Assert.Empty(cut.FindAll("input[type='checkbox']"));
+        Assert.Empty(cut.FindAll(".sess-split-dialog__sides input[type='checkbox']"));
+        Assert.NotNull(cut.Find("#sbs-blind-mode"));
         cut.Find("#sbs-left-lane").Change("gemini-tools");
         cut.Find("#sbs-right-lane").Change("codex-tools");
         cut.Find("button.sess-btn--primary").Click();
@@ -82,6 +83,29 @@ public sealed class SideBySidePanelTests : BunitContext
         Assert.True(submitted.Left.ContextEngineEnabled);
         Assert.True(submitted.Right.ContextEngineEnabled);
         Assert.Equal("how does the context engine work?", submitted.Prompt);
+    }
+
+    [Fact]
+    public async Task CrystalDialogValidatesMarkdownFileAndPreservesModelAndQuestion()
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        SideBySideComparisonRequest? submitted = null;
+        var cut = Render<SideBySideDialog>(p => p.Add(c => c.Lanes, SampleLanes)
+            .Add(c => c.OnStartComparison, request => { submitted = request; }));
+        await cut.InvokeAsync(() => cut.Instance.Open("What is the window?", SideBySideComparisonMode.MarkdownCrystal));
+        cut.Find("button.sess-btn--primary").Click();
+        Assert.Contains("workspace .md", cut.Find("[role=alert]").TextContent);
+        Assert.Null(submitted);
+        cut.Find("#sbs-single-lane").Change("codex-tools");
+        cut.Find("#sbs-single-model").Input("chosen-model");
+        cut.Find("#sbs-markdown").Input("docs/field notes.md");
+        cut.Find("button.sess-btn--primary").Click();
+        Assert.Equal("docs/field notes.md", submitted!.MarkdownFile);
+        Assert.Equal("What is the window?", submitted.Prompt);
+        Assert.Equal("chosen-model", submitted.Left.ModelOverride);
+        Assert.Equal(submitted.Left.ModelOverride, submitted.Right.ModelOverride);
+        Assert.True(submitted.Left.UseCrystal);
+        Assert.False(submitted.Right.UseCrystal);
     }
 
     [Fact]
@@ -220,9 +244,9 @@ public sealed class SideBySidePanelTests : BunitContext
             Assert.NotNull(cut.Find("button[data-sbs-continue='combine']"));
         }, TimeSpan.FromSeconds(5));
 
-        cut.Find("button[data-sbs-continue='left']").Click();
-        cut.Find("button[data-sbs-continue='right']").Click();
-        cut.Find("button[data-sbs-continue='combine']").Click();
+        await cut.Find("button[data-sbs-continue='left']").ClickAsync(new());
+        await cut.Find("button[data-sbs-continue='right']").ClickAsync(new());
+        await cut.Find("button[data-sbs-continue='combine']").ClickAsync(new());
 
         Assert.Equal([SideBySideContinueChoice.Left, SideBySideContinueChoice.Right, SideBySideContinueChoice.Combine], choices);
         await Task.CompletedTask;
@@ -298,6 +322,83 @@ public sealed class SideBySidePanelTests : BunitContext
             Assert.Equal(1200, entry.Comparison.Left.TotalTokens);
             Assert.Equal(1500, entry.Comparison.Right.TotalTokens);
             Assert.Equal(4, entry.Comparison.Left.ContextSourceCount);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task SideBySidePanel_BlindMode_MasksLabelsUntilRevealed_AndInvokesImplement()
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        var req = SideBySideComparisonParser.CreateContextEngineAbRequest(
+            "Fix the retry cap", SampleLanes, "codex-tools", "codex-cli:gpt-5.6-terra") with { BlindMode = true };
+
+        using var session = new SideBySideComparisonSession(req);
+        var workspace = new CodingWorkspace { RepositoryRoot = Path.GetTempPath() };
+        session.Start(new FakeOrchestrator(), workspace, permissions: null, localInferenceOnly: false);
+
+        var implemented = new List<SideBySideContinueChoice>();
+        var cut = Render<SideBySidePanel>(p => p
+            .Add(c => c.Comparison, session)
+            .Add(c => c.CanContinue, true)
+            .Add(c => c.OnImplement, choice => { implemented.Add(choice); }));
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Contains("Blind mode", cut.Markup);
+            Assert.Contains("Option A", cut.Markup);
+            Assert.Contains("Option B", cut.Markup);
+            Assert.DoesNotContain("Context Engine: ON", cut.Markup);
+            Assert.NotNull(cut.Find("button[data-sbs-implement='left']"));
+        }, TimeSpan.FromSeconds(5));
+
+        await cut.Find("button[data-sbs-implement='left']").ClickAsync(new());
+        Assert.Equal([SideBySideContinueChoice.Left], implemented);
+
+        await cut.Find("button[data-sbs-reveal]").ClickAsync(new());
+        Assert.Contains("Context Engine: ON", cut.Markup);
+        Assert.Contains("Context Engine: OFF", cut.Markup);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public void SideBySideResultsDialog_ShowsWinnerBadge_InvokesImplement_AndPersistsWinStore()
+    {
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        var now = DateTimeOffset.UtcNow;
+        var record = new SideBySideComparisonRecord(
+            "cmp-win",
+            SideBySideComparisonMode.ContextEngineAb,
+            "Fix retry policy",
+            now.AddSeconds(-15),
+            now,
+            new SideBySidePaneSnapshot("Context Engine ON", "codex-tools", "codex-tools (gpt-5.4)", true, SideBySidePaneStatus.Completed, TimeSpan.FromSeconds(6), "ON answer", 900, 200, 4, null, null, [], "gpt-5.4"),
+            new SideBySidePaneSnapshot("Context Engine OFF", "codex-tools", "codex-tools (gpt-5.4)", false, SideBySidePaneStatus.Completed, TimeSpan.FromSeconds(11), "OFF answer", 2000, 300, 0, null, null, [], "gpt-5.4"))
+            .WithWinner(SideBySideContinueChoice.Left, SideBySideContinueAction.Implement);
+
+        (SideBySideComparisonRecord Record, SideBySideContinueChoice Choice)? impl = null;
+        var cut = Render<SideBySideResultsDialog>(p => p
+            .Add(c => c.Record, record)
+            .Add(c => c.CanContinue, true)
+            .Add(c => c.OnImplement, args => { impl = args; }));
+
+        Assert.Contains("Winner", cut.Markup);
+        Assert.Contains("Implemented", cut.Markup);
+        cut.Find("button[data-sbs-implement='right']").Click();
+        Assert.NotNull(impl);
+        Assert.Equal(SideBySideContinueChoice.Right, impl!.Value.Choice);
+
+        var tempRoot = Path.Combine(Path.GetTempPath(), "swarmcode-sbs-wins-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SwarmCode.Hosting.Comparison.FileSideBySideWinStore(new SwarmCode.Hosting.SwarmCodeDataPaths(tempRoot));
+            store.Record(SideBySideWinEntry.FromRecord(record, SideBySideContinueChoice.Left, SideBySideContinueAction.Implement));
+            var summary = store.ReadSummary();
+            Assert.Equal(1, summary.TotalPicks);
+            Assert.Equal(1, summary.ContextEngineOnWins);
         }
         finally
         {

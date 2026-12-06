@@ -1,5 +1,6 @@
 using SwarmCode.Hosting;
 using SwarmCore.Agent.Continual;
+using SwarmCore.Coding.Native;
 using SwarmCore.Coding.Planning;
 
 namespace SwarmCode.App.Components.Chat;
@@ -15,10 +16,13 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
     public DateTimeOffset? PlanRecordedAt { get; init; }
     public bool NeedsInspection { get; init; }
     public string? FullUpdate { get; init; }
+    public string? Heartbeat { get; init; }
+    public DateTimeOffset? HeartbeatAt { get; init; }
 
     public static SessionActivityView Create(bool running, string jobState, ContinualObjectiveSnapshot? goal,
         IReadOnlyList<TranscriptEntry> entries, string? localStatus = null, string? phase = null, bool useGoalState = true,
-        ConversationPlan? plan = null, DateTime? jobStartedUtc = null, string? focus = null)
+        ConversationPlan? plan = null, DateTime? jobStartedUtc = null, string? focus = null,
+        string? heartbeat = null, DateTime? heartbeatAtUtc = null, DateTime? lastProgressEventUtc = null, DateTime? nowUtc = null)
     {
         if (!useGoalState) goal = null;
         var state = goal?.Status switch
@@ -84,6 +88,27 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
             : state == "Needs attention" ? "The agent could not finish this step. Open the saved work below to see the result and available recovery actions."
             : state == "Needs your input" ? pending switch
         { PermissionEntry p => p.Title, QuestionEntry q => q.Question, _ => "Open the agent inbox below to see what information is needed." } : null;
+        string? resolvedHeartbeat = null;
+        DateTimeOffset? resolvedHeartbeatAt = null;
+        if (busy)
+        {
+            if (!string.IsNullOrWhiteSpace(heartbeat))
+            {
+                resolvedHeartbeat = heartbeat.Trim();
+                resolvedHeartbeatAt = heartbeatAtUtc is { } hbAt ? Utc(hbAt) : null;
+            }
+            else if (lastProgressEventUtc is { } lastReal)
+            {
+                var clockNow = nowUtc ?? DateTime.UtcNow;
+                var quietFor = clockNow - lastReal;
+                if (quietFor >= TimeSpan.FromSeconds(15))
+                {
+                    var label = tool is not null ? ActionLabel(tool.ToolName).ToLowerInvariant() : "waiting on AI response";
+                    resolvedHeartbeat = $"Still working · {label} ({NativeProcessHeartbeatMonitor.FormatDuration(quietFor)} since last update)";
+                    resolvedHeartbeatAt = heartbeatAtUtc is { } hbAt ? Utc(hbAt) : Utc(clockNow);
+                }
+            }
+        }
         return new(state, busy, action, string.IsNullOrWhiteSpace(update) ? "No progress update recorded yet." : liveCommentary ? Tail(update) : update.Trim(), at,
             reason, failure, state == "Waiting to retry" ? goal?.NextAttemptAtUtc : null)
         {
@@ -94,6 +119,8 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
             PlanRecordedAt = currentPlan is not null && plan!.UpdatedUtc != default ? Utc(plan.UpdatedUtc) : null,
             NeedsInspection = recovering || state == "Needs attention",
             FullUpdate = liveCommentary && update?.Length > 280 ? update : null,
+            Heartbeat = resolvedHeartbeat,
+            HeartbeatAt = resolvedHeartbeatAt,
         };
     }
 
@@ -117,6 +144,10 @@ public sealed record SessionActivityView(string State, bool Busy, string Action,
         "git.log" => "Checking git history",
         "browser.open" => "Opening the website",
         "desktop.inspect" => "Checking the open window",
+        "shell.exec" or "run_command" or "Bash" or "bash" or "command_execution" => "Running a command",
+        "actions.save" => "Saving a reusable action",
+        "actions.run" => "Running a saved action",
+        "fs.edit_file" or "edit_file" or "fs.write_file" or "write_file" => "Editing a file",
         _ => GenericToolAction,
     };
 

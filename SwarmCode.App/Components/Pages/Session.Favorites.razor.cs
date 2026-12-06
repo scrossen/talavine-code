@@ -7,11 +7,11 @@ public partial class Session
     private IReadOnlyList<ModelFavorite> _modelFavorites = [];
     private bool _favoriteBusy;
     private string? _favoriteError;
-    private ModelFavorite? CurrentModelFavorite => Lanes.FirstOrDefault(l => l.Name == _lane) is { } lane
-        && !string.IsNullOrWhiteSpace(_model)
-        ? new(lane.Provider, ModelReasoningSelection.Split(_model).Model, lane.Name) : null;
-    private bool FavoriteAvailable(ModelFavorite favorite)
-        => Lanes.Any(l => l.Name == favorite.RouteName && l.Provider == favorite.Provider);
+    private HashSet<string> SessionPinnedKeys => new(
+        _modelFavorites
+            .Where(f => !string.IsNullOrWhiteSpace(f.RouteName))
+            .Select(f => $"{f.RouteName}|{f.Model}"),
+        StringComparer.OrdinalIgnoreCase);
 
     private async Task LoadModelFavoritesAsync()
     {
@@ -30,20 +30,17 @@ public partial class Session
         await LoadModelFavoritesAsync();
     }
 
-    private async Task SelectModelFavoriteAsync(ModelFavorite favorite, long observedRevision)
+    private async Task ToggleSessionModelPinAsync(string key)
     {
-        if (!FavoriteAvailable(favorite)) throw new InvalidOperationException("This provider is unavailable.");
-        var sessionId = SessionId;
-        _favoriteBusy = true;
-        try
-        {
-            // Persist provider and exact model together, using the existing user-selection lane.
-            if (!await SaveStartingChoiceAsync(sessionId, favorite.RouteName!, favorite.Model, observedRevision)) return;
-            if (_disposed || SessionId != sessionId) return;
-            if (!await RefreshSessionRecordAsync(sessionId)) return;
-            _lane = favorite.RouteName!;
-            await LoadModelsAsync();
-        }
-        finally { _favoriteBusy = false; }
+        var sep = key.IndexOf('|');
+        if (sep <= 0 || sep >= key.Length - 1) return;
+        var laneName = key[..sep];
+        var model = key[(sep + 1)..];
+        var isPinned = SessionPinnedKeys.Contains(key);
+        var provider = Lanes.FirstOrDefault(l => l.Name == laneName)?.Provider
+            ?? _modelFavorites.FirstOrDefault(f => string.Equals(f.RouteName, laneName, StringComparison.OrdinalIgnoreCase))?.Provider;
+        if (string.IsNullOrWhiteSpace(provider)) return;
+
+        await ChangeModelFavoriteAsync(new ModelFavoriteChange(new ModelFavorite(provider, model, laneName), !isPinned));
     }
 }

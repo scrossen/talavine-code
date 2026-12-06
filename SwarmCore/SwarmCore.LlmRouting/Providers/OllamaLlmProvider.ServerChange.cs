@@ -31,5 +31,6 @@ public partial class OllamaLlmProvider : ILocalRuntimeServerChangeObserver
         ClearModelCache();
         _visionCapabilityCache.Clear();
         _cpuGrammarRecoveryUntil.Clear();
+        _runtimePreflight?.InvalidateCache();
     }
 }

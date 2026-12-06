@@ -7,7 +7,14 @@ public sealed record ChatModelChoice(string Provider, string Model, bool Support
 }
 
 /// <summary>One selectable entry for a model-picker dropdown.</summary>
-public sealed record ChatModelCandidate(string Provider, string Model, bool SupportsVision, bool IsRecommended);
+public sealed record ChatModelCandidate(string Provider, string Model, bool SupportsVision, bool IsRecommended)
+{
+    public string? DisplayName { get; init; }
+    public int? ContextTokens { get; init; }
+    public decimal? InputCostPerMTok { get; init; }
+    public decimal? OutputCostPerMTok { get; init; }
+    public string? Tier { get; init; }
+}
 
 /// <summary>
 /// Shared "which model should this chat surface use" logic: remember the user's

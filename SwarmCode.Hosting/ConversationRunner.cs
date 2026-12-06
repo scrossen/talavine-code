@@ -32,6 +32,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
 {
     private const string InterruptedNotice = "Work was interrupted. Saved receipts are shown below; actions with no result have an unknown outcome. Continue to inspect the workspace before taking further action.";
     private readonly IServiceProvider _services;
+    public IServiceProvider WorkspaceServices => _services;
     private readonly ILogger<ConversationRunner> _logger;
     private readonly UiPermissionBroker? _broker;
     private readonly UiUserQuestionBroker? _questions;
@@ -112,6 +113,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     private string? _phase;
     private string? _phaseModel;
     private string? _liveFocus;
+    private string? _liveHeartbeat;
+    private DateTime? _liveHeartbeatAtUtc;
+    private DateTime? _lastProgressEventUtc;
     private string? _activeWorkspaceRoot;
     private readonly LiveFileActivityTracker _liveFiles = new();
     private readonly Dictionary<string, JsonObject?> _openToolInputs = new(StringComparer.Ordinal);
@@ -341,6 +345,12 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     public string? ActivePhaseModel { get { lock (_gate) return _editActivity is null ? _phaseModel : null; } }
     /// <summary>Live plain-language focus reported by the active agent (for example <c>update_focus</c>).</summary>
     public string? LiveFocus { get { lock (_gate) return _editActivity is null ? _liveFocus : null; } }
+    /// <summary>Latest periodic liveness heartbeat (for example the active OS subprocess during a long quiet step).</summary>
+    public string? LiveHeartbeat { get { lock (_gate) return _editActivity is null ? _liveHeartbeat : null; } }
+    /// <summary>UTC timestamp when the latest liveness heartbeat or pulse was recorded.</summary>
+    public DateTime? LiveHeartbeatAtUtc { get { lock (_gate) return _editActivity is null ? _liveHeartbeatAtUtc : null; } }
+    /// <summary>UTC timestamp of the last substantive stream event (text, reasoning, tool start/finish, or lane switch).</summary>
+    public DateTime? LastProgressEventUtc { get { lock (_gate) return _editActivity is null ? _lastProgressEventUtc : null; } }
     /// <summary>Files created, updated, or deleted so far during the current or most recent turn.</summary>
     public IReadOnlyList<LiveFileChange> LiveFiles { get { lock (_gate) return _editActivity is null ? _liveFiles.Snapshot() : []; } }
     /// <summary>Best known concrete model name for the current or most recent turn.</summary>
@@ -539,8 +549,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
     /// before the transcript, the session store, or any lane sees the text.
     /// </summary>
     /// <param name="origin">Who started this turn when it is not the person typing (a schedule); null for a direct request.</param>
-    public bool TrySend(string text, string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto, bool? allowHandOff = null, string? modelOverride = null, bool isContinuation = false, IReadOnlyList<CodingAttachment>? attachments = null, TurnOrigin? origin = null)
-        => TrySendCore(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation, attachments, origin, null);
+    public bool TrySend(string text, string? laneName, CodingPermissionMode permissionMode = CodingPermissionMode.Auto, bool? allowHandOff = null, string? modelOverride = null, bool isContinuation = false, IReadOnlyList<CodingAttachment>? attachments = null, TurnOrigin? origin = null, string? crystalEvidence = null)
+        => TrySendCore(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation, attachments, origin, null, crystalEvidence: crystalEvidence);
 
     /// <summary>Automatic agent reports cannot resume stopped work or replace an unfinished goal with an ordinary turn.</summary>
     public bool CanAcceptAgentReport
@@ -575,7 +585,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         return true;
     }
 
-    private bool TrySendCore(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment>? attachments, TurnOrigin? origin, CodingContinuationContext? continuation, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, bool fromQueue = false, bool localInferenceOnly = false, string? logicalRunId = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null)
+    private bool TrySendCore(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment>? attachments, TurnOrigin? origin, CodingContinuationContext? continuation, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, bool fromQueue = false, bool localInferenceOnly = false, string? logicalRunId = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null, string? crystalEvidence = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         lock (_gate)
@@ -614,7 +624,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     try
                     {
                         await RunTurnAsync(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation,
-                            attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId, reportIntake, editorDocument, contextSelection).ConfigureAwait(false);
+                            attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId, reportIntake, editorDocument, contextSelection, crystalEvidence).ConfigureAwait(false);
                     }
                     finally { reportIntake?.TrySetException(new IOException("The report did not reach durable intake.")); }
                 }
@@ -1094,7 +1104,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         finally { lock (_gate) _clearing = false; }
     }
 
-    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null)
+    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null, string? crystalEvidence = null)
     {
         var result = new TurnResult();
         var started = DateTime.UtcNow;
@@ -1259,6 +1269,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             _phase = "working";
             _phaseModel = null;
             _liveFocus = null;
+            _liveHeartbeat = null;
+            _liveHeartbeatAtUtc = null;
+            _lastProgressEventUtc = started;
             _activeWorkspaceRoot = evidenceCheckout?.Root;
             _liveFiles.Clear();
             _openToolInputs.Clear();
@@ -1338,6 +1351,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         lock (_gate) { planMode = _planMode; _planProposed = false; compactFirst = _compactNextTurn; _compactNextTurn = false; }
         result.CompletionEvidence = new(false, false, false, false, directUserRequest, planMode, temporary, isContinuation,
             JournalSaved: false, SuccessfulWorkTool: false, AcceptanceFailed: false);
+        // Preserve the actual user message for intake, history, authority and memory. Only the lane
+        // receives the bounded evidence envelope, after credential handling and mention expansion.
+        if (crystalEvidence is not null) laneMessage += "\n\n[Host-prepared Crystal evidence]\n" + crystalEvidence;
         var request = new CodingTurnRequest
         {
             LocalInferenceOnly = localInferenceOnly,
@@ -1445,7 +1461,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                         selected.Lane, selected.Attempt > 1, ct).ConfigureAwait(false);
                 // Receipt and lane boundaries are durable before another event is displayed.
                 // Streaming text is included in the next boundary, avoiding a disk write per token.
-                if (evt is not (TextChunk or ReasoningChunk or ToolCallInputDelta or CodingTurnProgress))
+                if (evt is not (TextChunk or ReasoningChunk or ToolCallInputDelta or CodingTurnProgress or Thinking))
                     await PersistAsync().ConfigureAwait(false);
                 Changed?.Invoke();
             }
@@ -1771,10 +1787,14 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                         sel.Lane.Name, sel.Lane.Provider, sel.Lane.Model, sel.Lane.ModelLocation, DateTime.UtcNow)).TakeLast(12).ToArray();
                     result.LanesUsed.Add(sel.Lane.Name);
                     AddNoticeUnlocked(NoticeKind.LaneSelected, sel.Attempt == 1 ? $"{sel.Lane.SelectionLabel} ({sel.Lane.Route})" : $"Continuing on {sel.Lane.SelectionLabel} ({sel.Lane.Route})");
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     CloseStreaming();
                     break;
                 case TurnStarted started:
                     _selectedRouteExecutionId = started.TurnId;
+                    _lastProgressEventUtc = DateTime.UtcNow;
                     break;
                 case CodingLaneNotice laneNotice:
                     if (laneNotice.Lane is "Review" or "Opinions" or "Final pass")
@@ -1782,6 +1802,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                         CloseStreaming();
                         _liveFocus = null;
                     }
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     AddNoticeUnlocked(NoticeKind.Info, $"{laneNotice.Lane}: {laneNotice.Message}", laneNotice.Details);
                     break;
                 case CodingLaneSkipped skipped:
@@ -1792,6 +1815,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                         ? $"Continuing on {ho.To.SelectionLabel} ({ho.To.Route})."
                         : $"Switching from {ho.From.SelectionLabel} to {ho.To.SelectionLabel}.";
                     AddNoticeUnlocked(NoticeKind.HandOff, handOffText, ho.Reason);
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     CloseStreaming();
                     break;
                 case CodingLanesExhausted ex:
@@ -1799,12 +1825,29 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     AddNoticeUnlocked(NoticeKind.LanesExhausted, ex.Reason);
                     break;
                 case TextChunk chunk:
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     Streaming().AppendText(chunk.Delta);
                     break;
                 case ReasoningChunk reasoning:
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     Streaming().AppendReasoning(reasoning.Delta);
                     break;
+                case Thinking thinking:
+                    if (!string.IsNullOrWhiteSpace(thinking.Summary))
+                    {
+                        _liveHeartbeat = thinking.Summary.Trim();
+                        _liveHeartbeatAtUtc = DateTime.UtcNow;
+                        if (_jobStarted is { } startedUtc) _elapsed = DateTime.UtcNow - startedUtc;
+                    }
+                    break;
                 case ToolCallStarted started:
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     var tool = new ToolCallEntry { ToolCallId = started.ToolCallId, ToolName = started.ToolName, InputJson = started.Input.ToJsonString() };
                     _openTools[started.ToolCallId] = tool;
                     _openToolInputs[started.ToolCallId] = started.Input.DeepClone() as JsonObject;
@@ -1818,6 +1861,9 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     pending.InputJson += delta.JsonFragment;
                     break;
                 case ToolCallCompleted done:
+                    _lastProgressEventUtc = DateTime.UtcNow;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     _completedToolCalls++;
                     _openToolInputs.Remove(done.ToolCallId, out var completedInput);
                     if (!_openTools.Remove(done.ToolCallId, out var entry))
@@ -1854,10 +1900,17 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     _elapsed = progress.Elapsed;
                     _reportedTokens = progress.ReportedTokens ?? _reportedTokens;
                     _phase = progress.Phase;
+                    if (_liveHeartbeat is null && _lastProgressEventUtc is { } lastReal
+                        && DateTime.UtcNow - lastReal >= TimeSpan.FromSeconds(15))
+                    {
+                        _liveHeartbeatAtUtc = DateTime.UtcNow;
+                    }
                     if (IsAuxiliaryAssistancePhase(progress.Phase))
                     {
                         _phaseModel = string.IsNullOrWhiteSpace(progress.Lane) ? null : progress.Lane;
                         _liveFocus = null;
+                        _liveHeartbeat = null;
+                        _liveHeartbeatAtUtc = null;
                         CloseStreaming();
                     }
                     else
@@ -1894,6 +1947,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     _streaming = null;
                     _phaseModel = null;
                     _liveFocus = null;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     break;
                 case TurnErrored errored:
                     result.Error = errored.Message;
@@ -1901,12 +1956,16 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     CloseStreaming();
                     _phaseModel = null;
                     _liveFocus = null;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     break;
                 case TurnAbandoned abandoned:
                     result.Cancelled = true;
                     AddNoticeUnlocked(NoticeKind.Cancelled, abandoned.Reason);
                     _phaseModel = null;
                     _liveFocus = null;
+                    _liveHeartbeat = null;
+                    _liveHeartbeatAtUtc = null;
                     break;
             }
         }

@@ -26,6 +26,10 @@ public partial class Session
         }
     }
 
+    private SwarmCore.Coding.Context.CodingContextTelemetryStore? ActiveContextTelemetryStore
+        => App.Workspace?.Services.GetService(typeof(SwarmCore.Coding.Context.CodingContextTelemetryStore))
+            as SwarmCore.Coding.Context.CodingContextTelemetryStore;
+
     private bool HasContextCheckout => DisplayedTaskSession is { } session && _runner?.HasUnfinishedGoal == false
         && !App.Paths.IsChatWorkspace(session.RepositoryRoot) && _workingRoot is not null;
 

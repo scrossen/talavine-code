@@ -607,7 +607,7 @@ public class McpConnectorManager : IMcpConnectorManager
         }
     }
 
-    private sealed class OriginBoundHandler(Uri endpoint) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    private sealed class OriginBoundHandler(Uri endpoint) : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false, UseProxy = !endpoint.IsLoopback })
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {

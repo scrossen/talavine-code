@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Extensions.Options;
 using SwarmCore.Agent.Continual;
 using SwarmCore.Agent.Runtime;
@@ -117,6 +119,28 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
         return false;
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    private static string? TryExpandWindowsShortSegment(string fullCandidate)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            var sb = new StringBuilder(Math.Max(260, fullCandidate.Length + 64));
+            var len = GetLongPathNameW(fullCandidate, sb, (uint)sb.Capacity);
+            if (len > sb.Capacity)
+            {
+                sb.EnsureCapacity((int)len);
+                len = GetLongPathNameW(fullCandidate, sb, (uint)sb.Capacity);
+            }
+            if (len > 0 && len <= sb.Capacity)
+                return Path.GetFileName(sb.ToString(0, (int)len));
+        }
+        catch (Exception) { }
+        return null;
+    }
+
     private static string CanonicalSegment(string parent, string segment)
     {
         var name = segment;
@@ -127,14 +151,19 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
             name = name.TrimEnd('.', ' ');
             if (name.Contains('~') && Directory.Exists(parent))
             {
-                try
+                if (TryExpandWindowsShortSegment(Path.Combine(parent, name)) is { Length: > 0 } expanded)
                 {
-                    // Windows matches a search pattern against short names too, so the exact short name finds
-                    // the entry and the enumeration reports its long name.
-                    var match = Directory.EnumerateFileSystemEntries(parent, name).FirstOrDefault();
-                    if (match is not null) name = Path.GetFileName(match);
+                    name = expanded;
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+                else
+                {
+                    try
+                    {
+                        var match = Directory.EnumerateFileSystemEntries(parent, name).FirstOrDefault();
+                        if (match is not null) name = Path.GetFileName(match);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { }
+                }
             }
         }
         return name;
@@ -247,7 +276,7 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
     }
 
     /// <summary>On Windows, strip extended-length prefixes and canonicalize every segment (8.3 names, trailing dots, stream suffixes).</summary>
-    private static string CanonicalPath(string full)
+    public static string CanonicalPath(string full)
     {
         if (!OperatingSystem.IsWindows()) return full;
         if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) full = @"\\" + full[8..];
@@ -260,7 +289,7 @@ public sealed class SandboxPathResolver : ISandboxPathResolver
             var name = CanonicalSegment(parent, segment);
             if (builder.Length > 0 && builder[^1] != Path.DirectorySeparatorChar) builder.Append(Path.DirectorySeparatorChar);
             builder.Append(name);
-            parent = Path.Combine(parent, segment);
+            parent = Path.Combine(parent, name);
         }
         return builder.ToString();
     }

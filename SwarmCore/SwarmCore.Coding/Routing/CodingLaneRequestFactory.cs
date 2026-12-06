@@ -39,6 +39,7 @@ public static class CodingLaneRequestFactory
                         // SwarmCode owns visible retries and terminal refusals. An inner router
                         // must not switch models behind those host-level rules.
                         DisableRouteFallback = request.LocalInferenceOnly || request.SelectionPinned || request.RequireSelectedRoute || request.StopOnRefusal || request.DisableRouteFallback,
+                        BypassLaneOrchestration = true,
                         CompactWorkingContextFirst = request.CompactWorkingContextFirst,
                         // Tools resolve and fence paths to this conversation's repository for this turn only.
                         WorkspaceRoot = root,

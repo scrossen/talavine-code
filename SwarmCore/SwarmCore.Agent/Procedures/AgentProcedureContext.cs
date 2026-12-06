@@ -18,6 +18,8 @@ public sealed class AgentProcedureContext
     public required JsonObject Inputs { get; init; }
     public required IAgentProcedureStore Store { get; init; }
     public AgentProcedureMode Mode { get; init; }
+    /// <summary>When true, skips entering replay mode for an existing active revision so a newly verified revision atomically supersedes it with intact ParentRevisionId lineage.</summary>
+    public bool ForceLearn { get; init; }
     public IAgentProcedurePlanner? Planner { get; init; }
     public AgentProcedureRecovery? Recovery { get; init; }
     /// <summary>

@@ -88,6 +88,8 @@ public static class SubscriptionCliProviders
     public const string GeminiCli = SubscriptionCliCatalog.GeminiCliProvider;
     public const string GrokCli = SubscriptionCliCatalog.GrokCliProvider;
 
+    public static IReadOnlyList<string> AllProviders => SubscriptionCliCatalog.AllProviders;
+
     public static bool IsSubscriptionCliProvider(string providerName) =>
         SubscriptionCliCatalog.IsSubscriptionCliProvider(providerName);
 }

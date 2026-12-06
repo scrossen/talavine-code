@@ -70,7 +70,7 @@ public sealed class AgentProcedureRuntime
             { State: AgentProcedureRevisionState.Rejected, FailureCode: "outcome_uncertain" or "effect_checkpoint_required" })
             run._stopReason = "A previous procedure action requires outcome inspection before this task can continue. No action has been repeated.";
         var active = run._history?.Revisions.SingleOrDefault(r => r.Id == run._history.ActiveRevisionId);
-        if (active is { State: AgentProcedureRevisionState.Active, Verification: not null }
+        if (!context.ForceLearn && active is { State: AgentProcedureRevisionState.Active, Verification: not null }
             && active.BindingFingerprint == context.BindingFingerprint && active.ToolFingerprint == run._toolFingerprint)
             run._replay = active;
         if (context.Recovery is { } recovery)
@@ -184,16 +184,22 @@ public sealed class AgentProcedureRuntime
         _ownedCheckpoints.Add(id);
     }
 
-    private async Task ResolveNoActionIntentAsync(CancellationToken ct)
+    private async Task ResolveNoActionIntentAsync(CancellationToken ct, string checkpointFailureCode = "outcome_inspected",
+        string? activeFailureCode = null)
     {
         if (_intentCheckpointId is not { } id || _history is null) return;
+        var affectedActiveId = _replay?.Id ?? _startingRevision;
         var proof = new AgentProcedureVerification("physical-outcome-known-v1",
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(_receipts)))), DateTimeOffset.UtcNow);
         var replacement = _history with
         {
             Version = _history.Version + 1,
-            Revisions = _history.Revisions.Select(r => r.Id == id
-                ? r with { FailureCode = "outcome_inspected", Verification = proof } : r).ToArray()
+            Revisions = _history.Revisions.Select(r =>
+                r.Id == id
+                    ? r with { FailureCode = checkpointFailureCode, Verification = proof }
+                    : activeFailureCode is not null && r.Id == affectedActiveId && r.FailureCode == "outcome_uncertain"
+                        ? r with { FailureCode = activeFailureCode }
+                        : r).ToArray()
         };
         if (!await _context.Store.CompareExchangeAsync(_context.Key, _history.Version, replacement, ct).ConfigureAwait(false))
         {
@@ -209,6 +215,7 @@ public sealed class AgentProcedureRuntime
         ct.ThrowIfCancellationRequested();
         _receipts.Add(receipt);
         if (receipt.InvocationId is { } invocationId) _pendingDispatches.Remove(invocationId);
+        else if (receipt.MayHaveSideEffects && _pendingDispatches.Count == 1) _pendingDispatches.Clear();
         if (ProtectsEffects && !receipt.IsError && receipt.WasDispatched && receipt.MayHaveSideEffects) _hasEffectCheckpoint = true;
         if (ProtectsEffects && receipt.IsError && receipt.WasDispatched && receipt.MayHaveSideEffects && receipt.OutcomeUncertain != false)
         {
@@ -224,6 +231,10 @@ public sealed class AgentProcedureRuntime
             {
                 if (_hasEffectCheckpoint) await WriteIntentCheckpointAsync("effect_checkpoint_required", ct,
                     effectInspection: receipt.HostCompletionVerified ? receipt.EffectInspection : null).ConfigureAwait(false);
+                else if (receipt.IsError && receipt.OutcomeUncertain == false)
+                    await ResolveNoActionIntentAsync(ct,
+                        checkpointFailureCode: IsReplaying ? "step_failed" : "outcome_inspected",
+                        activeFailureCode: "tool_failed").ConfigureAwait(false);
                 else await ResolveNoActionIntentAsync(ct).ConfigureAwait(false);
             }
             if (IsReplaying)

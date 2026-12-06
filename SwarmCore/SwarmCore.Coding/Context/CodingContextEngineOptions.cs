@@ -15,13 +15,20 @@ public sealed class CodingContextEngineOptions
     /// <summary>Master installation/config switch. When false, the coding context engine does no work and injects nothing.</summary>
     public bool Enabled { get; set; } = true;
 
-    /// <summary>Item token budget passed to <see cref="ContextPolicy.MaxTokens"/>.</summary>
+    /// <summary>
+    /// When true (default) and the active route's physical context window is known, sizes wire/item/source
+    /// ceilings dynamically from remaining free headroom instead of using a static 2,000-token ceiling.
+    /// Explicit per-request <see cref="CodingContextQueryRequest.OptionsOverride"/> values always win.
+    /// </summary>
+    public bool UseDynamicHeadroom { get; set; } = true;
+
+    /// <summary>Fallback item token budget used when dynamic headroom is disabled or the route window is unknown.</summary>
     public int MaxTokens { get; set; } = 1_600;
 
-    /// <summary>Measured wire-token ceiling enforced by <see cref="SwarmCore.Knowledge.KnowledgeContextBudget"/>.</summary>
+    /// <summary>Fallback wire-token ceiling used when dynamic headroom is disabled or the route window is unknown.</summary>
     public int MaxWireTokens { get; set; } = 2_000;
 
-    /// <summary>Maximum unique sources cited in one context pack.</summary>
+    /// <summary>Fallback source ceiling used when dynamic headroom is disabled or the route window is unknown.</summary>
     public int MaxSources { get; set; } = 10;
 
     /// <summary>Per-lane cooperative retrieval timeout in milliseconds.</summary>
@@ -39,6 +46,15 @@ public sealed class CodingContextEngineOptions
     /// <summary>Search matching workspace file paths and symbols.</summary>
     public bool IncludeWorkspaceFiles { get; set; } = true;
 
+    /// <summary>Build a live 1-hop symbol, interface, caller, test, and project-reference graph for code anchors.</summary>
+    public bool IncludeSymbolGraph { get; set; } = true;
+
+    /// <summary>Index recent git commits and file co-change companions (no-op in non-git or shallow single-commit repos).</summary>
+    public bool IncludeGitHistory { get; set; } = true;
+
+    /// <summary>Surface live-revalidated files touched and recent command outcomes from the current conversation.</summary>
+    public bool IncludeWorkingSet { get; set; } = true;
+
     /// <summary>Revalidate file-backed source hashes against live disk bytes before returning the pack.</summary>
     public bool RevalidateSources { get; set; } = true;
 
@@ -46,13 +62,22 @@ public sealed class CodingContextEngineOptions
     public int MaxMarkdownFiles { get; set; } = 400;
 
     /// <summary>Upper bound on bytes read per markdown file.</summary>
-    public long MaxMarkdownFileBytes { get; set; } = 256 * 1024;
+    public long MaxMarkdownFileBytes { get; set; } = 1024 * 1024;
 
     /// <summary>Upper bound on saved chat sessions scanned per query.</summary>
     public int MaxChatSessions { get; set; } = 120;
 
     /// <summary>Upper bound on workspace file paths scanned per query.</summary>
     public int MaxWorkspaceFiles { get; set; } = 4_000;
+
+    /// <summary>Upper bound on source/project files indexed for the 1-hop symbol graph.</summary>
+    public int MaxCodeFiles { get; set; } = 3_000;
+
+    /// <summary>Upper bound on bytes read per code file for symbol graph indexing.</summary>
+    public long MaxCodeFileBytes { get; set; } = 192 * 1024;
+
+    /// <summary>Upper bound on recent non-merge commits inspected for git history and co-change.</summary>
+    public int MaxGitCommits { get; set; } = 80;
 }
 
 /// <summary>
@@ -86,6 +111,10 @@ public sealed record CodingContextQueryRequest
     public string? UserExtensionsDirectory { get; init; }
     public IReadOnlySet<string>? OnlyLanes { get; init; }
     public CodingContextEngineOptions? OptionsOverride { get; init; }
+    /// <summary>Active route context window in tokens, when known by the host/router.</summary>
+    public int? RouteContextWindowTokens { get; init; }
+    /// <summary>Estimated tokens already consumed by system prompt and conversation transcript.</summary>
+    public int? EstimatedUsedContextTokens { get; init; }
 }
 
 /// <summary>Host-neutral coding context engine built on <see cref="SwarmCore.Knowledge.ContextPackEngine"/>.</summary>
@@ -102,14 +131,23 @@ public interface ICodingContextPackEngine
 public sealed class CodingContextTurnOverrides
 {
     private readonly ConcurrentDictionary<string, TurnSettings> _overrides = new(StringComparer.Ordinal);
-    private readonly record struct TurnSettings(bool? Enabled, bool SuppressSavedChats, IReadOnlyList<SwarmCore.Agent.Runtime.ContextSourceView>? SuppliedSources);
+    private readonly record struct TurnSettings(
+        bool? Enabled,
+        bool SuppressSavedChats,
+        IReadOnlyList<SwarmCore.Agent.Runtime.ContextSourceView>? SuppliedSources,
+        int? RouteContextWindowTokens);
 
     public IDisposable Enter(string conversationId, bool? enabled, bool suppressSavedChats = false,
-        IReadOnlyList<SwarmCore.Agent.Runtime.ContextSourceView>? suppliedSources = null)
+        IReadOnlyList<SwarmCore.Agent.Runtime.ContextSourceView>? suppliedSources = null,
+        int? routeContextWindowTokens = null)
     {
         if (string.IsNullOrWhiteSpace(conversationId)) return NoopDisposable.Instance;
         var hadPrevious = _overrides.TryGetValue(conversationId, out var previous);
-        _overrides[conversationId] = new(enabled ?? previous.Enabled, suppressSavedChats || previous.SuppressSavedChats, suppliedSources ?? previous.SuppliedSources);
+        _overrides[conversationId] = new(
+            enabled ?? previous.Enabled,
+            suppressSavedChats || previous.SuppressSavedChats,
+            suppliedSources ?? previous.SuppliedSources,
+            routeContextWindowTokens ?? previous.RouteContextWindowTokens);
         return new Scope(this, conversationId, hadPrevious, previous);
     }
 
@@ -126,6 +164,9 @@ public sealed class CodingContextTurnOverrides
 
     public IReadOnlyList<SwarmCore.Agent.Runtime.ContextSourceView> SuppliedSources(string? conversationId)
         => conversationId is not null && _overrides.TryGetValue(conversationId, out var current) ? current.SuppliedSources ?? [] : [];
+
+    public int? RouteContextWindowTokens(string? conversationId)
+        => conversationId is not null && _overrides.TryGetValue(conversationId, out var current) ? current.RouteContextWindowTokens : null;
 
     private sealed class Scope(CodingContextTurnOverrides owner, string id, bool hadPrevious, TurnSettings previous) : IDisposable
     {

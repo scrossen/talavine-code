@@ -1,0 +1,512 @@
+@using SwarmCore.Chat
+
+<div class="chat-model-picker-surface">
+    @if (ShowHeader)
+    {
+        <div class="chat-model-picker__header">
+            <h2 id="@EffectiveTitleId" class="chat-model-picker__title">@Title</h2>
+            <div class="chat-model-picker__header-actions">
+                @if (OnRefresh.HasDelegate)
+                {
+                    <button type="button"
+                            class="chat-model-picker__icon-btn"
+                            disabled="@(Disabled || IsLoading || VerifyingKey is not null)"
+                            title="Refresh available models"
+                            aria-label="Refresh available models"
+                            @onclick="OnRefresh">
+                        <span class="chat-model-picker__icon-spin @(IsLoading ? "is-spinning" : "")" aria-hidden="true">↻</span>
+                        <span>Refresh</span>
+                    </button>
+                }
+                @if (OnClose.HasDelegate)
+                {
+                    <button type="button"
+                            class="chat-model-picker__icon-btn"
+                            title="Close model picker"
+                            aria-label="Close model picker"
+                            @onclick="OnClose">
+                        <span aria-hidden="true">×</span>
+                    </button>
+                }
+            </div>
+        </div>
+    }
+
+    @{
+        var facets = ChatModelPickerModel.GetProviderFacets(Items);
+        var activeProviderFilter = facets.Any(f => string.Equals(f.Key, _providerFilter, StringComparison.OrdinalIgnoreCase))
+            ? _providerFilter
+            : null;
+        var filtered = ChatModelPickerModel.Filter(Items, _filter, _search, EffectivePinnedKeys, activeProviderFilter);
+        var sections = ChatModelPickerModel.BuildSections(Items, filtered, _filter, _search, EffectivePinnedKeys, activeProviderFilter);
+        var flatSelectable = sections.SelectMany(s => s.Items).Where(i => i.IsSelectable).DistinctBy(i => i.Key, StringComparer.OrdinalIgnoreCase).ToList();
+        var trimmedQuery = _search.Trim();
+        var showCustomOption = AllowCustomModelId
+            && OnSelectCustomModelId.HasDelegate
+            && !string.IsNullOrWhiteSpace(trimmedQuery)
+            && !Items.Any(item => string.Equals(item.Model, trimmedQuery, StringComparison.OrdinalIgnoreCase));
+        if (_activeIndex >= flatSelectable.Count)
+        {
+            _activeIndex = flatSelectable.Count > 0 ? 0 : -1;
+        }
+    }
+
+    <div class="chat-model-picker__search">
+        <span class="chat-model-picker__search-icon" aria-hidden="true">⌕</span>
+        <input type="text"
+               id="@EffectiveSearchId"
+               aria-label="@SearchAriaLabel"
+               placeholder="@SearchPlaceholder"
+               disabled="@Disabled"
+               value="@_search"
+               @oninput="OnSearchInput"
+               @onkeydown="e => OnSearchKeyDownAsync(e, flatSelectable)" />
+        @if (!string.IsNullOrEmpty(_search))
+        {
+            <button type="button"
+                    class="chat-model-picker__clear"
+                    disabled="@Disabled"
+                    aria-label="Clear search"
+                    title="Clear"
+                    @onclick="ClearSearch">
+                <span aria-hidden="true">×</span>
+            </button>
+        }
+        @if (!ShowHeader && OnRefresh.HasDelegate)
+        {
+            <button type="button"
+                    class="chat-model-picker__icon-btn"
+                    disabled="@(Disabled || IsLoading || VerifyingKey is not null)"
+                    title="Refresh available models"
+                    aria-label="Refresh available models"
+                    @onclick="OnRefresh">
+                <span class="chat-model-picker__icon-spin @(IsLoading ? "is-spinning" : "")" aria-hidden="true">↻</span>
+                <span>Refresh</span>
+            </button>
+        }
+    </div>
+
+    <div class="chat-model-picker__filters" role="tablist" aria-label="Filter AI models">
+        @foreach (var tab in FilterTabs)
+        {
+            if (tab.Filter == ChatModelPickerFilter.Pinned && !ShowPinControls && EffectivePinnedKeys.Count == 0)
+            {
+                continue;
+            }
+
+            var isActive = _filter == tab.Filter;
+            <button type="button"
+                    role="tab"
+                    aria-selected="@(isActive ? "true" : "false")"
+                    disabled="@Disabled"
+                    class="chat-model-picker__filter-pill @(isActive ? "is-active" : "")"
+                    @onclick="@(() => SetFilter(tab.Filter))">
+                @tab.Label
+            </button>
+        }
+    </div>
+
+    @if (facets.Count >= 2)
+    {
+        <div class="chat-model-picker__providers" role="group" aria-label="Filter by provider">
+            <button type="button"
+                    class="chat-model-picker__provider-pill @(activeProviderFilter is null ? "is-active" : "")"
+                    disabled="@Disabled"
+                    @onclick="() => SetProviderFilter(null)">
+                All providers
+            </button>
+            @foreach (var facet in facets)
+            {
+                var active = string.Equals(activeProviderFilter, facet.Key, StringComparison.OrdinalIgnoreCase);
+                <button type="button"
+                        class="chat-model-picker__provider-pill @(active ? "is-active" : "")"
+                        disabled="@Disabled"
+                        @onclick="() => SetProviderFilter(active ? null : facet.Key)">
+                    @facet.Label <span class="chat-model-picker__provider-count">@facet.Count</span>
+                </button>
+            }
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(ErrorMessage))
+    {
+        <div class="chat-model-picker__alert" role="alert">
+            <span aria-hidden="true">⚠</span>
+            <span>@ErrorMessage</span>
+        </div>
+    }
+
+    <div class="chat-model-picker__body">
+        @if ((_filter is ChatModelPickerFilter.All or ChatModelPickerFilter.Best)
+             && activeProviderFilter is null
+             && string.IsNullOrEmpty(_search))
+        {
+            @if (ShowAutomaticRoute)
+            {
+                var autoSelected = KeysEqual(SelectedKey, AutomaticKey);
+                <div class="chat-model-picker__section">
+                    <div class="chat-model-picker__section-head">Automatic routing</div>
+                    <div class="chat-model-picker__row-wrap @(autoSelected ? "chat-model-picker__row-wrap--selected" : "")">
+                        <button type="button"
+                                class="chat-model-picker__row @(autoSelected ? "chat-model-picker__row--selected" : "")"
+                                disabled="@(Disabled || VerifyingKey is not null)"
+                                aria-pressed="@(autoSelected ? "true" : "false")"
+                                @onclick="@(() => OnSelect.InvokeAsync(AutomaticKey))">
+                            <div class="chat-model-picker__row-main">
+                                <span class="chat-model-picker__row-title">
+                                    <span>@AutomaticTitle</span>
+                                    <span class="chat-model-picker__status chat-model-picker__status--ready">@AutomaticBadgeText</span>
+                                </span>
+                                @if (!string.IsNullOrWhiteSpace(AutomaticSubtitle))
+                                {
+                                    <span class="chat-model-picker__row-sub">@AutomaticSubtitle</span>
+                                }
+                            </div>
+                            @if (autoSelected)
+                            {
+                                <span class="chat-model-picker__row-check" aria-hidden="true">✓</span>
+                            }
+                        </button>
+                    </div>
+                    @if (ProfilePinned && OnUnpinProfile.HasDelegate)
+                    {
+                        <div class="chat-model-picker__row-wrap">
+                            <button type="button"
+                                    class="chat-model-picker__row chat-model-picker__row--cta"
+                                    disabled="@(Disabled || ProfilePinning || VerifyingKey is not null)"
+                                    @onclick="OnUnpinProfile">
+                                <div class="chat-model-picker__row-main">
+                                    <span class="chat-model-picker__row-title">@ProfileUnpinTitle</span>
+                                    @if (!string.IsNullOrWhiteSpace(ProfileUnpinSubtitle))
+                                    {
+                                        <span class="chat-model-picker__row-sub">@ProfileUnpinSubtitle</span>
+                                    }
+                                </div>
+                                <span class="chat-model-picker__row-check" aria-hidden="true">@(ProfilePinning ? "…" : "✦")</span>
+                            </button>
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (ShowSubscriptionSetupCta && OnOpenSubscriptionSetup.HasDelegate)
+            {
+                <div class="chat-model-picker__section">
+                    <div class="chat-model-picker__section-head">Skip API costs</div>
+                    <div class="chat-model-picker__row-wrap">
+                        <button type="button"
+                                class="chat-model-picker__row chat-model-picker__row--cta"
+                                disabled="@Disabled"
+                                @onclick="OnOpenSubscriptionSetup">
+                            <div class="chat-model-picker__row-main">
+                                <span class="chat-model-picker__row-title">@SubscriptionSetupTitle</span>
+                                <span class="chat-model-picker__row-sub">@SubscriptionSetupSubtitle</span>
+                            </div>
+                            <span class="chat-model-picker__row-check" aria-hidden="true">→</span>
+                        </button>
+                    </div>
+                </div>
+            }
+        }
+
+        @if (IsLoading && Items.Count == 0)
+        {
+            <div class="chat-model-picker__section">
+                <div class="chat-model-picker__empty">@EmptyLoadingMessage</div>
+            </div>
+        }
+        else if (Items.Count == 0 && !showCustomOption)
+        {
+            <div class="chat-model-picker__section">
+                <div class="chat-model-picker__empty">@EmptyConfiguredMessage</div>
+            </div>
+        }
+        else if (filtered.Count == 0 && !showCustomOption)
+        {
+            <div class="chat-model-picker__section">
+                <div class="chat-model-picker__empty">
+                    @(string.IsNullOrWhiteSpace(_search)
+                        ? "No working models match this filter."
+                        : $"No working models match “{_search}”.")
+                </div>
+            </div>
+        }
+        else
+        {
+            @foreach (var group in sections)
+            {
+                <div class="chat-model-picker__section">
+                    <div class="chat-model-picker__section-head">@(group.Title) (@(group.Items.Count))</div>
+                    @foreach (var entry in group.Items)
+                    {
+                        var isSelected = KeysEqual(SelectedKey, entry.Key);
+                        var isPinned = EffectivePinnedKeys.Contains(entry.Key);
+                        var isVerifying = KeysEqual(VerifyingKey, entry.Key);
+                        var isKeyboardActive = _activeIndex >= 0
+                            && _activeIndex < flatSelectable.Count
+                            && KeysEqual(flatSelectable[_activeIndex].Key, entry.Key);
+                        var friendlyModel = ChatModelPickerModel.FriendlyModelName(entry);
+                        var friendlyProvider = ChatModelPickerModel.FriendlyProviderName(entry.Provider);
+                        var priceSummary = ChatModelPickerModel.FormatPriceSummary(entry);
+                        var showRawSlug = !string.Equals(friendlyModel, entry.Model, StringComparison.OrdinalIgnoreCase);
+
+                        <div class="chat-model-picker__row-wrap @(isSelected ? "chat-model-picker__row-wrap--selected" : "") @(isKeyboardActive ? "chat-model-picker__row-wrap--active" : "")">
+                            <button type="button"
+                                    class="chat-model-picker__row @(isSelected ? "chat-model-picker__row--selected" : "")"
+                                    disabled="@(Disabled || !entry.IsSelectable || VerifyingKey is not null)"
+                                    aria-pressed="@(isSelected ? "true" : "false")"
+                                    @onclick="@(() => OnSelect.InvokeAsync(entry.Key))">
+                                <div class="chat-model-picker__row-main">
+                                    <span class="chat-model-picker__row-title">
+                                        <span class="chat-model-picker__model-name">@friendlyModel</span>
+                                        @if (isVerifying || entry.Availability != ChatModelAvailability.Ready)
+                                        {
+                                            var statusCss = isVerifying
+                                                ? "chat-model-picker__status--checking"
+                                                : entry.Availability == ChatModelAvailability.Busy
+                                                    ? "chat-model-picker__status--busy"
+                                                    : "chat-model-picker__status--unavailable";
+                                            var statusText = isVerifying ? "Checking…" : entry.StatusLabel;
+                                            <span class="chat-model-picker__status @statusCss">@statusText</span>
+                                        }
+                                        @if (entry.IsFrontier)
+                                        {
+                                            <span class="chat-model-picker__row-tag chat-model-picker__row-tag--frontier">Frontier</span>
+                                        }
+                                        @if (entry.IsSubscription)
+                                        {
+                                            <span class="chat-model-picker__row-tag" title="Routes through your existing subscription — no per-token API cost">
+                                                Subscription
+                                            </span>
+                                        }
+                                        else if (entry.IsLocal)
+                                        {
+                                            <span class="chat-model-picker__row-tag" title="Runs locally on this device">
+                                                Local
+                                            </span>
+                                        }
+                                    </span>
+                                    <span class="chat-model-picker__row-sub">
+                                        @friendlyProvider@(showRawSlug ? $" · {entry.Model}" : "")@(entry.Vision ? " · Vision" : "")@(entry.ContextTokens is > 0 ? $" · {ChatModelPickerModel.FormatTokens(entry.ContextTokens.Value)}" : "")@(!string.IsNullOrWhiteSpace(entry.StatusDetail) && entry.Availability != ChatModelAvailability.Ready ? $" · {entry.StatusDetail}" : "")
+                                    </span>
+                                </div>
+                                @if (!string.IsNullOrWhiteSpace(priceSummary))
+                                {
+                                    <span class="chat-model-picker__price @(entry.IsSubscription || entry.IsLocal ? "chat-model-picker__price--free" : "")"
+                                          title="@(entry.IsSubscription || entry.IsLocal ? priceSummary : $"{priceSummary} per 1M input/output tokens")">
+                                        @priceSummary
+                                    </span>
+                                }
+                                @if (isSelected)
+                                {
+                                    <span class="chat-model-picker__row-check" aria-hidden="true">✓</span>
+                                }
+                            </button>
+                            @if (ShowPinControls && OnTogglePin.HasDelegate)
+                            {
+                                <button type="button"
+                                        class="chat-model-picker__pin @(isPinned ? "is-pinned" : "")"
+                                        disabled="@Disabled"
+                                        aria-pressed="@(isPinned ? "true" : "false")"
+                                        title="@(isPinned ? "Unpin model" : "Pin model to top")"
+                                        @onclick="@(() => OnTogglePin.InvokeAsync(entry.Key))">
+                                    <span aria-hidden="true">@(isPinned ? "★" : "☆")</span>
+                                    <span>@(isPinned ? "Pinned" : "Pin")</span>
+                                </button>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (showCustomOption)
+            {
+                <div class="chat-model-picker__section">
+                    <div class="chat-model-picker__section-head">Custom model ID</div>
+                    <div class="chat-model-picker__row-wrap">
+                        <button type="button"
+                                class="chat-model-picker__row"
+                                disabled="@(Disabled || VerifyingKey is not null)"
+                                @onclick="@(() => SelectCustomAsync(trimmedQuery))">
+                            <div class="chat-model-picker__row-main">
+                                <span class="chat-model-picker__row-title">Use model ID: @trimmedQuery</span>
+                                @if (!string.IsNullOrWhiteSpace(CustomModelProviderLabel))
+                                {
+                                    <span class="chat-model-picker__row-sub">Provider: @CustomModelProviderLabel</span>
+                                }
+                            </div>
+                        </button>
+                    </div>
+                </div>
+            }
+        }
+
+        @if (UnavailableProviders.Count > 0)
+        {
+            <details class="chat-model-picker__unavailable">
+                <summary class="chat-model-picker__unavailable-summary">
+                    <span>Unavailable connections (@UnavailableProviders.Count)</span>
+                    @if (!string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
+                    {
+                        <a class="chat-model-picker__unavailable-link" href="@UnavailableConnectionsHref">@UnavailableConnectionsLabel</a>
+                    }
+                </summary>
+                <ul class="chat-model-picker__unavailable-list">
+                    @foreach (var item in UnavailableProviders)
+                    {
+                        <li>
+                            <strong>@item.DisplayName</strong>
+                            <span>@item.Reason</span>
+                        </li>
+                    }
+                </ul>
+            </details>
+        }
+        else if (!string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
+        {
+            <div class="chat-model-picker__footer">
+                <a class="chat-model-picker__unavailable-link" href="@UnavailableConnectionsHref">
+                    <span>@UnavailableConnectionsLabel</span>
+                    <span aria-hidden="true">→</span>
+                </a>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    [Parameter] public IReadOnlyList<ChatModelPickerItem> Items { get; set; } = [];
+    [Parameter] public IReadOnlyList<ChatModelPickerUnavailableProvider> UnavailableProviders { get; set; } = [];
+    [Parameter] public string? SelectedKey { get; set; }
+    [Parameter] public IReadOnlySet<string>? PinnedKeys { get; set; }
+    [Parameter] public string? VerifyingKey { get; set; }
+    [Parameter] public string? ErrorMessage { get; set; }
+    [Parameter] public bool IsLoading { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+    [Parameter] public bool ShowHeader { get; set; } = true;
+    [Parameter] public string Title { get; set; } = "Choose a working AI model";
+    [Parameter] public string? TitleId { get; set; }
+    [Parameter] public string? SearchId { get; set; }
+    [Parameter] public string SearchAriaLabel { get; set; } = "Search available AI models";
+    [Parameter] public string SearchPlaceholder { get; set; } = "Search models, providers, or price…";
+    [Parameter] public bool ShowPinControls { get; set; } = true;
+    [Parameter] public bool ShowAutomaticRoute { get; set; }
+    [Parameter] public string AutomaticKey { get; set; } = "auto";
+    [Parameter] public string AutomaticTitle { get; set; } = "Automatic (multi-lane)";
+    [Parameter] public string? AutomaticSubtitle { get; set; }
+    [Parameter] public string AutomaticBadgeText { get; set; } = "Auto";
+    [Parameter] public bool ProfilePinned { get; set; }
+    [Parameter] public bool ProfilePinning { get; set; }
+    [Parameter] public string ProfileUnpinTitle { get; set; } = "Switch to Automatic (fast frontier CLI first)";
+    [Parameter] public string? ProfileUnpinSubtitle { get; set; }
+    [Parameter] public EventCallback OnUnpinProfile { get; set; }
+    [Parameter] public bool ShowSubscriptionSetupCta { get; set; }
+    [Parameter] public string SubscriptionSetupTitle { get; set; } = "Connect Claude Pro / ChatGPT / Gemini / Ollama";
+    [Parameter] public string SubscriptionSetupSubtitle { get; set; } = "Skip per-token charges — use a subscription you already have, or run models locally";
+    [Parameter] public EventCallback OnOpenSubscriptionSetup { get; set; }
+    [Parameter] public bool AllowCustomModelId { get; set; }
+    [Parameter] public string? CustomModelProviderLabel { get; set; }
+    [Parameter] public EventCallback<string> OnSelectCustomModelId { get; set; }
+    [Parameter] public string? UnavailableConnectionsHref { get; set; }
+    [Parameter] public string UnavailableConnectionsLabel { get; set; } = "AI connections";
+    [Parameter] public string EmptyLoadingMessage { get; set; } = "Finding the working models your providers offer…";
+    [Parameter] public string EmptyConfiguredMessage { get; set; } = "No working chat models are ready right now. Review unavailable providers below or open AI connections.";
+    [Parameter] public EventCallback<string> OnSelect { get; set; }
+    [Parameter] public EventCallback<string> OnTogglePin { get; set; }
+    [Parameter] public EventCallback OnRefresh { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+
+    private static readonly IReadOnlySet<string> EmptySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private static readonly (ChatModelPickerFilter Filter, string Label)[] FilterTabs =
+    [
+        (ChatModelPickerFilter.All, "All"),
+        (ChatModelPickerFilter.Best, "Best"),
+        (ChatModelPickerFilter.Pinned, "Pinned"),
+        (ChatModelPickerFilter.Subscription, "Subscription"),
+        (ChatModelPickerFilter.Local, "Local"),
+        (ChatModelPickerFilter.Vision, "Vision"),
+        (ChatModelPickerFilter.Budget, "Free / Low cost"),
+    ];
+
+    private readonly string _fallbackTitleId = "chat-model-picker-title-" + Guid.NewGuid().ToString("N");
+    private readonly string _fallbackSearchId = "chat-model-picker-search-" + Guid.NewGuid().ToString("N");
+    private ChatModelPickerFilter _filter = ChatModelPickerFilter.All;
+    private string? _providerFilter;
+    private string _search = string.Empty;
+    private int _activeIndex = -1;
+
+    private string EffectiveTitleId => string.IsNullOrWhiteSpace(TitleId) ? _fallbackTitleId : TitleId;
+    private string EffectiveSearchId => string.IsNullOrWhiteSpace(SearchId) ? _fallbackSearchId : SearchId;
+    private IReadOnlySet<string> EffectivePinnedKeys => PinnedKeys ?? EmptySet;
+
+    public void ResetView()
+    {
+        _filter = ChatModelPickerFilter.All;
+        _providerFilter = null;
+        _search = string.Empty;
+        _activeIndex = -1;
+    }
+
+    private void SetFilter(ChatModelPickerFilter filter)
+    {
+        _filter = filter;
+        _activeIndex = 0;
+    }
+
+    private void SetProviderFilter(string? providerKey)
+    {
+        _providerFilter = providerKey;
+        _activeIndex = 0;
+    }
+
+    private void OnSearchInput(ChangeEventArgs e)
+    {
+        _search = e.Value?.ToString() ?? string.Empty;
+        _activeIndex = 0;
+    }
+
+    private async Task OnSearchKeyDownAsync(KeyboardEventArgs e, IReadOnlyList<ChatModelPickerItem> selectable)
+    {
+        if (e.Key == "Escape" && !string.IsNullOrEmpty(_search))
+        {
+            ClearSearch();
+            return;
+        }
+
+        if (selectable.Count == 0) return;
+
+        if (e.Key == "ArrowDown")
+        {
+            _activeIndex = _activeIndex < 0 ? 0 : Math.Min(selectable.Count - 1, _activeIndex + 1);
+        }
+        else if (e.Key == "ArrowUp")
+        {
+            _activeIndex = _activeIndex <= 0 ? 0 : _activeIndex - 1;
+        }
+        else if (e.Key == "Enter" && _activeIndex >= 0 && _activeIndex < selectable.Count)
+        {
+            if (!Disabled && VerifyingKey is null)
+            {
+                await OnSelect.InvokeAsync(selectable[_activeIndex].Key);
+            }
+        }
+    }
+
+    private void ClearSearch()
+    {
+        _search = string.Empty;
+        _activeIndex = -1;
+    }
+
+    private async Task SelectCustomAsync(string modelId)
+    {
+        _search = string.Empty;
+        _activeIndex = -1;
+        await OnSelectCustomModelId.InvokeAsync(modelId);
+    }
+
+    private static bool KeysEqual(string? left, string? right) =>
+        !string.IsNullOrWhiteSpace(left)
+        && !string.IsNullOrWhiteSpace(right)
+        && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+}

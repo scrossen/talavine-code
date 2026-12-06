@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Coding.Comparison;
 using SwarmCore.Coding.Context;
+using SwarmCore.Coding.Crystals;
 using SwarmCore.Coding.Routing;
 
 namespace SwarmCore.Coding.Tests;
@@ -98,6 +99,89 @@ public sealed class SideBySideComparisonTests : IDisposable
             SampleLanes, "codex-tools", null, out var req, out var error));
         Assert.Null(req);
         Assert.Null(error);
+    }
+
+    [Theory]
+    [InlineData("crystal-test", "--blind docs/my guide.MD: Which harbor?", true)]
+    [InlineData("versus", "crystal: docs/my guide.MD: Which harbor?", false)]
+    public async Task CrystalComparisonDispatchesOneFreshEvidencePair(string command, string args, bool blind)
+    {
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(command, args, SampleLanes,
+            "codex-tools", "exact-model", out var request, out var error));
+        Assert.Null(error);
+        Assert.Equal("docs/my guide.MD", request!.MarkdownFile);
+        Assert.Equal(blind, request.BlindMode);
+        Directory.CreateDirectory(Path.Combine(_root, "docs"));
+        var archive = string.Join('\n', Enumerable.Range(1, 100).Select(i => $"- Archived equipment bin {i} stores purple washers."));
+        var raw = $"# Operations\n\n- Harbor: NEPTUNE-47\n\n## Inventory\n\n{archive}";
+        await File.WriteAllTextAsync(Path.Combine(_root, request.MarkdownFile!), raw);
+        var policy = new DefaultMarkdownCrystalPolicyProvider(true);
+        var runner = new MarkdownCrystalRunner(new InMemoryMarkdownCrystalStore(), policy);
+        using var both = new CountdownEvent(2);
+        var calls = new ConcurrentBag<CodingTurnRequest>();
+        using var split = new SideBySideComparisonSession(request, swapBlindSides: true);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        split.Changed += () => { if (!split.IsRunning) done.TrySetResult(); };
+        split.Start(new ConcurrentFakeOrchestrator(both, calls), new CodingWorkspace { RepositoryRoot = _root },
+            null, true, crystalBenchmark: new(runner, policy));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, calls.Count);
+        Assert.All(calls, turn =>
+        {
+            Assert.Equal("Which harbor?", turn.AuthenticatedOriginalUserMessage);
+            Assert.Equal("exact-model", turn.ModelOverride);
+            Assert.True(turn.HostToolsWithheld && turn.ReadOnlyInspection && turn.LocalInferenceOnly);
+            Assert.False(turn.ContextEngineEnabledOverride);
+            Assert.Contains("NEPTUNE-47", turn.UserMessage);
+        });
+        var compact = Assert.Single(calls, c => !c.UserMessage.Contains(raw, StringComparison.Ordinal));
+        var baseline = Assert.Single(calls, c => c.UserMessage.Contains(raw, StringComparison.Ordinal));
+        Assert.Contains("\"CompiledOnFirstUse\":true", compact.UserMessage);
+        Assert.DoesNotContain("purple washers", compact.UserMessage);
+        Assert.True(compact.UserMessage.Length < baseline.UserMessage.Length);
+        Assert.Equal(blind, compact.ConversationId.EndsWith("-R", StringComparison.Ordinal));
+        var record = split.ToRecord();
+        Assert.Equal(request.MarkdownFile, record.MarkdownFile);
+        var winner = blind ? SideBySideContinueChoice.Right : SideBySideContinueChoice.Left;
+        var summary = SideBySideWinSummary.Summarize([SideBySideWinEntry.FromRecord(record, winner, SideBySideContinueAction.Continue)]);
+        Assert.Equal(1, summary.CrystalWins);
+        Assert.Equal(0, summary.MarkdownWins);
+        Assert.Empty(summary.ModelRecords);
+    }
+
+    [Theory]
+    [InlineData("fs.read_file", "guide.md")]
+    [InlineData("crystals.query_md", "guide.md")]
+    [InlineData("", "../guide.md")]
+    [InlineData("", "missing.md")]
+    public async Task CrystalComparisonStopsBothArmsWhenSourceIsUnavailable(string denied, string file)
+    {
+        await File.WriteAllTextAsync(Path.Combine(_root, "guide.md"), "# Handbook\n\n- Harbor: NEPTUNE-47");
+        var policy = new DefaultMarkdownCrystalPolicyProvider(true);
+        var runner = new MarkdownCrystalRunner(new InMemoryMarkdownCrystalStore(), policy);
+        var orchestrator = new IncompleteOrchestrator();
+        using var split = new SideBySideComparisonSession(
+            SideBySideComparisonParser.CreateCrystalRequest(file, "Which harbor?", "codex-tools", "model", false));
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        split.Changed += () => { if (!split.IsRunning) done.TrySetResult(); };
+        split.Start(orchestrator, new CodingWorkspace { RepositoryRoot = _root },
+            new Permissions.CodingPermissionPolicy { Deny = [denied] }, false, crystalBenchmark: new(runner, policy));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(orchestrator.Requests);
+        Assert.Equal(SideBySidePaneStatus.Failed, split.ToRecord().Left.Status);
+        Assert.Equal(SideBySidePaneStatus.Failed, split.ToRecord().Right.Status);
+    }
+
+    [Theory]
+    [InlineData("guide.md")]
+    [InlineData("guide.md: ")]
+    [InlineData("file.txt: what changed?")]
+    public void CrystalCommandExplainsMissingFileOrQuestion(string arguments)
+    {
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand("crystal-test", arguments, SampleLanes,
+            null, null, out var request, out var error));
+        Assert.Null(request);
+        Assert.Contains("/crystal-test", error);
     }
 
     [Fact]
@@ -284,6 +368,67 @@ public sealed class SideBySideComparisonTests : IDisposable
         };
         var boundedPlan = hugeRecord.BuildContinuation(SideBySideContinueChoice.Left);
         Assert.Contains("[truncated]", boundedPlan.Prompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ComparisonRecord_ImplementAction_BlindReveal_AndWinSummary_WorkAcrossModes()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(
+            SideBySideComparisonParser.ContextEngineCommandName, "--blind fix retry cap", SampleLanes, "codex-tools", "gpt-5.4", out var blindCe, out var ceErr));
+        Assert.Null(ceErr);
+        Assert.True(blindCe!.BlindMode);
+        Assert.Equal("fix retry cap", blindCe.Prompt);
+
+        Assert.True(SideBySideComparisonParser.TryParseSlashCommand(
+            "versus", "--blind gemini-cli vs codex: refactor cache", SampleLanes, "codex-tools", null, out var blindVs, out var vsErr));
+        Assert.Null(vsErr);
+        Assert.True(blindVs!.BlindMode);
+        Assert.Equal("refactor cache", blindVs.Prompt);
+
+        var left = new SideBySidePaneSnapshot("Context Engine ON", "codex-tools", "codex-tools (gpt-5.4)", true, SideBySidePaneStatus.Completed, TimeSpan.FromSeconds(8), "Use Math.Min(exp, 5).", 1000, 200, 4, null, null, [], "gpt-5.4");
+        var right = new SideBySidePaneSnapshot("Context Engine OFF", "codex-tools", "codex-tools (gpt-5.4)", false, SideBySidePaneStatus.Completed, TimeSpan.FromSeconds(14), "Loop and double delay.", 2400, 400, 0, null, null, [], "gpt-5.4");
+        var blindRecord = new SideBySideComparisonRecord("blind-1", SideBySideComparisonMode.ContextEngineAb, "fix retry cap", now, now, left, right, BlindMode: true, LabelsRevealed: false);
+
+        Assert.True(blindRecord.LabelsHidden);
+        var blindMarkdown = blindRecord.ToMarkdownReport();
+        Assert.Contains("Option A", blindMarkdown, StringComparison.Ordinal);
+        Assert.Contains("Option B", blindMarkdown, StringComparison.Ordinal);
+        Assert.DoesNotContain("codex-tools", blindMarkdown, StringComparison.Ordinal);
+        Assert.DoesNotContain("Context Engine ON", blindMarkdown, StringComparison.Ordinal);
+
+        using var swappedSession = new SideBySideComparisonSession(blindCe!, swapBlindSides: true);
+        Assert.False(swappedSession.Request.Left.ContextEngineEnabled);
+        Assert.True(swappedSession.Request.Right.ContextEngineEnabled);
+        Assert.True(swappedSession.LabelsHidden);
+        swappedSession.RevealLabels();
+        Assert.False(swappedSession.LabelsHidden);
+        Assert.Contains("Context Engine OFF", swappedSession.ToMarkdownReport(), StringComparison.Ordinal);
+        var winEntry = SideBySideWinEntry.FromRecord(blindRecord, SideBySideContinueChoice.Left, SideBySideContinueAction.Implement);
+        Assert.True(winEntry.DecidedWhileBlind);
+
+        var decided = blindRecord.WithWinner(SideBySideContinueChoice.Left, SideBySideContinueAction.Implement);
+        Assert.False(decided.LabelsHidden);
+        Assert.Equal(SideBySideContinueChoice.Left, decided.SelectedWinner);
+        Assert.Equal(SideBySideContinueAction.Implement, decided.SelectedAction);
+        Assert.Contains("Implemented", decided.WinnerSummaryLabel);
+
+        var implPlan = decided.BuildContinuation(SideBySideContinueChoice.Left, SideBySideContinueAction.Implement);
+        Assert.Equal(SideBySideContinueAction.Implement, implPlan.Action);
+        Assert.Contains("Implement this selected solution directly", implPlan.Prompt, StringComparison.Ordinal);
+
+        var combineImpl = decided.BuildContinuation(SideBySideContinueChoice.Combine, SideBySideContinueAction.Implement);
+        Assert.Equal(SideBySideContinueAction.Implement, combineImpl.Action);
+        Assert.Contains("implement the unified solution directly", combineImpl.Prompt, StringComparison.Ordinal);
+
+        var vsWin = new SideBySideWinEntry("vs-1", now, SideBySideComparisonMode.ModelVersus, false, false, "codex-tools (gpt-5.4)", "gemini-tools (gemini-cli:default)", true, true, SideBySideContinueChoice.Left, SideBySideContinueAction.Implement, 10, 12, 2, 3, 1200, 1800);
+        var summary = SideBySideWinSummary.Summarize([winEntry, winEntry with { RecordedUtc = now.AddSeconds(5) }, vsWin]);
+        Assert.Equal(2, summary.TotalPicks);
+        Assert.Equal(1, summary.BlindPicks);
+        Assert.Equal(1, summary.ContextEngineOnWins);
+        Assert.Equal(0, summary.ContextEngineOffWins);
+        Assert.Contains("Context Engine ON 1–0 OFF", summary.FormatBriefLine());
+        Assert.Contains("1 blind", summary.FormatBriefLine());
     }
 
     private sealed class ConcurrentFakeOrchestrator(

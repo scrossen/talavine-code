@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Text;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.Context;
 using SwarmCore.Agent.Runtime;
@@ -869,6 +871,485 @@ public sealed class CodingContextEngineTests : IDisposable
             Assert.Contains(laneSources, s => s.RecordId == $"docs/guides/{file}");
         }
         Assert.Equal(4, laneSources.Count);
+    }
+
+    [Fact]
+    public async Task SymbolGraphLane_SurfacesCSharpDefinitionInterfaceCallerTestAndProjectRefs_WithLiveEditFreshness()
+    {
+        WriteFile("Core/Core.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <ProjectReference Include="..\Abstractions\Abstractions.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile("App/App.csproj", """
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup>
+                <ProjectReference Include="..\Core\Core.csproj" />
+              </ItemGroup>
+            </Project>
+            """);
+        WriteFile("Core/IInvoiceScheduler.cs", """
+            namespace Core;
+            public interface IInvoiceScheduler
+            {
+                Task ScheduleAsync(string invoiceId);
+            }
+            """);
+        var implPath = WriteFile("Core/BillingInvoiceScheduler.cs", """
+            namespace Core;
+            public sealed class BillingInvoiceScheduler : IInvoiceScheduler
+            {
+                public Task ScheduleAsync(string invoiceId) => Task.CompletedTask; // REV-A1
+            }
+            """);
+        WriteFile("App/BillingRunner.cs", """
+            namespace App;
+            public sealed class BillingRunner
+            {
+                private readonly Core.BillingInvoiceScheduler _scheduler = new();
+                public Task RunAsync() => _scheduler.ScheduleAsync("INV-1");
+            }
+            """);
+        WriteFile("Tests/BillingInvoiceSchedulerTests.cs", """
+            namespace Tests;
+            public sealed class BillingInvoiceSchedulerTests
+            {
+                public void SchedulesInvoice() { var s = new Core.BillingInvoiceScheduler(); }
+            }
+            """);
+
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts);
+
+        var pack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "How does BillingInvoiceScheduler work and where is it tested?"
+        });
+
+        Assert.False(pack.HasBlockingAuditFailure);
+        var symItem = Assert.Single(pack.Items, i => i.Kind == "coding-symbol-graph" && i.Text.Contains("BillingInvoiceScheduler", StringComparison.Ordinal));
+        Assert.Contains("Core/BillingInvoiceScheduler.cs", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("IInvoiceScheduler", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("Core/IInvoiceScheduler.cs", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("App/BillingRunner.cs", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("Tests/BillingInvoiceSchedulerTests.cs", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("Abstractions", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("App", symItem.Text, StringComparison.Ordinal);
+        Assert.Contains("REV-A1", symItem.Text, StringComparison.Ordinal);
+
+        // Same-size, same-mtime edit on disk must invalidate the symbol card immediately.
+        var mtime = File.GetLastWriteTimeUtc(implPath);
+        var updated = (await File.ReadAllTextAsync(implPath)).Replace("REV-A1", "REV-B2", StringComparison.Ordinal);
+        await File.WriteAllTextAsync(implPath, updated, Encoding.UTF8);
+        File.SetLastWriteTimeUtc(implPath, mtime);
+
+        var refreshed = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "How does BillingInvoiceScheduler work and where is it tested?"
+        });
+
+        var refreshedItem = Assert.Single(refreshed.Items, i => i.Kind == "coding-symbol-graph" && i.Text.Contains("BillingInvoiceScheduler", StringComparison.Ordinal));
+        Assert.Contains("REV-B2", refreshedItem.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("REV-A1", refreshedItem.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SymbolGraphLane_SupportsPythonMethodsAndTestPairing_WithoutProseNoise()
+    {
+        WriteFile("Lib/difflib.py", """
+            class SequenceMatcher:
+                def __init__(self, a='', b=''):
+                    self.a = a
+                    self.b = b
+
+                def get_grouped_opcodes(self, n=3):
+                    codes = [('equal', 0, 0, 0, 0)]
+                    yield codes
+            """);
+        WriteFile("Lib/test/test_difflib.py", """
+            from difflib import SequenceMatcher
+            def test_grouped():
+                sm = SequenceMatcher('a', 'b')
+                list(sm.get_grouped_opcodes(3))
+            """);
+        WriteFile("docs/release.md", "# Release Notes\nUse marker `BLUE-FINCH-42`.\n");
+
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts);
+
+        var codePack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "Inspect Lib/difflib.py and explain what SequenceMatcher(...).get_grouped_opcodes(n) yields."
+        });
+
+        Assert.False(codePack.HasBlockingAuditFailure);
+        Assert.Contains(codePack.Items, i =>
+            i.Kind == "coding-symbol-graph"
+            && i.Text.Contains("SequenceMatcher.get_grouped_opcodes", StringComparison.Ordinal)
+            && i.Text.Contains("Lib/difflib.py", StringComparison.Ordinal)
+            && i.Text.Contains("Lib/test/test_difflib.py", StringComparison.Ordinal));
+
+        // Prose-only markdown query must NOT emit noisy Python symbol graph items.
+        var prosePack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "What release marker should we use?"
+        });
+        Assert.False(prosePack.HasBlockingAuditFailure);
+        Assert.DoesNotContain(prosePack.Items, i => i.Kind == "coding-symbol-graph");
+        Assert.Contains(prosePack.Items, i => i.Text.Contains("BLUE-FINCH-42", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GitHistoryLane_SurfacesRecentCommitsAndCoChange_WhileStayingSilentOnNonGitAndSingleCommitRepos()
+    {
+        // 1. Non-git workspace emits zero git-history items.
+        WriteFile("src/Ledger.cs", "namespace Demo; public sealed class Ledger { }");
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts);
+
+        var nonGitPack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "What changed recently in Ledger.cs?"
+        });
+        Assert.DoesNotContain(nonGitPack.Items, i => i.Kind == "coding-git-history");
+
+        // 2. Initialize a real git repo with 1 commit -> non-history query stays silent (shallow clone guard).
+        await RunGitAsync(_root, "init");
+        await RunGitAsync(_root, "config", "user.email", "test@example.com");
+        await RunGitAsync(_root, "config", "user.name", "Test User");
+        WriteFile("src/LedgerSchema.cs", "namespace Demo; public sealed class LedgerSchema { }");
+        await RunGitAsync(_root, "add", ".");
+        await RunGitAsync(_root, "commit", "-m", "Initial import");
+
+        var singleCommitPack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "How does Ledger work?"
+        });
+        Assert.DoesNotContain(singleCommitPack.Items, i => i.Kind == "coding-git-history");
+
+        // 3. Add multiple co-changing commits + a mega-commit (>20 files) that must not pollute co-change.
+        for (var i = 1; i <= 3; i++)
+        {
+            WriteFile("src/Ledger.cs", $"namespace Demo; public sealed class Ledger {{ public int Version => {i}; }}");
+            WriteFile("src/LedgerSchema.cs", $"namespace Demo; public sealed class LedgerSchema {{ public int Version => {i}; }}");
+            await RunGitAsync(_root, "add", ".");
+            await RunGitAsync(_root, "commit", "-m", $"Update Ledger posting validation v{i}");
+        }
+
+        for (var i = 0; i < 25; i++)
+            WriteFile($"bulk/BulkFile{i:D2}.cs", $"namespace Bulk; public sealed class BulkFile{i:D2} {{ }}");
+        WriteFile("src/Ledger.cs", "namespace Demo; public sealed class Ledger { public int Version => 99; }");
+        await RunGitAsync(_root, "add", ".");
+        await RunGitAsync(_root, "commit", "-m", "Bulk formatting sweep across 26 files");
+
+        // Code-anchored query surfaces co-change companion (LedgerSchema.cs) and ignores mega-commit files.
+        var coChangePack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "What else usually changes when I update src/Ledger.cs?"
+        });
+        Assert.False(coChangePack.HasBlockingAuditFailure);
+        var gitItem = Assert.Single(coChangePack.Items, i => i.Id == "git-file:src/Ledger.cs");
+        Assert.Contains("src/LedgerSchema.cs", gitItem.Text, StringComparison.Ordinal);
+        Assert.Contains("Update Ledger posting validation v3", gitItem.Text, StringComparison.Ordinal);
+        Assert.DoesNotContain("BulkFile00.cs", gitItem.Text, StringComparison.Ordinal);
+
+        // Broad recent-history query surfaces latest commits without failing auditor overlap.
+        var recentPack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "What changed recently in this repo?"
+        });
+        Assert.False(recentPack.HasBlockingAuditFailure);
+        Assert.Contains(recentPack.Items, i => i.Kind == "coding-git-history" && i.Text.Contains("Update Ledger posting validation", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WorkingSetLane_TracksTouchedFilesAndCommands_FlagsDiskMutations_AndRespectsIsolationAndFailClosed()
+    {
+        var billingPath = WriteFile("src/Billing.cs", "namespace Demo; public sealed class Billing { public int Tax => 10; }");
+        var invoicePath = WriteFile("src/Invoice.cs", "namespace Demo; public sealed class Invoice { public int Total => 20; }");
+
+        var workingSet = new CodingWorkingSetStore();
+        workingSet.RecordToolOutcome("conv-ws", _root, "fs.read_file", new JsonObject { ["path"] = "src/Billing.cs" }, "ok", isError: false);
+        workingSet.RecordToolOutcome("conv-ws", _root, "code.edit_file", new JsonObject { ["path"] = "src/Invoice.cs" }, "ok", isError: false);
+        workingSet.RecordToolOutcome(
+            "conv-ws",
+            _root,
+            "shell.exec",
+            new JsonObject { ["command"] = "dotnet test BillingTests.csproj" },
+            "{\"ExitCode\":1,\"StdOut\":\"Failed! - BillingTax_RoundsUp expected 12 actual 10\"}",
+            isError: true);
+
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts, workingSetStore: workingSet);
+
+        // Follow-up turn surfaces working set with active files and failing test command.
+        var followUp = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-ws",
+            Query = "Let's fix the failing test from our earlier run"
+        });
+        Assert.False(followUp.HasBlockingAuditFailure);
+        var wsItem = Assert.Single(followUp.Items, i => i.Kind == "coding-working-set");
+        Assert.Contains("src/Invoice.cs (edited)", wsItem.Text, StringComparison.Ordinal);
+        Assert.Contains("src/Billing.cs (read)", wsItem.Text, StringComparison.Ordinal);
+        Assert.Contains("BillingTax_RoundsUp", wsItem.Text, StringComparison.Ordinal);
+
+        // Different conversation must never see conv-ws working set.
+        var otherConv = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-other",
+            Query = "Let's fix the failing test from our earlier run"
+        });
+        Assert.DoesNotContain(otherConv.Items, i => i.Kind == "coding-working-set");
+
+        // Absent strict nonce must still fail closed even when working set exists.
+        var absentNonce = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-ws",
+            Query = "What config key does Qlazvornith-9911 expect?"
+        });
+        Assert.Empty(absentNonce.Items);
+        Assert.False(absentNonce.HasBlockingAuditFailure);
+
+        // External same-size, same-mtime edit + deletion on disk must be flagged immediately.
+        var mtime = File.GetLastWriteTimeUtc(billingPath);
+        var updated = (await File.ReadAllTextAsync(billingPath)).Replace("10;", "99;", StringComparison.Ordinal);
+        await File.WriteAllTextAsync(billingPath, updated, Encoding.UTF8);
+        File.SetLastWriteTimeUtc(billingPath, mtime);
+        File.Delete(invoicePath);
+
+        var afterMutation = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-ws",
+            Query = "Continue checking our files"
+        });
+        Assert.False(afterMutation.HasBlockingAuditFailure);
+        var mutatedWs = Assert.Single(afterMutation.Items, i => i.Kind == "coding-working-set");
+        Assert.Contains("MODIFIED ON DISK SINCE LAST READ", mutatedWs.Text, StringComparison.Ordinal);
+        Assert.Contains("REMOVED FROM DISK", mutatedWs.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ContextEngineInjector_EmitsLiveTelemetry_ForInjectedSkippedAndDisabledTurns()
+    {
+        WriteFile("docs/shipping.md", "# Shipping Rules\nAlways stamp boxes with `CARGO-STAMP-77`.\n");
+        WriteFile("src/ShippingCalc.cs", "namespace Ship; public sealed class ShippingCalc { public int Compute() => 77; }");
+
+        var telemetry = new CodingContextTelemetryStore();
+        var observedEvents = new List<string>();
+        telemetry.Changed += id => observedEvents.Add(id);
+
+        var toggle = new SwitchableAvailability(enabled: true);
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts);
+        var injector = new CodingContextEngineInjector(engine, opts, toggle, telemetryStore: telemetry);
+
+        // 1. Injected turn records multi-lane telemetry and clickable file chips.
+        var block = await injector.BuildAsync(new ContextInjectionRequest(
+            "conv-tel", "How does ShippingCalc use the shipping rules stamp?", Guid.NewGuid(), WorkspaceRoot: _root));
+        Assert.NotNull(block);
+        var injected = telemetry.TryGet("conv-tel");
+        Assert.NotNull(injected);
+        Assert.Equal("injected", injected!.Status);
+        Assert.True(injected.SourceCount >= 2);
+        Assert.True(injected.EstimatedTokens > 0);
+        Assert.True(injected.WireCharacters > 0);
+        Assert.Contains(injected.Sources, s => s.Kind == "markdown" && s.CanOpenFile && s.RelativePath == "docs/shipping.md");
+        Assert.Contains(injected.Sources, s => s.Kind == "code-symbol" && s.CanOpenFile && s.RelativePath == "src/ShippingCalc.cs");
+        Assert.Contains(injected.Lanes, l => l.Label == "Docs");
+        Assert.Contains(injected.Lanes, l => l.Label == "Symbols");
+
+        // 2. Conversational ack records skipped telemetry with zero tokens.
+        var skippedBlock = await injector.BuildAsync(new ContextInjectionRequest(
+            "conv-tel", "thanks, sounds good!", Guid.NewGuid(), WorkspaceRoot: _root));
+        Assert.Null(skippedBlock);
+        var skipped = telemetry.TryGet("conv-tel");
+        Assert.NotNull(skipped);
+        Assert.Equal("skipped", skipped!.Status);
+        Assert.Equal("conversational-ack", skipped.ReasonCode);
+        Assert.Equal(0, skipped.EstimatedTokens);
+
+        // 3. Disabled toggle records disabled telemetry.
+        toggle.Enabled = false;
+        var offBlock = await injector.BuildAsync(new ContextInjectionRequest(
+            "conv-tel", "How does ShippingCalc work?", Guid.NewGuid(), WorkspaceRoot: _root));
+        Assert.Null(offBlock);
+        Assert.Equal("disabled", telemetry.TryGet("conv-tel")?.Status);
+        Assert.Equal(3, observedEvents.Count);
+    }
+
+    [Fact]
+    public async Task GitHistoryCache_DetectsNewCommitsInGitWorktree_AndMarksRootLevelFilesOpenable()
+    {
+        WriteFile("Program.cs", "Console.WriteLine(1);");
+        await RunGitAsync(_root, "init");
+        await RunGitAsync(_root, "config", "user.email", "test@example.com");
+        await RunGitAsync(_root, "config", "user.name", "Test User");
+        await RunGitAsync(_root, "add", ".");
+        await RunGitAsync(_root, "commit", "-m", "Initial root Program commit");
+
+        var worktreeDir = Path.Combine(Path.GetTempPath(), "swarmcode-wt-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await RunGitAsync(_root, "worktree", "add", "-b", "wt-branch", worktreeDir);
+            var cache = new CodingGitHistoryCache();
+            var snap1 = await cache.GetSnapshotAsync(worktreeDir, maxCommits: 20, timeoutMs: 2_000);
+            Assert.Single(snap1.Commits);
+
+            // Commit inside the worktree — commondir ref updates must bust the cache immediately.
+            await File.WriteAllTextAsync(Path.Combine(worktreeDir, "Program.cs"), "Console.WriteLine(2);", Encoding.UTF8);
+            await RunGitAsync(worktreeDir, "add", "Program.cs");
+            await RunGitAsync(worktreeDir, "commit", "-m", "Second worktree Program update");
+
+            var snap2 = await cache.GetSnapshotAsync(worktreeDir, maxCommits: 20, timeoutMs: 2_000);
+            Assert.Equal(2, snap2.Commits.Count);
+            Assert.Contains(snap2.Commits, c => c.Subject.Contains("Second worktree Program update", StringComparison.Ordinal));
+
+            // Root-level file history must produce a clickable telemetry chip (Uri set, CanOpenFile true).
+            var opts = Options.Create(new CodingOptions { RepositoryRoot = worktreeDir });
+            var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts, gitHistoryCache: cache);
+            var pack = await engine.BuildAsync(new CodingContextQueryRequest
+            {
+                WorkspaceRoot = worktreeDir,
+                Query = "What changed recently in Program.cs?"
+            });
+            var tel = CodingContextTurnTelemetry.FromPack("conv-wt", pack, "eligible", 5.0, 2000);
+            Assert.Contains(tel.Sources, s => s.Kind == "git-history" && s.CanOpenFile && s.RelativePath == "Program.cs");
+        }
+        finally
+        {
+            try { await RunGitAsync(_root, "worktree", "remove", "--force", worktreeDir); } catch { }
+            try { if (Directory.Exists(worktreeDir)) Directory.Delete(worktreeDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task WorkingSetPrivacyAndContinuation_FiltersExcludedFirstFile_CommandOnlyIsNotFileChip_AndContinueAdmitsWorkingSet()
+    {
+        WriteFile("docs/secret-note.md", "# Secret Note\nExcluded file.");
+        WriteFile("src/KeepMe.cs", "namespace Demo; public sealed class KeepMe { }");
+
+        var ws = new CodingWorkingSetStore();
+        // Record excluded file LAST so it sorts first in snapshot.Files.
+        ws.RecordFileTouch("conv-priv", _root, "src/KeepMe.cs", "read");
+        ws.RecordFileTouch("conv-priv", _root, "docs/secret-note.md", "edited");
+
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts, workingSetStore: ws);
+
+        // Excluded using Windows-style backslash path must still be normalized and filtered.
+        var pack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-priv",
+            Query = "Continue fixing the build",
+            SuppliedSources = [new("File", null, @"docs\secret-note.md", "Excluded", 0)]
+        });
+        var wsSource = Assert.Single(pack.Sources, s => s.Kind == "working-set");
+        Assert.Equal("src/KeepMe.cs", wsSource.RecordId);
+        Assert.DoesNotContain(pack.Items, i => i.Text.Contains("secret-note.md", StringComparison.Ordinal));
+
+        // Command-only working set must NOT emit a clickable file chip pointing at conversationId.
+        ws.RecordToolOutcome("conv-cmd-only", _root, "shell.exec", new JsonObject { ["command"] = "dotnet test" }, "Failed! 1 test", isError: true);
+        var cmdPack = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            ConversationId = "conv-cmd-only",
+            Query = "Fix the failing test"
+        });
+        var cmdTel = CodingContextTurnTelemetry.FromPack("conv-cmd-only", cmdPack, "eligible", 2.0, 2000);
+        var cmdChip = Assert.Single(cmdTel.Sources, s => s.Kind == "working-set");
+        Assert.False(cmdChip.CanOpenFile);
+        Assert.Null(cmdChip.RelativePath);
+
+        // Short "continue" admits ONLY working set through injector when working set exists, while "thanks" stays skipped.
+        var telemetry = new CodingContextTelemetryStore();
+        var injector = new CodingContextEngineInjector(engine, opts, telemetryStore: telemetry, workingSetStore: ws);
+        var continueBlock = await injector.BuildAsync(new ContextInjectionRequest("conv-priv", "continue", Guid.NewGuid(), WorkspaceRoot: _root));
+        Assert.NotNull(continueBlock);
+        Assert.Contains("src/KeepMe.cs", continueBlock, StringComparison.Ordinal);
+
+        var thanksBlock = await injector.BuildAsync(new ContextInjectionRequest("conv-priv", "thanks!", Guid.NewGuid(), WorkspaceRoot: _root));
+        Assert.Null(thanksBlock);
+        Assert.Equal("skipped", telemetry.TryGet("conv-priv")?.Status);
+    }
+
+    [Fact]
+    public async Task SymbolGraphLane_DropsDeletedSymbolCard_AndParsesPositionalRecordsAndInterfaceMethods()
+    {
+        var path = WriteFile("src/Orders.cs", """
+            namespace Orders;
+            public sealed record OrderId(int Value);
+            public interface IOrderClock
+            {
+                DateTimeOffset ReadNowUtc();
+            }
+            public sealed class OrderProcessor
+            {
+                public OrderId CreateOrder() => new(1);
+            }
+            """);
+
+        var symbolCache = new CodingSymbolGraphCache();
+        var opts = Options.Create(new CodingOptions { RepositoryRoot = _root });
+        var engine = new CodingContextPackEngine(new CodingMarkdownCache(), opts, symbolGraphCache: symbolCache);
+
+        var first = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "Inspect ReadNowUtc and OrderProcessor.CreateOrder"
+        });
+        Assert.Contains(first.Items, i => i.Kind == "coding-symbol-graph" && i.Text.Contains("IOrderClock.ReadNowUtc", StringComparison.Ordinal));
+        Assert.Contains(first.Items, i => i.Kind == "coding-symbol-graph" && i.Text.Contains("OrderProcessor.CreateOrder", StringComparison.Ordinal));
+
+        // Remove CreateOrder on disk with same mtime -> must not emit stale symbol card.
+        var mtime = File.GetLastWriteTimeUtc(path);
+        await File.WriteAllTextAsync(path, "namespace Orders;\npublic sealed class OrderProcessor { }\n", Encoding.UTF8);
+        File.SetLastWriteTimeUtc(path, mtime);
+
+        var second = await engine.BuildAsync(new CodingContextQueryRequest
+        {
+            WorkspaceRoot = _root,
+            Query = "How does CreateOrder work?"
+        });
+        Assert.DoesNotContain(second.Items, i => i.Kind == "coding-symbol-graph" && i.Text.Contains("CreateOrder", StringComparison.Ordinal));
+    }
+
+    private static async Task RunGitAsync(string workingDirectory, params string[] args)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "git",
+            WorkingDirectory = workingDirectory,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start git.");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        var stderr = await stderrTask;
+        _ = await stdoutTask;
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException($"git {string.Join(' ', args)} failed ({proc.ExitCode}): {stderr}");
     }
 
     private sealed class CountingContextPackEngine : ICodingContextPackEngine

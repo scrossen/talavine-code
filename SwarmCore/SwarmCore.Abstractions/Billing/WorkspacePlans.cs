@@ -5,6 +5,22 @@ public static class WorkspacePlans
 {
     public const string Crm = "crm-seat";
     public const string Growth = "growth-workspace-v1";
+    public const string TalavineDesktop = "talavine-desktop-v1";
+    public const string BuilderPack = "talavine-builder-pack-v1";
+    public const string SwarmSpan = "swarmspan-onetime-v2";
+
+    public const int CrmMonthlyPerSeatCents = 3900;
+    public const int CrmAnnualPerSeatCents = 34800;
+    public const int CrmTrialDays = 14;
+
+    public const int TalavineDesktopMonthlyCents = 1900;
+    public const int TalavineDesktopAnnualCents = 18000;
+    public const int TalavineDesktopOneTimeCents = 14900;
+    public const int TalavineDesktopTrialDays = 14;
+
+    public const int SwarmSpanOneTimeCents = 2900;
+    public const int BuilderPackAnnualCents = 9900;
+
     public const int GrowthMonthlyCents = 9900;
     public const int GrowthOperators = 3;
     public const int GrowthProspectsPerSearch = 100;

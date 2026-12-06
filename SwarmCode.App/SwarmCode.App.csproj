@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk.Razor">
   <PropertyGroup>
+    <TalavineBuildTimestampUtc Condition="'$(TalavineBuildTimestampUtc)' == ''">$([System.DateTimeOffset]::UtcNow.ToString('O'))</TalavineBuildTimestampUtc>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="TalavineBuildTimestampUtc" Value="$(TalavineBuildTimestampUtc)" />
+  </ItemGroup>
+  <PropertyGroup>
     <!-- Native AppKit on macOS; existing Windows head stays independent. -->
     <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">net11.0-windows10.0.19041.0</TargetFrameworks>
     <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('osx'))">net11.0-macos</TargetFrameworks>
@@ -63,12 +69,14 @@
     <Touch Files="$(IntermediateOutputPath)mauiiconfg.stamp" AlwaysCreate="true" />
   </Target>
 
+  <Import Project="..\Installer\macOS\Talavine.MacRuntimePin.targets" />
+
   <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0-macos'">
     <RuntimeIdentifier>osx-arm64</RuntimeIdentifier>
     <PlaywrightPlatform>osx-arm64</PlaywrightPlatform>
     <ValidateXcodeVersion>false</ValidateXcodeVersion>
     <MdimportPath>/usr/bin/mdimport</MdimportPath>
-    <TargetPlatformVersion>27.0</TargetPlatformVersion>
+    <TargetPlatformVersion>27.2</TargetPlatformVersion>
     <!-- Razor routes and host DI are reflection-discovered. Keep their
          constructors and metadata in Debug and Release alike. -->
     <LinkMode>None</LinkMode>

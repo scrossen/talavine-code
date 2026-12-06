@@ -1,8 +1,10 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using SwarmCore.Agent.Procedures;
 
 namespace SwarmCore.Coding.Actions;
 
@@ -19,6 +21,7 @@ public enum CodingActionKind
     Commands,
     CSharp,
     BuiltIn,
+    Crystal,
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -102,6 +105,8 @@ public sealed record CodingActionDefinition
     public string? BuiltInHandler { get; init; }
     public IReadOnlyList<CodingActionCommandStep>? Steps { get; init; }
     public string? Script { get; init; }
+    /// <summary>Portable <c>crystal/0.1</c> JSON document when <see cref="Kind"/> is <see cref="CodingActionKind.Crystal"/>.</summary>
+    public string? CrystalJson { get; init; }
     public IReadOnlyList<CodingActionParameter> Parameters { get; init; } = [];
     public IReadOnlyList<CodingActionPlacement> Placements { get; init; } = [];
     public IReadOnlyList<string> SecretRefs { get; init; } = [];
@@ -119,6 +124,22 @@ public sealed record CodingActionDefinition
     /// <summary>Stable SHA-256 fingerprint of executable content for repository approval checks.</summary>
     public string ComputeContentSha256()
     {
+        if (Kind == CodingActionKind.Crystal && !string.IsNullOrWhiteSpace(CrystalJson))
+        {
+            try
+            {
+                var node = JsonNode.Parse(CrystalJson, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false });
+                if (node is not null)
+                    return CrystalJcsCanonicalizer.Sha256HexLower(node);
+            }
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
+            {
+                // Fall back to deterministic UTF-8 SHA-256 of the raw text when malformed.
+            }
+
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CrystalJson))).ToLowerInvariant();
+        }
+
         var payload = JsonSerializer.Serialize(new
         {
             Id,
@@ -203,6 +224,10 @@ public sealed record CodingActionRunRequest
     public IReadOnlyDictionary<string, string>? Arguments { get; init; }
     public bool DryRun { get; init; }
     public bool BypassRepoApproval { get; init; }
+    /// <summary>True when a human explicitly clicked Run or invoked a slash command; false for autonomous agent/headless calls.</summary>
+    public bool IsUserInitiated { get; init; }
+    /// <summary>True when the user explicitly confirmed a per-invocation confirmation gate (e.g. Crystal <c>safety.requireConfirmation</c>).</summary>
+    public bool Confirmed { get; init; }
 }
 
 public sealed record CodingActionRunProgress
@@ -225,6 +250,14 @@ public sealed record CodingActionRunProgress
     public DateTimeOffset? EndedUtc { get; init; }
     public IReadOnlyList<CodingActionParameter>? MissingParameters { get; init; }
     public string? ApprovalSha256 { get; init; }
+    /// <summary>True when the run is paused waiting for a per-invocation confirmation (distinct from one-time repo approval).</summary>
+    public bool NeedsConfirmation { get; init; }
+    /// <summary>Scrubbed arguments bound to this run so UI approval/confirmation buttons preserve user-submitted inputs.</summary>
+    public IReadOnlyDictionary<string, string>? PendingArguments { get; init; }
+    /// <summary>Optional machine-readable <c>crystal/0.1</c> failure code when a Crystal action fails or drifts.</summary>
+    public string? FailureCode { get; init; }
+    /// <summary>Optional scrubbed <c>crystal/0.1</c> repair packet for agent-assisted repair after drift.</summary>
+    public CrystalRepairPacket? RepairPacket { get; init; }
 
     public bool IsActive => Status is CodingActionRunStatus.Running or CodingActionRunStatus.BackgroundRunning;
     public TimeSpan Elapsed => (EndedUtc ?? DateTimeOffset.UtcNow) - StartedUtc;
@@ -243,7 +276,10 @@ public sealed record CodingActionRunResult(
     int LlmCalls,
     TimeSpan Duration,
     IReadOnlyList<CodingActionParameter>? MissingParameters = null,
-    string? ApprovalSha256 = null)
+    string? ApprovalSha256 = null,
+    string? FailureCode = null,
+    CrystalRepairPacket? RepairPacket = null,
+    bool NeedsConfirmation = false)
 {
     public bool Succeeded => Status is CodingActionRunStatus.Succeeded or CodingActionRunStatus.BackgroundRunning;
 }

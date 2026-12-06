@@ -128,24 +128,64 @@ internal static class RepositoryFileEvidence
         return descriptor < 0 ? null : new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
     }
 
+    private const int ProcPidFdVnodePathInfo = 2; // PROC_PIDFDVNODEPATHINFO (<sys/proc_info.h>)
+    private const int VnodeFdInfoWithPathSize = 1200; // sizeof(struct vnode_fdinfowithpath) on arm64/x86_64
+    private const int VnodeInfoPathOffset = 176; // offsetof(struct vnode_fdinfowithpath, pvip.vip_path)
+    private const int MaxDarwinPathLength = 1024; // MAXPATHLEN
+
     internal static bool OpenedAt(SafeFileHandle handle, string expected)
     {
         string? actual = null;
         if (OperatingSystem.IsWindows()) actual = WindowsFileIdentity.TryCanonicalize(handle);
-        else if (OperatingSystem.IsLinux()) actual = new FileInfo($"/proc/self/fd/{handle.DangerousGetHandle().ToInt32()}").LinkTarget;
+        else if (OperatingSystem.IsLinux())
+        {
+            var addedRef = false;
+            try
+            {
+                handle.DangerousAddRef(ref addedRef);
+                actual = new FileInfo($"/proc/self/fd/{handle.DangerousGetHandle().ToInt32()}").LinkTarget;
+            }
+            finally
+            {
+                if (addedRef) handle.DangerousRelease();
+            }
+        }
         else if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
         {
-            var path = new byte[1024];
-            const int getPath = 50;
-            if (GetPath(handle, getPath, path) == 0 && Array.IndexOf(path, (byte)0) is > 0 and var length)
-                actual = Encoding.UTF8.GetString(path, 0, length);
+            actual = TryGetDarwinHandlePath(handle);
         }
         return actual is not null && string.Equals(actual, expected, PathComparison);
+    }
+
+    private static string? TryGetDarwinHandlePath(SafeFileHandle handle)
+    {
+        // Use non-variadic proc_pidfdinfo instead of variadic fcntl(fd, F_GETPATH, buf):
+        // on Apple Silicon (Darwin ARM64), variadic arguments are passed on the stack,
+        // so declaring fcntl with a 3rd fixed managed parameter passes the buffer in x2
+        // while libc reads a stack word as the output pointer and corrupts the call stack.
+        var addedRef = false;
+        try
+        {
+            handle.DangerousAddRef(ref addedRef);
+            var fd = handle.DangerousGetHandle().ToInt32();
+            if (fd < 0) return null;
+            var info = new byte[VnodeFdInfoWithPathSize];
+            var written = ProcPidFdInfo(Environment.ProcessId, fd, ProcPidFdVnodePathInfo, info, info.Length);
+            if (written < VnodeInfoPathOffset + 1 || written > info.Length) return null;
+            var available = Math.Min(MaxDarwinPathLength, written - VnodeInfoPathOffset);
+            var nul = Array.IndexOf(info, (byte)0, VnodeInfoPathOffset, available);
+            var length = nul >= 0 ? nul - VnodeInfoPathOffset : available;
+            return length > 0 ? Encoding.UTF8.GetString(info, VnodeInfoPathOffset, length) : null;
+        }
+        finally
+        {
+            if (addedRef) handle.DangerousRelease();
+        }
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
     private static extern int OpenUnix([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
-    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
-    private static extern int GetPath(SafeFileHandle handle, int operation, byte[] path);
+    [DllImport("/usr/lib/libproc.dylib", EntryPoint = "proc_pidfdinfo", SetLastError = true)]
+    private static extern int ProcPidFdInfo(int pid, int fd, int flavor, [Out] byte[] buffer, int bufferSize);
 }

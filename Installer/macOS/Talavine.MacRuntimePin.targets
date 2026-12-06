@@ -1,0 +1,61 @@
+<Project>
+  <!-- Verify the bundled .NET 11 servicing CoreCLR and build tools independently of the Apple workload. -->
+  <PropertyGroup>
+    <TalavinePinnedMacRuntime Condition="'$(TargetFramework)' == 'net11.0-maccatalyst' or '$(TargetFramework)' == 'net11.0-macos' or ('$(TargetFramework)' == '' and ('$(TargetFrameworks)' == 'net11.0-maccatalyst' or '$(TargetFrameworks)' == 'net11.0-macos'))">true</TalavinePinnedMacRuntime>
+    <TalavinePinnedMacRuntimeIdentifier Condition="'$(TargetFramework)' == 'net11.0-macos' or ('$(TargetFramework)' == '' and '$(TargetFrameworks)' == 'net11.0-macos')">osx-arm64</TalavinePinnedMacRuntimeIdentifier>
+    <TalavinePinnedMacRuntimeIdentifier Condition="'$(TalavinePinnedMacRuntimeIdentifier)' == ''">maccatalyst-arm64</TalavinePinnedMacRuntimeIdentifier>
+    <TalavineMacRuntimeVersion>11.0.2</TalavineMacRuntimeVersion>
+    <TalavineMacRuntimeCommit>0306f968a89b65e12593712eb984c952934cc869</TalavineMacRuntimeCommit>
+    <TalavineMacRuntimeFeed>https://pkgs.dev.azure.com/dnceng/public/_packaging/darc-pub-dotnet-dotnet-0306f968/nuget/v3/index.json</TalavineMacRuntimeFeed>
+    <TalavineMacRuntimePackageRoot Condition="'$(TalavineMacRuntimePackageRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../.dotnet/runtime-packages/servicing-0306f968'))</TalavineMacRuntimePackageRoot>
+    <TalavineMacRuntimeFallbackPackageRoot Condition="'$(TalavineMacRuntimeFallbackPackageRoot)' == '' and '$(NUGET_PACKAGES)' != ''">$(NUGET_PACKAGES)</TalavineMacRuntimeFallbackPackageRoot>
+    <TalavineMacRuntimeFallbackPackageRoot Condition="'$(TalavineMacRuntimeFallbackPackageRoot)' == '' and '$(USERPROFILE)' != ''">$(USERPROFILE)/.nuget/packages</TalavineMacRuntimeFallbackPackageRoot>
+    <TalavineMacRuntimeFallbackPackageRoot Condition="'$(TalavineMacRuntimeFallbackPackageRoot)' == ''">$(HOME)/.nuget/packages</TalavineMacRuntimeFallbackPackageRoot>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(TalavinePinnedMacRuntime)' == 'true'">
+    <RestoreAdditionalProjectSources>$(TalavineMacRuntimeFeed);$(RestoreAdditionalProjectSources)</RestoreAdditionalProjectSources>
+    <!-- Reuse existing ordinary dependencies while keeping the four verified
+         servicing packages separate from other builds with the same version. -->
+    <RestoreFallbackFolders>$(TalavineMacRuntimeFallbackPackageRoot);$(RestoreFallbackFolders)</RestoreFallbackFolders>
+    <RestorePackagesPath>$(TalavineMacRuntimePackageRoot)</RestorePackagesPath>
+  </PropertyGroup>
+  <!-- These items are added by SDK targets after project evaluation. Change
+       them immediately before framework resolution, including during restore.
+       Do not set RuntimeFrameworkVersion globally: it also selects Apple's
+       independent 27.x platform runtime and would affect helper builds. -->
+  <Target Name="PinTalavineMacRuntime" BeforeTargets="ProcessFrameworkReferences" Condition="'$(TalavinePinnedMacRuntime)' == 'true' and ('$(TargetFramework)' == 'net11.0-maccatalyst' or '$(TargetFramework)' == 'net11.0-macos')">
+    <ItemGroup>
+      <FrameworkReference Condition="'%(FrameworkReference.Identity)' == 'Microsoft.NETCore.App'">
+        <RuntimeFrameworkVersion>$(TalavineMacRuntimeVersion)</RuntimeFrameworkVersion>
+        <TargetingPackVersion>$(TalavineMacRuntimeVersion)</TargetingPackVersion>
+      </FrameworkReference>
+      <KnownCrossgen2Pack Condition="'%(KnownCrossgen2Pack.Identity)' == 'Microsoft.NETCore.App.Crossgen2' and '%(KnownCrossgen2Pack.TargetFramework)' == 'net11.0'">
+        <Crossgen2PackVersion>$(TalavineMacRuntimeVersion)</Crossgen2PackVersion>
+      </KnownCrossgen2Pack>
+    </ItemGroup>
+  </Target>
+  <!-- F5 disables ReadyToRun, so the SDK would not request crossgen2. Keep all
+       four provenance-checked packages available after every ordinary restore;
+       do not require a separate bootstrap or add duplicate SDK downloads. -->
+  <Target Name="EnsureTalavineMacRuntimeDownloads" AfterTargets="ProcessFrameworkReferences" BeforeTargets="CollectPackageDownloads" Condition="'$(TalavinePinnedMacRuntime)' == 'true' and ('$(TargetFramework)' == 'net11.0-maccatalyst' or '$(TargetFramework)' == 'net11.0-macos')">
+    <ItemGroup>
+      <_TalavineRequiredRuntimeDownloads Include="Microsoft.NETCore.App.Runtime.maccatalyst-arm64;Microsoft.NETCore.App.Runtime.osx-arm64;Microsoft.NETCore.App.Crossgen2.osx-arm64;Microsoft.NETCore.App.Ref" />
+      <_TalavineRequiredRuntimeDownloads Remove="@(PackageDownload)" />
+      <PackageDownload Include="@(_TalavineRequiredRuntimeDownloads)" Version="[$(TalavineMacRuntimeVersion)]" />
+    </ItemGroup>
+  </Target>
+  <Target Name="VerifyTalavineMacRuntimePin" BeforeTargets="CoreCompile;_ComputeFrameworkVariables" Condition="'$(TalavinePinnedMacRuntime)' == 'true' and ('$(TargetFramework)' == 'net11.0-maccatalyst' or '$(TargetFramework)' == 'net11.0-macos')">
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)verify-mac-runtime-pin.py&quot; --package-root &quot;$(TalavineMacRuntimePackageRoot)&quot;" />
+    <ItemGroup>
+      <_TalavinePinnedRuntime Include="@(ResolvedFrameworkReference)" Condition="'%(ResolvedFrameworkReference.Identity)' == 'Microsoft.NETCore.App'" />
+    </ItemGroup>
+    <Error Condition="'@(_TalavinePinnedRuntime)' == ''" Text="Resolve the pinned Microsoft.NETCore.App framework before verifying the Mac runtime build." />
+    <Error Condition="'%(_TalavinePinnedRuntime.RuntimePackPath)' != '$(TalavineMacRuntimePackageRoot)/microsoft.netcore.app.runtime.$(TalavinePinnedMacRuntimeIdentifier)/$(TalavineMacRuntimeVersion)'" Text="The resolved Mac runtime ($(TalavinePinnedMacRuntimeIdentifier)) must come from the verified isolated Microsoft build cache, not a different package with the same final-shaped version. Resolved: %(_TalavinePinnedRuntime.RuntimePackPath)" />
+    <Error Condition="'%(_TalavinePinnedRuntime.TargetingPackPath)' != '$(TalavineMacRuntimePackageRoot)/microsoft.netcore.app.ref/$(TalavineMacRuntimeVersion)'" Text="The resolved .NET reference pack must come from the verified servicing package cache. Resolved: %(_TalavinePinnedRuntime.TargetingPackPath)" />
+    <Error Condition="'@(ResolvedCrossgen2Pack)' != '' and '%(ResolvedCrossgen2Pack.PackageDirectory)' != '$(TalavineMacRuntimePackageRoot)/microsoft.netcore.app.crossgen2.osx-arm64/$(TalavineMacRuntimeVersion)'" Text="The resolved crossgen2 compiler must match the verified Mac runtime build. Resolved: %(ResolvedCrossgen2Pack.PackageDirectory)" />
+  </Target>
+  <Target Name="VerifyTalavineMacRuntimeBundle" AfterTargets="_CodesignAppBundle" Condition="'$(TalavinePinnedMacRuntime)' == 'true' and ('$(TargetFramework)' == 'net11.0-maccatalyst' or '$(TargetFramework)' == 'net11.0-macos')">
+    <Error Condition="'$(AppBundleDir)' == ''" Text="The runtime identity gate requires the completed signed Mac app bundle." />
+    <Exec Command="python3 &quot;$(MSBuildThisFileDirectory)verify-mac-runtime-pin.py&quot; --package-root &quot;$(TalavineMacRuntimePackageRoot)&quot; --bundle &quot;$(AppBundleDir)&quot; --runtime-identifier &quot;$(TalavinePinnedMacRuntimeIdentifier)&quot;" />
+  </Target>
+</Project>

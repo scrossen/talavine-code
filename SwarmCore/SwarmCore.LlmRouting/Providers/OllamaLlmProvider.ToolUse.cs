@@ -82,10 +82,14 @@ public partial class OllamaLlmProvider
         var contextWindowResized = false;
         while (true)
         {
+            var preflight = await RunPreflightAsync(node, turn.Model, ct).ConfigureAwait(false);
+            if (preflight.IsBlocked)
+                throw new InvalidOperationException(preflight.BlockReason);
+
             // A resized runner can load a different artifact. Recheck before each physical request.
             using var artifact = await AdmitArtifactAsync(node, turn.Model, ct).ConfigureAwait(false);
             await VerifyDestinationAsync().ConfigureAwait(false);
-            var (chat, payload) = BuildNativeToolChat(turn);
+            var (chat, payload) = BuildNativeToolChat(turn, preflight.SafeInitialContextWindowTokens);
             var client = turn.RequiredEndpoint is not null || turn.InertText || artifact?.RequiredDigest is not null || IsLoopbackEndpoint(node.Endpoint)
                 ? _httpClientFactory.CreateClient(VerifiedLocalClient) : _httpClientFactory.CreateClient();
             // The caller's token (the engine's turn deadline) is the only
@@ -318,12 +322,14 @@ public partial class OllamaLlmProvider
     /// native text request, and its window from this provider's grant, so the
     /// attempt after a resize carries the grown window.
     /// </summary>
-    private (OllamaChatRequest Chat, JsonObject Payload) BuildNativeToolChat(OllamaNativeToolChatRequest turn)
+    private (OllamaChatRequest Chat, JsonObject Payload) BuildNativeToolChat(
+        OllamaNativeToolChatRequest turn,
+        int? safeInitialWindow = null)
     {
         var chat = new OllamaChatRequest { Model = turn.Model };
         ApplyExecutionSettings(chat, turn.Settings);
         chat.Stream = turn.Stream;
-        ApplyContextWindow(chat);
+        ApplyContextWindow(chat, safeInitialWindow);
 
         var payload = JsonSerializer.SerializeToNode(chat)!.AsObject();
         payload["messages"] = turn.Messages.DeepClone();

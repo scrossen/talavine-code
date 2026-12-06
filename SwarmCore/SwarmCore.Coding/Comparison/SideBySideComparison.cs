@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using SwarmCore.Agent.Runtime;
@@ -12,7 +13,8 @@ namespace SwarmCore.Coding.Comparison;
 public enum SideBySideComparisonMode
 {
     ContextEngineAb = 0,
-    ModelVersus = 1
+    ModelVersus = 1,
+    MarkdownCrystal = 2
 }
 
 public enum SideBySidePaneStatus
@@ -32,27 +34,43 @@ public enum SideBySideContinueChoice
     Combine = 2
 }
 
+/// <summary>Whether the user wants to continue discussing the chosen answer or directly implement it in the workspace.</summary>
+public enum SideBySideContinueAction
+{
+    Continue = 0,
+    Implement = 1
+}
+
+/// <summary>Combined winner choice and follow-up action selected by the user from any side-by-side view.</summary>
+public sealed record SideBySideContinueSelection(
+    SideBySideContinueChoice Choice,
+    SideBySideContinueAction Action = SideBySideContinueAction.Continue);
+
 /// <summary>Host-neutral continuation prompt and optional route target derived from a comparison record.</summary>
 public sealed record SideBySideContinuationPlan(
     SideBySideContinueChoice Choice,
     string Prompt,
     string? TargetLaneName,
     string? TargetModelOverride,
-    string SummaryLabel);
+    string SummaryLabel,
+    SideBySideContinueAction Action = SideBySideContinueAction.Continue);
 
 /// <summary>Configuration for one pane of a live side-by-side comparison.</summary>
 public sealed record SideBySidePaneSpec(
     string Label,
     string? LaneName,
     string? ModelOverride,
-    bool? ContextEngineEnabled);
+    bool? ContextEngineEnabled,
+    bool UseCrystal = false);
 
 /// <summary>Parsed request to run two panes concurrently on the same prompt.</summary>
 public sealed record SideBySideComparisonRequest(
     SideBySideComparisonMode Mode,
     string Prompt,
     SideBySidePaneSpec Left,
-    SideBySidePaneSpec Right);
+    SideBySidePaneSpec Right,
+    bool BlindMode = false,
+    string? MarkdownFile = null);
 
 /// <summary>One tool invocation observed inside a side-by-side pane.</summary>
 public sealed record SideBySideToolItem(
@@ -79,7 +97,8 @@ public sealed record SideBySidePaneSnapshot(
     string? ErrorMessage,
     string? Notice,
     IReadOnlyList<SideBySideToolItem> Tools,
-    string? ModelOverride = null)
+    string? ModelOverride = null,
+    bool UsedCrystal = false)
 {
     public long TotalTokens => InputTokens + OutputTokens;
     public int CompletedToolCalls => Tools.Count(static t => !t.IsRunning);
@@ -113,11 +132,52 @@ public sealed record SideBySideComparisonRecord(
     DateTimeOffset StartedUtc,
     DateTimeOffset CompletedUtc,
     SideBySidePaneSnapshot Left,
-    SideBySidePaneSnapshot Right)
+    SideBySidePaneSnapshot Right,
+    bool BlindMode = false,
+    bool LabelsRevealed = true,
+    SideBySideContinueChoice? SelectedWinner = null,
+    SideBySideContinueAction? SelectedAction = null,
+    string? MarkdownFile = null)
 {
-    public string ModeLabel => Mode == SideBySideComparisonMode.ContextEngineAb
-        ? "Context Engine test · ON vs. OFF"
-        : "Model vs. Model";
+    public string ModeLabel => Describe(Mode);
+
+    public static string Describe(SideBySideComparisonMode mode) => mode switch
+    {
+        SideBySideComparisonMode.ContextEngineAb => "Context Engine test · ON vs. OFF",
+        SideBySideComparisonMode.MarkdownCrystal => "Crystal test · Markdown vs. crystal",
+        _ => "Model vs. Model"
+    };
+
+    public bool LabelsHidden => BlindMode && !LabelsRevealed;
+
+    public SideBySideComparisonRecord WithLabelsRevealed()
+        => LabelsRevealed ? this : this with { LabelsRevealed = true };
+
+    public SideBySideComparisonRecord WithWinner(
+        SideBySideContinueChoice winner,
+        SideBySideContinueAction action = SideBySideContinueAction.Continue)
+        => this with
+        {
+            SelectedWinner = winner,
+            SelectedAction = action,
+            LabelsRevealed = true
+        };
+
+    public string? WinnerSummaryLabel
+    {
+        get
+        {
+            if (SelectedWinner is not { } winner) return null;
+            var verb = SelectedAction == SideBySideContinueAction.Implement ? " · Implemented" : " · Continued";
+            return winner switch
+            {
+                SideBySideContinueChoice.Left => $"Winner: Left ({DisplayRoute(Left)}){verb}",
+                SideBySideContinueChoice.Right => $"Winner: Right ({DisplayRoute(Right)}){verb}",
+                SideBySideContinueChoice.Combine => $"Combined best of both{verb}",
+                _ => null
+            };
+        }
+    }
 
     public const int MaxContinuationAnswerChars = 24_000;
 
@@ -131,18 +191,25 @@ public sealed record SideBySideComparisonRecord(
 
     public bool CanContinueAny => CanContinue(SideBySideContinueChoice.Left) || CanContinue(SideBySideContinueChoice.Right);
 
-    public SideBySideContinuationPlan BuildContinuation(SideBySideContinueChoice choice)
+    public SideBySideContinuationPlan BuildContinuation(
+        SideBySideContinueChoice choice,
+        SideBySideContinueAction action = SideBySideContinueAction.Continue)
     {
         if (!CanContinue(choice))
             throw new InvalidOperationException($"Cannot continue with {choice}: required pane answer is empty.");
 
-        var promptText = Prompt.Trim();
+        var promptText = MarkdownFile is null ? Prompt.Trim() : $"{MarkdownFile}\n{Prompt.Trim()}";
+        var implement = action == SideBySideContinueAction.Implement;
+
         if (choice == SideBySideContinueChoice.Combine)
         {
             var leftLabel = DisplayRoute(Left);
             var rightLabel = DisplayRoute(Right);
+            var directive = implement
+                ? "Synthesize the strongest elements from both answers, verify every file reference against the actual workspace, and implement the unified solution directly in the repository. Run the relevant build or tests to verify your changes instead of only describing a plan."
+                : "Synthesize the best elements from both answers, verify any file references and resolve any conflicts against the actual workspace, and proceed with the unified approach (or present the merged plan if a decision is needed).";
             var combined = $"""
-                Combine the strongest findings from both answers in our side-by-side comparison and continue this session.
+                {(implement ? "Combine and implement the strongest findings from both answers in our side-by-side comparison." : "Combine the strongest findings from both answers in our side-by-side comparison and continue this session.")}
 
                 Original prompt:
                 {promptText}
@@ -153,22 +220,26 @@ public sealed record SideBySideComparisonRecord(
                 Right answer ({rightLabel}):
                 {BoundAnswer(Right.Text)}
 
-                Synthesize the best elements from both answers, verify any file references and resolve any conflicts against the actual workspace, and proceed with the unified approach (or present the merged plan if a decision is needed).
+                {directive}
                 """;
             return new SideBySideContinuationPlan(
                 SideBySideContinueChoice.Combine,
                 combined,
                 TargetLaneName: null,
                 TargetModelOverride: null,
-                SummaryLabel: "Combine best of both");
+                SummaryLabel: implement ? "Combine & implement" : "Combine best of both",
+                Action: action);
         }
 
         var isLeft = choice == SideBySideContinueChoice.Left;
         var sideName = isLeft ? "Left" : "Right";
         var chosen = isLeft ? Left : Right;
         var chosenLabel = DisplayRoute(chosen);
+        var singleDirective = implement
+            ? "Implement this selected solution directly in the repository. Verify all referenced files against the current workspace, make the required code edits, and run the relevant build or tests to verify your changes. Do not stop at re-explaining the plan."
+            : "Build directly on this analysis. Verify any file references against the current workspace before editing, and proceed with the next concrete step (or ask if a decision is needed).";
         var single = $"""
-            Continue this session using the {sideName} ({chosenLabel}) answer from our side-by-side comparison.
+            {(implement ? $"Implement the winning {sideName} ({chosenLabel}) solution from our side-by-side comparison." : $"Continue this session using the {sideName} ({chosenLabel}) answer from our side-by-side comparison.")}
 
             Original prompt:
             {promptText}
@@ -176,14 +247,15 @@ public sealed record SideBySideComparisonRecord(
             Selected answer ({sideName} — {chosenLabel}):
             {BoundAnswer(chosen.Text)}
 
-            Build directly on this analysis. Verify any file references against the current workspace before editing, and proceed with the next concrete step (or ask if a decision is needed).
+            {singleDirective}
             """;
         return new SideBySideContinuationPlan(
             choice,
             single,
             TargetLaneName: string.IsNullOrWhiteSpace(chosen.LaneName) ? null : chosen.LaneName.Trim(),
             TargetModelOverride: ResolveModelOverride(chosen),
-            SummaryLabel: $"Continue with {sideName} ({chosenLabel})");
+            SummaryLabel: implement ? $"Implement {sideName} ({chosenLabel})" : $"Continue with {sideName} ({chosenLabel})",
+            Action: action);
     }
 
     private static string DisplayRoute(SideBySidePaneSnapshot pane)
@@ -213,34 +285,40 @@ public sealed record SideBySideComparisonRecord(
 
     public string ToMarkdownReport()
     {
+        var hidden = LabelsHidden;
         var sb = new StringBuilder();
         sb.AppendLine("# Talavine Code — Side-by-Side Comparison");
         sb.AppendLine();
-        sb.AppendLine($"- **Mode:** `{ModeLabel}`");
+        sb.AppendLine($"- **Mode:** `{(hidden ? "Blind comparison (labels hidden)" : ModeLabel)}`");
         sb.AppendLine($"- **Started (UTC):** `{StartedUtc:yyyy-MM-dd HH:mm:ss}Z`");
+        if (MarkdownFile is not null) sb.AppendLine($"- **Markdown file:** {MarkdownFile}");
         sb.AppendLine($"- **Prompt:** {Prompt.Replace("\r\n", "\n").Replace("\n", " ")}");
         sb.AppendLine();
         sb.AppendLine("| Side | Route | Context Engine | Status | Elapsed | Tools | Reported Tokens | Context Sources | Words |");
         sb.AppendLine("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |");
-        sb.AppendLine(FormatSummaryRow("Left", Left));
-        sb.AppendLine(FormatSummaryRow("Right", Right));
+        sb.AppendLine(FormatSummaryRow(hidden ? "Option A" : "Left", Left, hidden));
+        sb.AppendLine(FormatSummaryRow(hidden ? "Option B" : "Right", Right, hidden));
+        if (Mode == SideBySideComparisonMode.MarkdownCrystal)
+            sb.AppendLine($"\nReported input tokens (A / B): {ReportedInput(Left)} / {ReportedInput(Right)}");
         sb.AppendLine();
-        sb.AppendLine($"## Left — {Left.Label}");
+        sb.AppendLine(hidden ? "## Option A" : $"## Left — {Left.Label}");
         sb.AppendLine();
         sb.AppendLine(string.IsNullOrWhiteSpace(Left.Text) ? $"_{Left.ErrorMessage ?? Left.Status.ToString()}_" : Left.Text.Trim());
         sb.AppendLine();
-        sb.AppendLine($"## Right — {Right.Label}");
+        sb.AppendLine(hidden ? "## Option B" : $"## Right — {Right.Label}");
         sb.AppendLine();
         sb.AppendLine(string.IsNullOrWhiteSpace(Right.Text) ? $"_{Right.ErrorMessage ?? Right.Status.ToString()}_" : Right.Text.Trim());
         return sb.ToString();
     }
 
-    private static string FormatSummaryRow(string side, SideBySidePaneSnapshot pane)
+    public static string ReportedInput(SideBySidePaneSnapshot pane) => pane.InputTokens > 0 ? pane.InputTokens.ToString("N0") : "Unavailable";
+
+    private static string FormatSummaryRow(string side, SideBySidePaneSnapshot pane, bool hidden)
     {
-        var ce = pane.ContextEngineEnabled switch { true => "ON", false => "OFF", null => "Default" };
+        var ce = hidden ? "Hidden" : pane.ContextEngineEnabled switch { true => "ON", false => "OFF", null => "Default" };
         var tok = pane.TotalTokens > 0 ? pane.TotalTokens.ToString("N0", CultureInfo.InvariantCulture) : "Unavailable";
-        var route = (pane.ModelDisplay ?? pane.LaneName ?? pane.Label).Replace("|", "\\|").ReplaceLineEndings(" ");
-        var sources = pane.ContextSourceCount?.ToString(CultureInfo.InvariantCulture) ?? "Unavailable";
+        var route = hidden ? "Hidden" : (pane.ModelDisplay ?? pane.LaneName ?? pane.Label).Replace("|", "\\|").ReplaceLineEndings(" ");
+        var sources = hidden ? "Hidden" : pane.ContextSourceCount?.ToString(CultureInfo.InvariantCulture) ?? "Unavailable";
         return $"| {side} | {route} | {ce} | {pane.Status} | {pane.Elapsed.TotalSeconds:0.0}s | {pane.CompletedToolCalls} | {tok} | {sources} | {pane.WordCount.ToString("N0", CultureInfo.InvariantCulture)} |";
     }
 }
@@ -254,6 +332,7 @@ public sealed record SideBySideComparisonRecord(
 /// </summary>
 public static class SideBySideComparisonParser
 {
+    public const string CrystalCommandName = "crystal-test";
     public const string ContextEngineCommandName = "context-engine-test";
 
     private static readonly Regex NaturalContextEnginePattern = new(
@@ -339,9 +418,39 @@ public static class SideBySideComparisonParser
         var arg = (arguments ?? string.Empty).Trim();
         if (arg.Length == 0) return false;
 
+        var blind = false;
+        if (arg.StartsWith("--blind ", StringComparison.OrdinalIgnoreCase))
+        {
+            blind = true;
+            arg = arg["--blind ".Length..].Trim();
+            if (arg.Length == 0) return false;
+        }
+
+        var crystalAlias = string.Equals(command, "versus", StringComparison.OrdinalIgnoreCase)
+            && arg.StartsWith("crystal:", StringComparison.OrdinalIgnoreCase);
+        if (crystalAlias || string.Equals(command, CrystalCommandName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (crystalAlias) arg = arg["crystal:".Length..].Trim();
+            var separator = arg.IndexOf(':');
+            if (separator <= 0 || string.IsNullOrWhiteSpace(arg[(separator + 1)..])
+                || !IsMarkdownFile(arg[..separator].Trim()))
+            {
+                error = "Use /crystal-test docs/guide.md: your question";
+                return true;
+            }
+            var selected = CreateContextEngineAbRequest(arg, lanes, currentLane, currentModel).Left;
+            if (!lanes.Any(lane => !lane.IsNative && lane.Name == selected.LaneName))
+            {
+                error = "Choose an API or tool-loop model for a crystal test.";
+                return true;
+            }
+            request = CreateCrystalRequest(arg[..separator].Trim(), arg[(separator + 1)..].Trim(), selected.LaneName, selected.ModelOverride, blind);
+            return true;
+        }
+
         if (string.Equals(command, ContextEngineCommandName, StringComparison.OrdinalIgnoreCase))
         {
-            request = CreateContextEngineAbRequest(arg, lanes, currentLane, currentModel);
+            request = CreateContextEngineAbRequest(arg, lanes, currentLane, currentModel) with { BlindMode = blind };
             return true;
         }
 
@@ -358,7 +467,7 @@ public static class SideBySideComparisonParser
                 error = $"Add a prompt after `/{ContextEngineCommandName}` to test Context Engine ON vs. OFF on the same model.";
                 return true;
             }
-            request = CreateContextEngineAbRequest(prompt, lanes, currentLane, currentModel);
+            request = CreateContextEngineAbRequest(prompt, lanes, currentLane, currentModel) with { BlindMode = blind };
             return true;
         }
 
@@ -369,14 +478,25 @@ public static class SideBySideComparisonParser
             return true;
         }
 
-        return TryBuildModelVersusRequest(
+        var ok = TryBuildModelVersusRequest(
             match.Groups["left"].Value.Trim(),
             match.Groups["right"].Value.Trim(),
             match.Groups["prompt"].Value.Trim(),
             lanes,
             out request,
             out error);
+        if (ok && request is not null && blind)
+            request = request with { BlindMode = true };
+        return ok;
     }
+
+    public static bool IsMarkdownFile(string path) =>
+        path.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".markdown", StringComparison.OrdinalIgnoreCase);
+
+    public static SideBySideComparisonRequest CreateCrystalRequest(string file, string prompt, string? lane, string? model, bool blind) =>
+        new(SideBySideComparisonMode.MarkdownCrystal, prompt,
+            new("Crystal", lane, model, false, UseCrystal: true),
+            new("Full Markdown", lane, model, false), blind, file);
 
     public static SideBySideComparisonRequest CreateContextEngineAbRequest(
         string prompt,
@@ -546,25 +666,53 @@ public sealed class SideBySideComparisonSession : IDisposable
     private readonly object _gate = new();
     private readonly MutablePane _left;
     private readonly MutablePane _right;
+    private readonly CancellationTokenSource _preparationCts = new();
     private readonly CancellationTokenSource _leftCts = new();
     private readonly CancellationTokenSource _rightCts = new();
     private long _lastNotifyTicks;
     private int _disposed;
+    private bool _labelsRevealed;
     private Task? _completion;
 
-    public SideBySideComparisonSession(SideBySideComparisonRequest request)
+    public SideBySideComparisonSession(SideBySideComparisonRequest request, bool? swapBlindSides = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         Id = Guid.NewGuid().ToString("N")[..12];
-        Request = request;
+        var shouldSwap = request.BlindMode && (swapBlindSides ?? (RandomNumberGenerator.GetInt32(2) == 1));
+        Request = shouldSwap
+            ? request with { Left = request.Right, Right = request.Left }
+            : request;
         StartedUtc = DateTimeOffset.UtcNow;
-        _left = new MutablePane(request.Left);
-        _right = new MutablePane(request.Right);
+        _labelsRevealed = !Request.BlindMode;
+        _left = new MutablePane(Request.Left);
+        _right = new MutablePane(Request.Right);
     }
 
     public string Id { get; }
     public SideBySideComparisonRequest Request { get; }
     public DateTimeOffset StartedUtc { get; }
+    public bool BlindMode => Request.BlindMode;
+
+    public bool LabelsRevealed
+    {
+        get { lock (_gate) return _labelsRevealed; }
+    }
+
+    public bool LabelsHidden => BlindMode && !LabelsRevealed;
+
+    public void RevealLabels()
+    {
+        var changed = false;
+        lock (_gate)
+        {
+            if (!_labelsRevealed)
+            {
+                _labelsRevealed = true;
+                changed = true;
+            }
+        }
+        if (changed) Notify(force: true);
+    }
 
     public event Action? Changed;
 
@@ -597,7 +745,8 @@ public sealed class SideBySideComparisonSession : IDisposable
         string? ownerSessionId = null,
         bool suppressSavedChats = false,
         Func<CodingTurnRequest, CancellationToken, Task<CodingTurnRequest>>? bindTurn = null,
-        Func<string, Task>? releasePane = null)
+        Func<string, Task>? releasePane = null,
+        MarkdownCrystalBenchmark? crystalBenchmark = null)
     {
         ArgumentNullException.ThrowIfNull(orchestrator);
         ArgumentNullException.ThrowIfNull(workspace);
@@ -607,9 +756,15 @@ public sealed class SideBySideComparisonSession : IDisposable
             if (_completion is not null || Volatile.Read(ref _disposed) != 0) return;
             var leftToken = _leftCts.Token;
             var rightToken = _rightCts.Token;
+            // A single immutable pair keeps concurrent and blind runs on the same source revision.
+            var evidence = Request.Mode == SideBySideComparisonMode.MarkdownCrystal
+                ? new Lazy<Task<CrystalComparisonEvidence>>(() =>
+                    (crystalBenchmark ?? throw new InvalidOperationException("Markdown crystals are unavailable."))
+                    .PrepareAsync(workspace.FullRoot, Request.MarkdownFile!, Request.Prompt, _preparationCts.Token))
+                : null;
             _completion = Task.WhenAll(
-                Task.Run(() => RunPaneAsync(_left, "L", orchestrator, workspace, permissions, localInferenceOnly, ownerSessionId, suppressSavedChats, bindTurn, releasePane, leftToken)),
-                Task.Run(() => RunPaneAsync(_right, "R", orchestrator, workspace, permissions, localInferenceOnly, ownerSessionId, suppressSavedChats, bindTurn, releasePane, rightToken)));
+                Task.Run(() => RunPaneAsync(_left, "L", orchestrator, workspace, permissions, localInferenceOnly, ownerSessionId, suppressSavedChats, bindTurn, releasePane, evidence, leftToken)),
+                Task.Run(() => RunPaneAsync(_right, "R", orchestrator, workspace, permissions, localInferenceOnly, ownerSessionId, suppressSavedChats, bindTurn, releasePane, evidence, rightToken)));
         }
     }
 
@@ -625,6 +780,7 @@ public sealed class SideBySideComparisonSession : IDisposable
 
     public void CancelAll()
     {
+        try { _preparationCts.Cancel(); } catch (ObjectDisposedException) { }
         CancelLeft();
         CancelRight();
     }
@@ -639,7 +795,9 @@ public sealed class SideBySideComparisonSession : IDisposable
             StartedUtc,
             DateTimeOffset.UtcNow,
             left,
-            right);
+            right,
+            BlindMode: Request.BlindMode,
+            LabelsRevealed: LabelsRevealed, MarkdownFile: Request.MarkdownFile);
     }
 
     public string ToMarkdownReport() => ToRecord().ToMarkdownReport();
@@ -655,6 +813,7 @@ public sealed class SideBySideComparisonSession : IDisposable
         bool suppressSavedChats,
         Func<CodingTurnRequest, CancellationToken, Task<CodingTurnRequest>>? bindTurn,
         Func<string, Task>? releasePane,
+        Lazy<Task<CrystalComparisonEvidence>>? evidence,
         CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -702,6 +861,22 @@ public sealed class SideBySideComparisonSession : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             if (bindTurn is not null) turnRequest = await bindTurn(turnRequest, ct).ConfigureAwait(false);
+            if (evidence is not null)
+            {
+                if (turnRequest.Workspace?.FullRoot != workspace.FullRoot)
+                    throw new InvalidOperationException("The task checkout changed. Reopen the comparison.");
+                var policy = turnRequest.Permissions ?? CodingPermissionPolicy.AutoNoRules;
+                foreach (var tool in new[] { "fs.read_file", Crystals.MarkdownCrystalTools.QueryMdToolId })
+                    if (policy.Decide(tool, SwarmCore.Agent.Catalog.ToolSideEffect.ReadOnly).Verdict != CodingPermissionVerdict.Run)
+                        throw new InvalidOperationException($"The task permission rules block {tool}.");
+                var pair = await evidence.Value.WaitAsync(ct).ConfigureAwait(false);
+                turnRequest = turnRequest with
+                {
+                    UserMessage = pair.Frame(Request.Prompt, pane.Spec.UseCrystal),
+                    HostToolsWithheld = true, ReadOnlyInspection = true, SuppressSavedChatContext = true,
+                    ContextEngineEnabledOverride = false, RequireSelectedRoute = true
+                };
+            }
             var replyCompleted = false;
             await foreach (var evt in orchestrator.RunAsync(turnRequest, ct).ConfigureAwait(false))
             {
@@ -744,6 +919,8 @@ public sealed class SideBySideComparisonSession : IDisposable
                             force = true;
                             break;
                         case TurnUsageReported usage:
+                            // Mixed measured and estimated deltas cannot establish measured savings.
+                            pane.HasEstimatedUsage |= evidence is not null && usage.Estimated;
                             if (usage.InputTokens > 0) pane.InputTokens += usage.InputTokens;
                             if (usage.OutputTokens > 0) pane.OutputTokens += usage.OutputTokens;
                             force = true;
@@ -844,6 +1021,7 @@ public sealed class SideBySideComparisonSession : IDisposable
         try { if (completion is not null) await completion.ConfigureAwait(false); }
         finally
         {
+            _preparationCts.Dispose();
             _leftCts.Dispose();
             _rightCts.Dispose();
         }
@@ -860,6 +1038,7 @@ public sealed class SideBySideComparisonSession : IDisposable
         public StringBuilder Text { get; } = new();
         public long InputTokens { get; set; }
         public long OutputTokens { get; set; }
+        public bool HasEstimatedUsage { get; set; }
         public int? ContextSourceCount { get; set; }
         public string? ErrorMessage { get; set; }
         public string? Notice { get; set; }
@@ -873,12 +1052,13 @@ public sealed class SideBySideComparisonSession : IDisposable
             Status,
             FinalElapsed ?? Stopwatch?.Elapsed ?? TimeSpan.Zero,
             Text.ToString(),
-            InputTokens,
-            OutputTokens,
+            HasEstimatedUsage ? 0 : InputTokens,
+            HasEstimatedUsage ? 0 : OutputTokens,
             ContextSourceCount,
             ErrorMessage,
             Notice,
             Tools.ToArray(),
-            ExecutedModelId);
+            ExecutedModelId,
+            Spec.UseCrystal);
     }
 }

@@ -20,7 +20,7 @@ public static class KnowledgeQueryPlanPolicy
             RequiredClaimSlots = input.RequiredClaimSlots.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct(StringComparer.Ordinal).Take(8).Select(s => s[..Math.Min(s.Length, 128)]).ToArray(),
             AccountIds = policy.AllowedSourceAccountIds?.Order().ToArray() ?? [],
             MaximumSources = Math.Clamp(policy.MaxSources, 1, 64),
-            MaximumTokens = Math.Clamp(policy.MaxTokens, 1, 12000),
+            MaximumTokens = Math.Clamp(policy.MaxTokens, 1, 28000),
             MaximumWireTokens = policy.MaxWireTokens,
             MaximumExpansionRounds = Math.Clamp(input.MaximumExpansionRounds, 0, 1)
         };

@@ -581,6 +581,8 @@ public static class SubscriptionCliDiscovery
                 }
                 if (!string.IsNullOrWhiteSpace(userProfile))
                 {
+                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".gemini", "bin", command))
+                        yield return candidate;
                     foreach (var candidate in WindowsCommandCandidates(userProfile, ".antigravity", "bin", command))
                         yield return candidate;
                     foreach (var candidate in WindowsCommandCandidates(userProfile, ".agy", "bin", command))
@@ -663,6 +665,7 @@ public static class SubscriptionCliDiscovery
         }
         if (command.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase))
         {
+            yield return Path.Combine(home, ".gemini", "bin", command);
             yield return Path.Combine(home, ".antigravity", "bin", command);
             yield return Path.Combine(home, ".agy", "bin", command);
         }
@@ -1636,6 +1639,26 @@ public sealed class SubscriptionCliSetupService : ISubscriptionCliSetupService
                 finally
                 {
                     ChildProcessReaper.Track(terminalProcess, $"{providerName} login launcher", _logger);
+                }
+            }
+            else if (OperatingSystem.IsWindows()
+                && SubscriptionCliLoginLauncher.RequiresInteractiveTerminal(providerName, supportsBrowserLogin))
+            {
+                var interactiveArguments = SubscriptionCliLoginLauncher
+                    .GetInteractiveLoginArguments(providerName, spec.LoginArgs);
+                var terminalStartInfo = SubscriptionCliLoginLauncher.CreateWindowsLoginStartInfo(
+                    path,
+                    interactiveArguments,
+                    _options.Value.PrivateCliDataRoot);
+                var terminalProcess = ChildProcessLauncher.Start(terminalStartInfo, allowVisibleWindow: true);
+                try
+                {
+                    await Task.Delay(100, ct); // allow the console window to initialize and launch the CLI
+                    return !terminalProcess.HasExited || terminalProcess.ExitCode == 0;
+                }
+                finally
+                {
+                    ChildProcessReaper.Track(terminalProcess, $"{providerName} login terminal", _logger);
                 }
             }
 

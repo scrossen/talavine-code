@@ -141,6 +141,9 @@
     "visionModelPatterns": ["claude-3", "claude-sonnet-4", "claude-opus-4", "claude-haiku-4"],
     "modelScoutCandidates": ["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"],
     "modelScoutSuggested": ["claude-sonnet-4-6"],
+    "defaultCacheReadMultiplier": 0.10,
+    "defaultCacheCreationMultiplier": 1.25,
+    "defaultLongCacheCreationMultiplier": 2.0,
     "qualificationPriority": 20
   }
 }

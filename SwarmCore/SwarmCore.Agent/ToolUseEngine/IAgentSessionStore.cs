@@ -32,7 +32,7 @@ public interface IAgentSessionStore
 /// Process-local transcript store. Safe for single-process use. Host
 /// applications that need durability can provide their own store.
 /// </summary>
-public sealed class InMemoryAgentSessionStore : IAgentSessionStore
+public sealed class InMemoryAgentSessionStore : IAgentSessionStore, SwarmCore.Agent.Runtime.IAgentTranscriptRewriter
 {
     private readonly ConcurrentDictionary<string, List<ChatMessage>> _byConversation = new();
 
@@ -57,5 +57,31 @@ public sealed class InMemoryAgentSessionStore : IAgentSessionStore
         var list = _byConversation.GetOrAdd(conversationId, _ => new List<ChatMessage>());
         lock (list) { list.AddRange(messages); }
         return Task.CompletedTask;
+    }
+
+    public Task<bool> ReplaceLastAssistantTextAsync(
+        string conversationId,
+        string matchText,
+        string replacementText,
+        CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(matchText)) return Task.FromResult(false);
+        if (!_byConversation.TryGetValue(conversationId, out var list)) return Task.FromResult(false);
+        lock (list)
+        {
+            for (var i = list.Count - 1; i >= 0; i--)
+            {
+                var msg = list[i];
+                if (msg.Role != ChatRole.Assistant) continue;
+                var text = string.Concat(msg.Parts.OfType<TextPart>().Select(p => p.Text));
+                if (!text.Contains(matchText, StringComparison.Ordinal)) continue;
+                var nonText = msg.Parts.Where(p => p is not TextPart).ToList();
+                nonText.Add(new TextPart(replacementText));
+                list[i] = new ChatMessage(ChatRole.Assistant, nonText);
+                return Task.FromResult(true);
+            }
+        }
+        return Task.FromResult(false);
     }
 }

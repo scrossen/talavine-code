@@ -1,6 +1,7 @@
 @using SwarmCore.Abstractions.LlmRouting
+@using SwarmCore.Chat
 @using SwarmCore.LlmRouting.Providers
-<ChatModelControl @ref="_control" Model="@BaseModel" ProviderLabel="@(Lane?.SelectionLabel ?? "Provider")" Effort="@Effort" Efforts="Efforts" EffortChanged="ChangedAsync" Disabled="Disabled" AssistanceSummary="@AssistanceSummary" AssistanceControls="AssistanceControls" FavoriteControls="FavoriteControls" OnOpening="OnOpening">
+<ChatModelControl @ref="_control" Model="@BaseModel" ProviderLabel="@(Lane?.SelectionLabel ?? "Provider")" RouteCategory="@RouteCategory" Effort="@Effort" Efforts="Efforts" EffortChanged="ChangedAsync" Disabled="Disabled" AssistanceSummary="@AssistanceSummary" AssistanceControls="AssistanceControls" FavoriteControls="FavoriteControls" FooterControls="FooterControls" OnOpening="OnOpening">
     @ChildContent
 </ChatModelControl>
 @code {
@@ -14,11 +15,16 @@
     [Parameter] public string? AssistanceSummary { get; set; }
     [Parameter] public RenderFragment? AssistanceControls { get; set; }
     [Parameter] public RenderFragment? FavoriteControls { get; set; }
+    [Parameter] public RenderFragment? FooterControls { get; set; }
     [Parameter] public EventCallback OnOpening { get; set; }
     [Parameter] public RenderFragment? ChildContent { get; set; }
     [Parameter] public IReadOnlyDictionary<string, IReadOnlyList<string>>? CatalogEfforts { get; set; }
     private string BaseModel => ModelReasoningSelection.Split(Model).Model;
     private string? Effort => ModelReasoningSelection.Split(Model).Effort;
+    private string RouteCategory => Lane is null ? "auto"
+        : Lane.ModelLocation == CodingModelLocation.ThisDevice || Lane.LocalInferenceRoute is not null || ChatModelPickerModel.IsLocalProvider(Lane.Provider) ? "local"
+        : ChatModelPickerModel.IsSubscriptionProvider(Lane.Provider) ? "subscription"
+        : "cloud";
     private string Provider
     {
         get

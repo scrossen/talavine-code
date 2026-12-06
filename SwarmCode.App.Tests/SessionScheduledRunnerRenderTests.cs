@@ -71,14 +71,14 @@ public sealed class SessionScheduledRunnerRenderTests
         await page.InvokeAsync(async () =>
         {
             var frames = Expand(RenderProduction(page.Instance)).ToArray();
-            var picker = Array.FindIndex(frames, f => f.FrameType == RenderTreeFrameType.Component && f.ComponentType.Name == "ModelPicker");
+            var picker = Array.FindIndex(frames, f => f.FrameType == RenderTreeFrameType.Component && f.ComponentType.Name == "ChatModelPickerSurface");
             var changed = Assert.IsType<EventCallback<string>>(Assert.Single(frames.Skip(picker + 1).Take(frames[picker].ComponentSubtreeLength - 1),
-                f => f.FrameType == RenderTreeFrameType.Attribute && f.AttributeName == "ValueChanged").AttributeValue);
+                f => f.FrameType == RenderTreeFrameType.Attribute && f.AttributeName == "OnSelect").AttributeValue);
             var task = (await fixture.State.Sessions.GetAsync(fixture.Session.Id))!;
             await fixture.State.Sessions.SetStartingChoiceAsync(task.Id,task.StartingPreferenceRevision,"native","editor-choice");
             var refresh = typeof(Session).GetMethod("RefreshSessionRecordAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             await (Task<bool>)refresh.Invoke(page.Instance,[task.Id])!;
-            await changed.InvokeAsync("older-desktop-choice");
+            await changed.InvokeAsync("native|older-desktop-choice");
             Assert.Equal("editor-choice",(await fixture.State.Sessions.GetAsync(task.Id))!.Selection!.Model);
         });
     }
@@ -104,12 +104,12 @@ public sealed class SessionScheduledRunnerRenderTests
             {
                 var frames = Expand(RenderProduction(page.Instance)).ToArray();
                 var modelPicker = Array.FindIndex(frames, frame => frame.FrameType == RenderTreeFrameType.Component
-                    && frame.ComponentType.Name == "ModelPicker");
+                    && frame.ComponentType.Name == "ChatModelPickerSurface");
                 Assert.True(modelPicker >= 0, "The toolbar must render the model picker.");
                 var modelChanged = Assert.IsType<EventCallback<string>>(Assert.Single(
                     frames.Skip(modelPicker + 1).Take(frames[modelPicker].ComponentSubtreeLength - 1),
-                    frame => frame.FrameType == RenderTreeFrameType.Attribute && frame.AttributeName == "ValueChanged").AttributeValue);
-                await modelChanged.InvokeAsync("alternate-model");
+                    frame => frame.FrameType == RenderTreeFrameType.Attribute && frame.AttributeName == "OnSelect").AttributeValue);
+                await modelChanged.InvokeAsync("native|alternate-model");
                 Assert.Empty(runner.RouteSwitches);
 
                 var picker = Expand(RenderProduction(page.Instance)).ToArray();

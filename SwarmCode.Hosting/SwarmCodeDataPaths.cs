@@ -97,6 +97,9 @@ public sealed class SwarmCodeDataPaths
     /// <summary>Private immutable harness evidence; importing a report never activates its recommendation.</summary>
     public string HarnessExperimentsDirectory => Path.Combine(RootDirectory, "harness-experiments");
 
+    /// <summary>Privacy-safe side-by-side winner receipts (routes, Context Engine state, metrics; never prompts or code).</summary>
+    public string ComparisonWinsPath => Path.Combine(RootDirectory, "comparison-wins.jsonl");
+
     public string LogsDirectory => Path.Combine(RootDirectory, "logs");
 
     public string LogPath => Path.Combine(LogsDirectory, "swarmcode.log");

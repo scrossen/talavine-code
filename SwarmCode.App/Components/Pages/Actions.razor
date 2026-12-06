@@ -3,6 +3,7 @@
 @inject AppState State
 @inject NavigationManager Nav
 @using SwarmCore.Coding.Actions
+@using SwarmCore.Coding.Crystals
 
 <PageTitle>Actions - @DesktopHost.ApplicationTitle</PageTitle>
 
@@ -10,7 +11,7 @@
     <header class="sc-topbar">
         <div>
             <h1 class="sc-topbar__title">Actions</h1>
-            <p class="sc-topbar__copy">Reusable commands and C# scripts that run deterministically at 0 tokens. Build, edit, or pin them in plain English.</p>
+            <p class="sc-topbar__copy">Reusable commands, portable Agent Crystals (<code>crystal/0.1</code>), and C# scripts that run deterministically at 0 tokens. Build, edit, import, or pin them in plain English.</p>
         </div>
     </header>
 
@@ -20,21 +21,51 @@
     }
 
     <section class="sc-card sc-actions-prompt">
-        <div class="sc-card__title">Build or change an action in plain English</div>
+        <div class="sc-actions-prompt__head">
+            <div class="sc-card__title">Build or change an action in plain English</div>
+            <div class="sc-actions-scope" role="group" aria-label="Target action scope">
+                @if (HasOpenProject)
+                {
+                    <button type="button"
+                            class="sc-btn sc-btn--sm @(ResolvedFormScope == CodingActionScope.Project ? "sc-btn--active" : "")"
+                            aria-pressed="@(ResolvedFormScope == CodingActionScope.Project ? "true" : "false")"
+                            disabled="@(_editingAction is not null)"
+                            @onclick="() => SelectFormScope(CodingActionScope.Project)">
+                        This project · @ActiveProjectName
+                    </button>
+                }
+                <button type="button"
+                        class="sc-btn sc-btn--sm @(ResolvedFormScope == CodingActionScope.Global ? "sc-btn--active" : "")"
+                        aria-pressed="@(ResolvedFormScope == CodingActionScope.Global ? "true" : "false")"
+                        disabled="@(_editingAction is not null)"
+                        @onclick="() => SelectFormScope(CodingActionScope.Global)">
+                    Global
+                </button>
+            </div>
+        </div>
+        @if (_editingAction is { } editing)
+        {
+            <div class="sc-actions-editing">
+                <span class="sc-chip sc-chip--accent">Editing @editing.Scope.ToString().ToLowerInvariant() action: @editing.Name (/@editing.Id)</span>
+                <button type="button" class="sc-btn sc-btn--sm" @onclick="CancelEditing">Cancel edit</button>
+            </div>
+        }
         <div class="sc-row">
             <input class="sc-input sc-grow"
-                   placeholder="e.g. Create a global action that merges my branch into master, commits, pushes, and adds a button at the end of results"
+                   placeholder="@PromptPlaceholder"
                    @bind="_prompt"
                    @bind:event="oninput"
                    @onkeydown="OnPromptKeyDownAsync" />
-            <button type="button" class="sc-btn sc-btn--primary" disabled="@(string.IsNullOrWhiteSpace(_prompt) || _busy)" @onclick="SendToAiAsync">
-                @(_busy ? "Building…" : "Build action")
+            <button type="button" class="sc-btn sc-btn--primary" title="Create or update the reusable action in one fast step"
+                    disabled="@(string.IsNullOrWhiteSpace(_prompt) || _busy)" @onclick="SendToAiAsync">
+                @(_busy ? "Building…" : (_editingAction is not null ? "Update action" : "Build action"))
             </button>
-            <button type="button" class="sc-btn" title="Open a full coding session if the action needs to inspect files in this repository first"
+            <button type="button" class="sc-btn" title="Open a coding chat that inspects this repository first and saves the reusable action"
                     disabled="@(string.IsNullOrWhiteSpace(_prompt) || _busy)" @onclick="OpenPromptInChatAsync">
-                Open in chat
+                Build in chat
             </button>
         </div>
+        <p class="sc-muted sc-actions-prompt__hint">@PromptScopeHint</p>
         @if (_authoringResult is { } authored)
         {
             <div class="sc-notice @(authored.Success ? "" : "sc-notice--error")" role="status">
@@ -46,11 +77,391 @@
             </div>
         }
         <div class="sc-actions-examples">
-            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Create a global C# action called Merge & Push that merges my current branch into master, writes a short commit message if there are uncommitted changes, pushes, and adds a button at the end of results when there are changes.")'>+ Merge, commit &amp; push</button>
-            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Create a project action called Build & Run App that builds this project and launches it in the background so I can test it, and pin it to the left sidebar.")'>+ Build &amp; run app</button>
-            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Pin Build / Run / Test to my left sidebar.")'>Pin Build / Run / Test</button>
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Merge my current branch into master, write a short commit message if there are uncommitted changes, push, and add a button at the end of results when there are changes.", CodingActionScope.Global)'>+ Merge, commit &amp; push</button>
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Build this project and launch it in the background so I can test it, and pin it to the left sidebar.", CodingActionScope.Project)'>+ Build &amp; run app</button>
+            <button type="button" class="sc-chip sc-chip--btn" @onclick='() => UsePrompt("Pin Build / Run / Test to my left sidebar.", null)'>Pin Build / Run / Test</button>
+            <button type="button" class="sc-chip sc-chip--btn" data-actions-import-toggle @onclick="ToggleImportCrystalPanel">
+                @(_showImportCrystal ? "Hide import" : "Import .crystal.json")
+            </button>
         </div>
+
+        @if (_showImportCrystal)
+        {
+            <div class="sc-action-import" data-actions-import-panel>
+                <p class="sc-muted sc-note">Paste a portable <code>crystal/0.1</code> JSON document. It is checked against the schema and Zero-Secret rules before saving.</p>
+                <textarea class="sc-input sc-grow"
+                          rows="6"
+                          data-actions-import-json
+                          placeholder='{"specVersion":"crystal/0.1","slug":"...","name":"...","description":"...","mode":"verified_completion","steps":[...]}'
+                          @bind="_importCrystalJson"
+                          @bind:event="oninput"></textarea>
+                <div class="sc-row">
+                    <select class="sc-select" data-actions-import-scope @bind="_importCrystalScope">
+                        @if (!string.IsNullOrWhiteSpace(State.RepositoryRoot))
+                        {
+                            <option value="project">This project (.swarmcode/actions/)</option>
+                        }
+                        <option value="global">Global (all repositories)</option>
+                    </select>
+                    <button type="button"
+                            class="sc-btn sc-btn--primary"
+                            data-actions-import-submit
+                            disabled="@(string.IsNullOrWhiteSpace(_importCrystalJson) || _importingCrystal)"
+                            @onclick="ImportCrystalAsync">
+                        @(_importingCrystal ? "Importing…" : "Import Crystal")
+                    </button>
+                </div>
+                @if (!string.IsNullOrWhiteSpace(_importMessage))
+                {
+                    <div class="sc-notice" role="status">@_importMessage</div>
+                }
+            </div>
+        }
     </section>
+
+    <section class="sc-card sc-md-crystals" data-md-crystals-section>
+        <div class="sc-actions-prompt__head">
+            <div>
+                <div class="sc-card__title">Markdown Crystals</div>
+                <p class="sc-muted sc-note">Compile any workspace <code>.md</code> file into <code>.crystals/</code> for 0-token queries, link checks, and runbooks. Freshness is checked against the source <code>.md</code> on every run.</p>
+            </div>
+            <label class="sc-toggle">
+                <input type="checkbox"
+                       data-md-crystals-autocompile
+                       checked="@State.AutoCompileMarkdownCrystalsOnFirstUse"
+                       disabled="@_mdCrystalBusy"
+                       @onchange="ToggleAutoCompileMarkdownCrystalsAsync"
+                       aria-label="Auto-compile .md files on first use" />
+                <span class="sc-toggle__track"></span>
+                <span>Auto-compile <code>.md</code> files on first use</span>
+            </label>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(_mdCrystalError))
+        {
+            <div class="sc-notice sc-notice--error" role="status">@_mdCrystalError</div>
+        }
+
+        @if (string.IsNullOrWhiteSpace(State.RepositoryRoot))
+        {
+            <p class="sc-muted">Open a repository to compile, query, or verify workspace Markdown files.</p>
+        }
+        else
+        {
+            <div class="sc-row">
+                <input class="sc-input sc-grow"
+                       data-md-crystal-path
+                       placeholder="Relative path to .md file (e.g. MEMORY.md, docs/guide.md)"
+                       @bind="_mdCrystalPath"
+                       @bind:event="oninput"
+                       @onkeydown="OnMdCrystalPathKeyDownAsync" />
+                <button type="button"
+                        class="sc-btn sc-btn--primary"
+                        data-md-crystal-compile
+                        disabled="@(string.IsNullOrWhiteSpace(_mdCrystalPath) || _mdCrystalBusy)"
+                        @onclick="CompileMarkdownCrystalFromInputAsync">
+                    @(_mdCrystalBusy ? "Working…" : "Compile .md")
+                </button>
+                <button type="button"
+                        class="sc-btn"
+                        data-md-crystals-refresh
+                        title="Re-check compiled crystals against .md files on disk"
+                        disabled="@_mdCrystalBusy"
+                        @onclick="RefreshMarkdownCrystalsAsync">
+                    Refresh
+                </button>
+            </div>
+
+            @if (_discoveredMarkdownFiles.Count > 0)
+            {
+                <div class="sc-actions-examples" aria-label="Quick-compile Markdown files">
+                    @foreach (var mdFile in _discoveredMarkdownFiles.Take(6))
+                    {
+                        var filePath = mdFile;
+                        <button type="button"
+                                class="sc-chip sc-chip--btn"
+                                data-md-crystal-chip="@filePath"
+                                disabled="@_mdCrystalBusy"
+                                @onclick="() => CompileMarkdownCrystalAsync(filePath)">
+                            + @filePath
+                        </button>
+                    }
+                </div>
+            }
+
+            @if (_markdownCrystals.Count == 0)
+            {
+                <p class="sc-muted">No compiled Markdown Crystals in <code>.crystals/</code> yet. Pick a <code>.md</code> file above or run a query with auto-compile on.</p>
+            }
+            else
+            {
+                <div class="sc-list">
+                    @foreach (var crystal in _markdownCrystals)
+                    {
+                        var item = crystal;
+                        var isSteps = string.Equals(item.Kind, MarkdownCrystalKinds.Steps, StringComparison.OrdinalIgnoreCase);
+                        var freshnessStatus = item.Freshness?.Status ?? MarkdownCrystalFreshnessStatus.Fresh;
+                        var isStale = freshnessStatus == MarkdownCrystalFreshnessStatus.Stale;
+                        var isFresh = freshnessStatus == MarkdownCrystalFreshnessStatus.Fresh;
+                        var isInspected = _expandedMdCrystals.Contains(item.Name);
+                        var queryText = GetCrystalQuery(item.Name);
+
+                        <div class="sc-list__row sc-action-row" data-md-crystal-row="@item.Name" @key="item.Name">
+                            <div class="sc-grow">
+                                <div class="sc-action-row__head">
+                                    <strong>◆ @item.Name</strong>
+                                    <code class="sc-action-row__id">@item.SourceFile</code>
+                                    <span class="sc-chip">@(isSteps ? "Steps" : "Knowledge")</span>
+                                    <span class="sc-chip @FreshnessChipClass(freshnessStatus)" data-md-crystal-freshness="@item.Name">@FormatFreshnessLabel(item.Freshness)</span>
+                                    @if (isSteps && item.Confirm)
+                                    {
+                                        <span class="sc-chip">Confirm required</span>
+                                    }
+                                    @if (isSteps && !item.IsApproved)
+                                    {
+                                        <span class="sc-chip sc-chip--warn">Needs approval</span>
+                                    }
+                                </div>
+                                <div class="sc-muted sc-note">
+                                    @item.SectionCount sections · @item.TableCount tables · @item.LinkCount links@(isSteps ? $" · {item.StepCount} steps" : "")
+                                </div>
+                                @if (isSteps && isInspected && _inspectedCrystals.TryGetValue(item.Name, out var inspectedDoc))
+                                {
+                                    <div class="sc-action-row__details" data-md-crystal-steps-preview="@item.Name">
+                                        <div class="sc-muted sc-note">
+                                            Confirm: <strong>@(inspectedDoc.Confirm ? "Required before execution" : "Not required")</strong>
+                                            · Side effects: <strong>@(inspectedDoc.Writes ? "Writes local files" : "Read-only / check")</strong>
+                                        </div>
+                                        <ol class="sc-action-steps">
+                                            @foreach (var step in inspectedDoc.Steps)
+                                            {
+                                                <li>
+                                                    <strong>@step.SaveAs</strong>
+                                                    <span class="sc-chip">@step.Tool</span>
+                                                    <code>@FormatCrystalStepCommand(step)</code>
+                                                </li>
+                                            }
+                                        </ol>
+                                    </div>
+                                }
+                            </div>
+                            <div class="sc-row sc-action-row__controls">
+                                @if (!isSteps)
+                                {
+                                    <input class="sc-input sc-md-crystal__query"
+                                           data-md-crystal-query="@item.Name"
+                                           placeholder="Query topics or rules…"
+                                           value="@queryText"
+                                           @oninput="e => SetCrystalQuery(item.Name, e.Value?.ToString() ?? string.Empty)"
+                                           @onkeydown="e => OnCrystalQueryKeyDownAsync(e, item)" />
+                                    <button type="button"
+                                            class="sc-btn sc-btn--sm"
+                                            data-md-crystal-query-btn="@item.Name"
+                                            disabled="@_mdCrystalBusy"
+                                            @onclick="() => QueryMarkdownCrystalAsync(item)">
+                                        Query
+                                    </button>
+                                    <button type="button"
+                                            class="sc-btn sc-btn--sm"
+                                            data-md-crystal-verify-btn="@item.Name"
+                                            disabled="@_mdCrystalBusy"
+                                            @onclick="() => VerifyMarkdownCrystalLinksAsync(item)">
+                                        Verify links
+                                    </button>
+                                }
+                                else
+                                {
+                                    <button type="button"
+                                            class="sc-btn sc-btn--sm"
+                                            data-md-crystal-inspect-btn="@item.Name"
+                                            disabled="@_mdCrystalBusy"
+                                            @onclick="() => ToggleInspectMarkdownCrystalAsync(item)">
+                                        @(isInspected ? "Hide steps" : "Inspect steps")
+                                    </button>
+                                    @if (!item.IsApproved)
+                                    {
+                                        <button type="button"
+                                                class="sc-btn sc-btn--sm @(isFresh ? "sc-btn--primary" : "")"
+                                                data-md-crystal-approve-btn="@item.Name"
+                                                title="@(isFresh ? "Approve this exact content hash and run" : "Recompile before approving — source .md is stale or missing")"
+                                                disabled="@(_mdCrystalBusy || !isFresh)"
+                                                @onclick="() => ApproveAndRunMarkdownCrystalAsync(item)">
+                                            Approve &amp; run
+                                        </button>
+                                    }
+                                    else
+                                    {
+                                        <button type="button"
+                                                class="sc-btn sc-btn--sm"
+                                                data-md-crystal-run-btn="@item.Name"
+                                                title="@(isFresh ? "Run procedural crystal" : "Recompile before running — source .md is stale or missing")"
+                                                disabled="@(_mdCrystalBusy || !isFresh)"
+                                                @onclick="() => RunProceduralMarkdownCrystalAsync(item)">
+                                            Run
+                                        </button>
+                                    }
+                                }
+                                <button type="button"
+                                        class="sc-btn sc-btn--sm @(!isFresh ? "sc-btn--primary" : "")"
+                                        data-md-crystal-recompile-btn="@item.Name"
+                                        disabled="@_mdCrystalBusy"
+                                        @onclick="() => RecompileMarkdownCrystalAsync(item)">
+                                    Recompile
+                                </button>
+                                <button type="button"
+                                        class="sc-btn sc-btn--sm"
+                                        data-md-crystal-delete-btn="@item.Name"
+                                        disabled="@_mdCrystalBusy"
+                                        @onclick="() => DeleteMarkdownCrystalAsync(item)">
+                                    Delete
+                                </button>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+
+            @if (_mdCrystalResult is { } res)
+            {
+                <div class="sc-action-run @(res.Ok ? "sc-action-run--ok" : "sc-action-run--warn")" data-md-crystal-result role="status">
+                    <div class="sc-action-run__head">
+                        <div class="sc-action-run__title-group">
+                            <span class="sc-action-run__name">◆ @(res.Name ?? res.SourceFile ?? "Markdown Crystal")</span>
+                            <span class="sc-chip @(res.Ok ? "sc-chip--ok" : "sc-chip--warn")">@(res.Ok ? "OK" : res.Status.ToString())</span>
+                            <span class="sc-chip sc-chip--ok">@($"{res.LlmTokens} tokens")</span>
+                            <span class="sc-chip">@($"{res.ElapsedMs} ms")</span>
+                            @if (res.CompiledOnFirstUse)
+                            {
+                                <span class="sc-chip sc-chip--accent">Compiled on first use</span>
+                            }
+                            @if (res.RecompiledBecauseStale)
+                            {
+                                <span class="sc-chip sc-chip--accent">Recompiled (source .md changed)</span>
+                            }
+                        </div>
+                        <button type="button" class="sc-btn sc-btn--sm" @onclick="DismissMdCrystalResult">Dismiss</button>
+                    </div>
+                    @if (!string.IsNullOrWhiteSpace(res.Summary))
+                    {
+                        <div>@res.Summary</div>
+                    }
+                    @if (!res.Ok && !string.IsNullOrWhiteSpace(res.Error) && !string.Equals(res.Error, res.Summary, StringComparison.Ordinal))
+                    {
+                        <p class="sc-action-run__error">@res.Error</p>
+                    }
+                    @if (res.Status == MarkdownCrystalRunStatus.ConfirmationRequired
+                         && _pendingConfirmCrystal is { } pendingConfirm
+                         && string.Equals(pendingConfirm.Name, res.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        <div class="sc-row sc-md-crystal-result__block" data-md-crystal-confirm-prompt="@pendingConfirm.Name">
+                            <button type="button"
+                                    class="sc-btn sc-btn--sm sc-btn--primary"
+                                    data-md-crystal-confirm-btn="@pendingConfirm.Name"
+                                    disabled="@_mdCrystalBusy"
+                                    @onclick="() => ConfirmAndRunMarkdownCrystalAsync(pendingConfirm)">
+                                Confirm &amp; run
+                            </button>
+                            <button type="button"
+                                    class="sc-btn sc-btn--sm"
+                                    disabled="@_mdCrystalBusy"
+                                    @onclick="CancelPendingConfirmCrystal">
+                                Cancel
+                            </button>
+                        </div>
+                    }
+                    @if (res.MatchedTopics.Count > 0)
+                    {
+                        <div class="sc-md-crystal-result__block">
+                            <strong>Matched topics</strong>
+                            <ul class="sc-md-crystal-result__list">
+                                @foreach (var topic in res.MatchedTopics)
+                                {
+                                    <li>
+                                        @if (!string.IsNullOrWhiteSpace(topic.Area))
+                                        {
+                                            <strong>@topic.Area:</strong> @topic.Detail
+                                        }
+                                        else if (topic.Row is not null)
+                                        {
+                                            @string.Join(" · ", topic.Row.Select(kv => $"{kv.Key}: {kv.Value}"))
+                                        }
+                                    </li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                    @if (res.MatchedRules.Count > 0)
+                    {
+                        <div class="sc-md-crystal-result__block">
+                            <strong>Matched rules</strong>
+                            <ul class="sc-md-crystal-result__list">
+                                @foreach (var rule in res.MatchedRules)
+                                {
+                                    <li><strong>@rule.Section:</strong> @rule.Text</li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                    @if (res.RecommendedFiles.Count > 0)
+                    {
+                        <div class="sc-md-crystal-result__block">
+                            <strong>Recommended files</strong>
+                            <div class="sc-actions-examples">
+                                @foreach (var file in res.RecommendedFiles)
+                                {
+                                    <code class="sc-chip">@file</code>
+                                }
+                            </div>
+                        </div>
+                    }
+                    @if (res.MissingLinks.Count > 0)
+                    {
+                        <div class="sc-md-crystal-result__block">
+                            <strong>Missing links (@res.MissingLinks.Count)</strong>
+                            <ul class="sc-md-crystal-result__list">
+                                @foreach (var miss in res.MissingLinks)
+                                {
+                                    <li><code>@miss.Path</code> (@miss.Label · @miss.Section)@(!string.IsNullOrWhiteSpace(miss.Reason) ? $" — {miss.Reason}" : "")</li>
+                                }
+                            </ul>
+                        </div>
+                    }
+                    @if (res.StepOutputs.Count > 0)
+                    {
+                        <div class="sc-md-crystal-result__block">
+                            <strong>Step outputs</strong>
+                            @foreach (var step in res.StepOutputs)
+                            {
+                                <div class="sc-note"><strong>@step.SaveAs</strong> (<code>@step.Tool</code>@(step.ExitCode is { } ec ? $" · exit {ec}" : ""))</div>
+                                @if (!string.IsNullOrWhiteSpace(step.Output))
+                                {
+                                    <pre class="sc-action-run__output">@step.Output</pre>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(step.Error))
+                                {
+                                    <p class="sc-action-run__error">@step.Error</p>
+                                }
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        }
+    </section>
+
+    @if (!string.IsNullOrWhiteSpace(_exportedCrystalJson))
+    {
+        <section class="sc-card" data-actions-export-panel>
+            <div class="sc-card__head">
+                <div>
+                    <div class="sc-card__title">Portable Crystal JSON · @_exportedCrystalName</div>
+                    <p class="sc-muted sc-note">Zero-secret <code>crystal/0.1</code> definition. Save as <code>@(_exportedCrystalId).crystal.json</code> or share with teammates.</p>
+                </div>
+                <button type="button" class="sc-btn sc-btn--sm" @onclick="ClearExportPanel">Close</button>
+            </div>
+            <pre class="sc-action-run__output" data-actions-export-json>@_exportedCrystalJson</pre>
+        </section>
+    }
 
     @if (_activeRun is not null)
     {
@@ -65,13 +476,13 @@
 
     <div class="sc-actions-tabs" role="tablist" aria-label="Action scopes">
         <button type="button" role="tab" aria-selected="@(_tab == "all" ? "true" : "false")"
-                class="sc-btn @(_tab == "all" ? "sc-btn--primary" : "")" @onclick='() => _tab = "all"'>All (@_visibleActions.Count)</button>
+                class="sc-btn @(_tab == "all" ? "sc-btn--primary" : "")" @onclick='() => SelectTab("all")'>All (@_visibleActions.Count)</button>
         <button type="button" role="tab" aria-selected="@(_tab == "project" ? "true" : "false")"
-                class="sc-btn @(_tab == "project" ? "sc-btn--primary" : "")" @onclick='() => _tab = "project"'>
+                class="sc-btn @(_tab == "project" ? "sc-btn--primary" : "")" @onclick='() => SelectTab("project")'>
             This project (@_projectActions.Count)
         </button>
         <button type="button" role="tab" aria-selected="@(_tab == "global" ? "true" : "false")"
-                class="sc-btn @(_tab == "global" ? "sc-btn--primary" : "")" @onclick='() => _tab = "global"'>
+                class="sc-btn @(_tab == "global" ? "sc-btn--primary" : "")" @onclick='() => SelectTab("global")'>
             Global (@_globalActions.Count)
         </button>
     </div>
@@ -174,15 +585,73 @@
     private CodingActionRunProgress? _activeRun;
     private readonly HashSet<string> _expanded = new(StringComparer.OrdinalIgnoreCase);
     private string _tab = "all";
+    private CodingActionScope _targetScope = CodingActionScope.Project;
+    private CodingActionResolved? _editingAction;
     private string _prompt = "";
     private CodingActionAuthoringResult? _authoringResult;
     private string? _error;
     private bool _busy;
     private bool _disposed;
+    private bool _showImportCrystal;
+    private bool _importingCrystal;
+    private string _importCrystalJson = "";
+    private string _importCrystalScope = "project";
+    private string? _importMessage;
+    private string? _exportedCrystalId;
+    private string? _exportedCrystalName;
+    private string? _exportedCrystalJson;
+    private bool _refreshRunning;
+    private bool _refreshPending;
+
+    private IReadOnlyList<MarkdownCrystalSummary> _markdownCrystals = [];
+    private IReadOnlyList<string> _discoveredMarkdownFiles = [];
+    private readonly Dictionary<string, string> _crystalQueries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, MarkdownCrystalDocument> _inspectedCrystals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _expandedMdCrystals = new(StringComparer.OrdinalIgnoreCase);
+    private MarkdownCrystalSummary? _pendingConfirmCrystal;
+    private string _mdCrystalPath = "";
+    private bool _mdCrystalBusy;
+    private string? _mdCrystalError;
+    private MarkdownCrystalRunResult? _mdCrystalResult;
+
+    private bool HasOpenProject => State.HasProject && !string.IsNullOrWhiteSpace(State.RepositoryRoot);
+    private string? ActiveRepoRoot => HasOpenProject ? State.RepositoryRoot : null;
+    private string? ActiveProjectName => ActiveRepoRoot is null ? null : State.ProjectName(ActiveRepoRoot);
+    private CodingActionScope EffectiveSelectedScope =>
+        _targetScope == CodingActionScope.Project && !HasOpenProject ? CodingActionScope.Global : _targetScope;
+
+    private CodingActionPromptContext CurrentPromptContext => new(
+        _prompt,
+        PreferredScope: EffectiveSelectedScope,
+        RepositoryRoot: ActiveRepoRoot,
+        ProjectName: ActiveProjectName,
+        EditingAction: _editingAction);
+
+    private CodingActionScope ResolvedFormScope => CodingActionPromptBuilder.ResolveTargetScope(CurrentPromptContext);
+
+    private string PromptPlaceholder => _editingAction is { } editing
+        ? $"Describe how to change \"{editing.Name}\"…"
+        : ResolvedFormScope == CodingActionScope.Project && ActiveProjectName is not null
+            ? $"Describe what the {ActiveProjectName} project action should do (e.g. Build, sign, and copy the app to Applications)"
+            : "Describe what the global action should do (e.g. Merge my branch into master, commit, and push)";
+
+    private string PromptScopeHint
+    {
+        get
+        {
+            if (_editingAction is { } editing)
+                return $"Updates {editing.Scope.ToString().ToLowerInvariant()} action \"{editing.Name}\" (/{editing.Id}). \"Build in chat\" opens a session to inspect files and update the saved action.";
+            return ResolvedFormScope == CodingActionScope.Project && ActiveProjectName is not null
+                ? $"Saves a reusable project action for {ActiveProjectName} (.swarmcode/actions/). Use \"Build in chat\" when AI should inspect repo scripts first."
+                : "Saves a reusable global action available in every repository. Use \"Build in chat\" when AI should inspect files first.";
+        }
+    }
 
     protected override async Task OnInitializedAsync()
     {
+        _targetScope = HasOpenProject ? CodingActionScope.Project : CodingActionScope.Global;
         State.ActionsChanged += OnChanged;
+        State.MarkdownCrystalsChanged += OnChanged;
         State.ActionRunProgressChanged += OnRunProgress;
         State.Changed += OnChanged;
         await RefreshAsync();
@@ -191,41 +660,74 @@
     private void OnRunProgress(CodingActionRunProgress progress)
     {
         if (_disposed) return;
-        if (_activeRun is { } current && current.RunId == progress.RunId)
+        _ = InvokeAsync(() =>
         {
-            _activeRun = progress;
-            _ = InvokeAsync(StateHasChanged);
-        }
+            if (_disposed) return;
+            if (_activeRun is { } current && current.RunId == progress.RunId)
+            {
+                _activeRun = progress;
+                StateHasChanged();
+            }
+        });
     }
 
     private void OnChanged()
     {
         if (_disposed) return;
-        _ = InvokeAsync(async () =>
+        _ = InvokeAsync(DrainRefreshAsync);
+    }
+
+    private async Task DrainRefreshAsync()
+    {
+        if (_disposed) return;
+        if (_refreshRunning)
         {
-            await RefreshAsync();
-            if (_activeRun is { } current)
+            _refreshPending = true;
+            return;
+        }
+        _refreshRunning = true;
+        try
+        {
+            do
             {
-                var updated = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == current.RunId);
-                if (updated is not null) _activeRun = updated;
+                _refreshPending = false;
+                await RefreshAsync();
+                if (_disposed) return;
+                if (_activeRun is { } current)
+                {
+                    var updated = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == current.RunId);
+                    if (updated is not null) _activeRun = updated;
+                }
+                StateHasChanged();
             }
-            StateHasChanged();
-        });
+            while (_refreshPending && !_disposed);
+        }
+        finally
+        {
+            _refreshRunning = false;
+        }
     }
 
     private async Task RefreshAsync()
     {
         try
         {
-            _allActions = await Task.Run(() => State.ListActionsAsync());
+            var actionsTask = State.ListActionsAsync();
+            var crystalsTask = State.ListMarkdownCrystalsAsync();
+            var mdFilesTask = State.DiscoverMarkdownFilesAsync();
+            await Task.WhenAll(actionsTask, crystalsTask, mdFilesTask);
+            if (_disposed) return;
+            _allActions = actionsTask.Result;
             _visibleActions = _allActions.Where(a => !a.Hidden).ToArray();
             _projectActions = _allActions.Where(a => a.Scope == CodingActionScope.Project).ToArray();
             _globalActions = _allActions.Where(a => a.Scope == CodingActionScope.Global).ToArray();
             _recentRuns = State.ActionRunner.RecentRuns;
+            _markdownCrystals = crystalsTask.Result;
+            _discoveredMarkdownFiles = mdFilesTask.Result;
         }
         catch (Exception ex)
         {
-            _error = ex.Message;
+            if (!_disposed) _error = ex.Message;
         }
     }
 
@@ -241,7 +743,7 @@
             <div class="sc-action-row__head">
                 <strong>@action.Name</strong>
                 <code class="sc-action-row__id">/@action.Id</code>
-                <span class="sc-chip">@action.Kind</span>
+                <span class="sc-chip">@(action.Kind == CodingActionKind.Crystal ? "crystal/0.1" : action.Kind.ToString())</span>
                 @if (action.IsDefaultInstalled) { <span class="sc-chip">Default</span> }
                 @if (action.Hidden) { <span class="sc-chip">Hidden</span> }
                 @if (action.NeedsRepoApproval) { <span class="sc-chip">Needs approval</span> }
@@ -276,6 +778,10 @@
                             }
                         </ol>
                     }
+                    else if (action.Kind == CodingActionKind.Crystal && !string.IsNullOrWhiteSpace(action.Definition.CrystalJson))
+                    {
+                        <pre class="sc-action-run__output">@action.Definition.CrystalJson</pre>
+                    }
                     else if (action.Kind == CodingActionKind.BuiltIn)
                     {
                         <p class="sc-muted">Built-in handler: <code>@action.Definition.BuiltInHandler</code>. You can ask AI to pin, hide, or replace it with a custom script.</p>
@@ -303,6 +809,10 @@
                 @(pinnedAfterResult ? "On results" : "+ Results")
             </button>
             <button type="button" class="sc-btn sc-btn--sm" @onclick="() => ToggleExpand(key)">@(expanded ? "Hide" : "Inspect")</button>
+            @if (action.Kind is CodingActionKind.Crystal or CodingActionKind.Commands)
+            {
+                <button type="button" class="sc-btn sc-btn--sm" data-action-export="@action.Id" @onclick="() => ExportCrystalAsync(action)">Export Crystal</button>
+            }
             <button type="button" class="sc-btn sc-btn--sm" @onclick="() => EditWithAiAsync(action)">Edit with AI</button>
             @if (action.Hidden)
             {
@@ -329,7 +839,95 @@
         if (!_expanded.Add(key)) _expanded.Remove(key);
     }
 
-    private void UsePrompt(string text) => _prompt = text;
+    private void SelectTab(string tab)
+    {
+        _tab = tab;
+        if (_editingAction is not null) return;
+        if (tab == "project" && HasOpenProject) _targetScope = CodingActionScope.Project;
+        else if (tab == "global") _targetScope = CodingActionScope.Global;
+    }
+
+    private void SelectFormScope(CodingActionScope scope)
+    {
+        if (scope == CodingActionScope.Project && !HasOpenProject) return;
+        _targetScope = scope;
+    }
+
+    private void CancelEditing()
+    {
+        _editingAction = null;
+        _prompt = "";
+        _authoringResult = null;
+    }
+
+    private void UsePrompt(string text, CodingActionScope? scope = null)
+    {
+        _editingAction = null;
+        if (scope is { } s)
+            _targetScope = s == CodingActionScope.Project && !HasOpenProject ? CodingActionScope.Global : s;
+        _prompt = text;
+    }
+
+    private void ToggleImportCrystalPanel()
+    {
+        _showImportCrystal = !_showImportCrystal;
+        _importMessage = null;
+        if (string.IsNullOrWhiteSpace(State.RepositoryRoot))
+            _importCrystalScope = "global";
+    }
+
+    private async Task ImportCrystalAsync()
+    {
+        if (_importingCrystal || string.IsNullOrWhiteSpace(_importCrystalJson)) return;
+        _importingCrystal = true;
+        _error = null;
+        _importMessage = null;
+        try
+        {
+            var scope = string.Equals(_importCrystalScope, "project", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(State.RepositoryRoot)
+                ? CodingActionScope.Project
+                : CodingActionScope.Global;
+            var saved = await State.ImportCrystalActionAsync(_importCrystalJson, scope);
+            if (_disposed) return;
+            var approvalNote = saved.NeedsRepoApproval ? " Approve it before its first run." : "";
+            _importMessage = $"Imported '{saved.Name}' (/{saved.Id}) into {saved.Scope.ToString().ToLowerInvariant()} actions.{approvalNote}";
+            _importCrystalJson = "";
+            await RefreshAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _error = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _importingCrystal = false;
+        }
+    }
+
+    private async Task ExportCrystalAsync(CodingActionResolved action)
+    {
+        _error = null;
+        try
+        {
+            var json = await State.ExportCrystalActionAsync(action.Id, action.Scope);
+            if (_disposed) return;
+            _exportedCrystalId = action.Id;
+            _exportedCrystalName = action.Name;
+            _exportedCrystalJson = json;
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _error = ex.Message;
+        }
+    }
+
+    private void ClearExportPanel()
+    {
+        _exportedCrystalId = null;
+        _exportedCrystalName = null;
+        _exportedCrystalJson = null;
+    }
 
     private async Task OnPromptKeyDownAsync(KeyboardEventArgs e)
     {
@@ -347,13 +945,21 @@
         StateHasChanged();
         try
         {
-            var result = await State.AuthorActionAsync(text);
+            var context = CurrentPromptContext;
+            var authoringPrompt = CodingActionPromptBuilder.BuildAuthoringUserPrompt(context);
+            var scope = CodingActionPromptBuilder.ResolveTargetScope(context);
+            var result = await State.AuthorActionAsync(authoringPrompt, preferredScope: scope);
+            if (_disposed) return;
             _authoringResult = result;
-            if (result.Success) _prompt = "";
+            if (result.Success)
+            {
+                _prompt = "";
+                _editingAction = null;
+            }
             await RefreshAsync();
         }
-        catch (Exception ex) { _error = ex.Message; }
-        finally { _busy = false; }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
+        finally { if (!_disposed) _busy = false; }
     }
 
     private async Task OpenPromptInChatAsync()
@@ -362,14 +968,20 @@
         if (text.Length == 0 || _busy) return;
         _busy = true;
         _error = null;
-        try { await OpenSessionWithPromptAsync(text); }
-        catch (Exception ex) { _error = ex.Message; }
-        finally { _busy = false; }
+        try
+        {
+            var chatPrompt = CodingActionPromptBuilder.BuildChatHandoffPrompt(CurrentPromptContext);
+            await OpenSessionWithPromptAsync(chatPrompt);
+        }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
+        finally { if (!_disposed) _busy = false; }
     }
 
     private void EditWithAiAsync(CodingActionResolved action)
     {
-        _prompt = $"Update my {action.Scope.ToString().ToLowerInvariant()} action '{action.Name}' ({action.Id}) so that ";
+        _editingAction = action;
+        _targetScope = action.Scope;
+        _prompt = "";
         _authoringResult = null;
     }
 
@@ -380,28 +992,67 @@
     {
         State.QueueActionPrompt(prompt);
         var session = await State.NewSessionAsync();
+        if (_disposed) return;
         Nav.NavigateTo(AppNavigation.SessionUrl(session.Id));
     }
 
-    private async Task RunActionAsync(CodingActionResolved action, Dictionary<string, string>? args = null, bool bypassApproval = false)
+    private async Task RunActionAsync(CodingActionResolved action, Dictionary<string, string>? args = null, bool bypassApproval = false, bool confirmed = false)
     {
         _error = null;
-        var result = await State.RunActionAsync(action, arguments: args, bypassApproval: bypassApproval);
-        _activeRun = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == result.RunId);
+        try
+        {
+            var result = await State.RunActionAsync(action, arguments: args, bypassApproval: bypassApproval, confirmed: confirmed, isUserInitiated: true);
+            if (_disposed) return;
+            _activeRun = State.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == result.RunId);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _error = ex.Message;
+        }
     }
 
     private async Task ApproveAndRunAsync(CodingActionRunProgress run)
     {
-        if (string.IsNullOrEmpty(run.ApprovalSha256) || string.IsNullOrEmpty(run.RepositoryRoot)) return;
-        await State.ActionStore.ApproveProjectActionAsync(run.RepositoryRoot, run.ActionId, run.ApprovalSha256);
-        var action = await State.ActionStore.GetAsync(run.ActionId, run.Scope, run.RepositoryRoot);
-        if (action is not null) await RunActionAsync(action, bypassApproval: true);
+        _error = null;
+        try
+        {
+            var pendingArgs = run.PendingArguments is { Count: > 0 }
+                ? new Dictionary<string, string>(run.PendingArguments, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            if (run.NeedsConfirmation)
+            {
+                var confirmAction = await State.GetActionAsync(run.ActionId, run.Scope, run.RepositoryRoot);
+                if (!_disposed && confirmAction is not null)
+                    await RunActionAsync(confirmAction, args: pendingArgs, confirmed: true);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(run.ApprovalSha256) || string.IsNullOrEmpty(run.RepositoryRoot)) return;
+            await State.ApproveProjectActionAsync(run.RepositoryRoot, run.ActionId, run.ApprovalSha256);
+            var action = await State.GetActionAsync(run.ActionId, run.Scope, run.RepositoryRoot);
+            if (!_disposed && action is not null)
+                await RunActionAsync(action, args: pendingArgs, bypassApproval: true);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _error = ex.Message;
+        }
     }
 
     private async Task RunWithInputsAsync((CodingActionRunProgress Run, Dictionary<string, string> Arguments) submission)
     {
-        var action = await State.ActionStore.GetAsync(submission.Run.ActionId, submission.Run.Scope, submission.Run.RepositoryRoot);
-        if (action is not null) await RunActionAsync(action, submission.Arguments);
+        _error = null;
+        try
+        {
+            var action = await State.GetActionAsync(submission.Run.ActionId, submission.Run.Scope, submission.Run.RepositoryRoot);
+            if (!_disposed && action is not null)
+                await RunActionAsync(action, submission.Arguments);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _error = ex.Message;
+        }
     }
 
     private Task StopRunAsync(string runId) => State.ActionRunner.StopAsync(runId);
@@ -416,19 +1067,19 @@
                 next.RemoveAll(p => p.Surface == surface);
             else
                 next.Add(new CodingActionPlacement(surface, defaultCondition, next.Count));
-            await State.ActionStore.SetPlacementsAsync(
-                action.Id, action.Scope, State.RepositoryRoot, next,
+            await State.SetActionPlacementsAsync(
+                action.Id, action.Scope, next,
                 personalOverrideOnly: action.Scope == CodingActionScope.Project || action.IsDefaultInstalled,
                 hidden: false);
         }
-        catch (Exception ex) { _error = ex.Message; }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
     }
 
     private async Task DeleteActionAsync(CodingActionResolved action)
     {
         _error = null;
-        try { await State.ActionStore.DeleteAsync(action.Id, action.Scope, State.RepositoryRoot); }
-        catch (Exception ex) { _error = ex.Message; }
+        try { await State.DeleteActionAsync(action.Id, action.Scope); }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
     }
 
     private async Task RestoreActionAsync(CodingActionResolved action)
@@ -437,15 +1088,382 @@
         try
         {
             var defaults = action.IsDefaultInstalled ? CodingActionIds.CreateDefaultBuildRunTest().Placements : action.Definition.Placements;
-            await State.ActionStore.SetPlacementsAsync(action.Id, action.Scope, State.RepositoryRoot, defaults, personalOverrideOnly: true, hidden: false);
+            await State.SetActionPlacementsAsync(action.Id, action.Scope, defaults, personalOverrideOnly: true, hidden: false);
         }
-        catch (Exception ex) { _error = ex.Message; }
+        catch (Exception ex) { if (!_disposed) _error = ex.Message; }
     }
+
+    private async Task ToggleAutoCompileMarkdownCrystalsAsync(ChangeEventArgs e)
+    {
+        var enabled = e.Value is true || (e.Value is string s && bool.TryParse(s, out var parsed) && parsed);
+        _mdCrystalError = null;
+        try
+        {
+            await Task.Run(() => State.SetAutoCompileMarkdownCrystalsOnFirstUse(enabled));
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+    }
+
+    private async Task RefreshMarkdownCrystalsAsync()
+    {
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        try
+        {
+            var crystalsTask = State.ListMarkdownCrystalsAsync();
+            var mdFilesTask = State.DiscoverMarkdownFilesAsync();
+            await Task.WhenAll(crystalsTask, mdFilesTask);
+            if (_disposed) return;
+            _markdownCrystals = crystalsTask.Result;
+            _discoveredMarkdownFiles = mdFilesTask.Result;
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task OnMdCrystalPathKeyDownAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter" && !string.IsNullOrWhiteSpace(_mdCrystalPath) && !_mdCrystalBusy)
+            await CompileMarkdownCrystalFromInputAsync();
+    }
+
+    private Task CompileMarkdownCrystalFromInputAsync()
+        => CompileMarkdownCrystalAsync(_mdCrystalPath.Trim());
+
+    private async Task CompileMarkdownCrystalAsync(string markdownFile, string? explicitName = null)
+    {
+        if (string.IsNullOrWhiteSpace(markdownFile) || _mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        _mdCrystalPath = markdownFile;
+        try
+        {
+            var compiled = await State.CompileMarkdownCrystalAsync(markdownFile, explicitName);
+            if (_disposed) return;
+            _mdCrystalResult = new MarkdownCrystalRunResult
+            {
+                Ok = true,
+                Status = MarkdownCrystalRunStatus.Succeeded,
+                Name = compiled.Name,
+                SourceFile = compiled.Source.File,
+                Kind = compiled.Kind,
+                Summary = $"Compiled '{compiled.Source.File}' into {compiled.Kind} Crystal '{compiled.Name}' ({compiled.Data.Sections.Count} sections, {compiled.Data.Tables.Count} tables, {compiled.Data.Links.Count} links).",
+                ElapsedMs = 0,
+                LlmTokens = 0,
+                RecommendedFiles = compiled.Data.Links.Select(static l => l.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
+            };
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task RecompileMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        _inspectedCrystals.Remove(crystal.Name);
+        if (string.Equals(_pendingConfirmCrystal?.Name, crystal.Name, StringComparison.OrdinalIgnoreCase))
+            _pendingConfirmCrystal = null;
+        await CompileMarkdownCrystalAsync(crystal.SourceFile, crystal.Name);
+        if (!_disposed && _expandedMdCrystals.Contains(crystal.Name))
+        {
+            var reloaded = await State.GetMarkdownCrystalAsync(crystal.Name);
+            if (!_disposed && reloaded is not null)
+                _inspectedCrystals[crystal.Name] = reloaded;
+        }
+    }
+
+    private async Task ToggleInspectMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        if (!_expandedMdCrystals.Add(crystal.Name))
+        {
+            _expandedMdCrystals.Remove(crystal.Name);
+            return;
+        }
+        try
+        {
+            var doc = await State.GetMarkdownCrystalAsync(crystal.Name);
+            if (_disposed) return;
+            if (doc is not null)
+                _inspectedCrystals[crystal.Name] = doc;
+            else
+                _expandedMdCrystals.Remove(crystal.Name);
+        }
+        catch (Exception ex)
+        {
+            _expandedMdCrystals.Remove(crystal.Name);
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+    }
+
+    private static string FormatCrystalStepCommand(MarkdownCrystalStep step)
+    {
+        if (step.Tool.Equals("readFile", StringComparison.OrdinalIgnoreCase)
+            || step.Tool.Equals("listFiles", StringComparison.OrdinalIgnoreCase))
+        {
+            return step.Path ?? ".";
+        }
+        var exe = step.Tool.Equals("git", StringComparison.OrdinalIgnoreCase) ? "git" : (step.Command ?? string.Empty);
+        return step.Arguments is { Count: > 0 } ? $"{exe} {string.Join(' ', step.Arguments)}" : exe;
+    }
+
+    private void DismissMdCrystalResult()
+    {
+        _mdCrystalResult = null;
+        _pendingConfirmCrystal = null;
+    }
+
+    private void CancelPendingConfirmCrystal()
+    {
+        _pendingConfirmCrystal = null;
+        _mdCrystalResult = null;
+    }
+
+    private string GetCrystalQuery(string name)
+        => _crystalQueries.TryGetValue(name, out var q) ? q : string.Empty;
+
+    private void SetCrystalQuery(string name, string value)
+        => _crystalQueries[name] = value;
+
+    private async Task OnCrystalQueryKeyDownAsync(KeyboardEventArgs e, MarkdownCrystalSummary crystal)
+    {
+        if (e.Key == "Enter" && !_mdCrystalBusy)
+            await QueryMarkdownCrystalAsync(crystal);
+    }
+
+    private async Task QueryMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        var repo = State.RepositoryRoot;
+        if (string.IsNullOrWhiteSpace(repo) || _mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        try
+        {
+            var query = GetCrystalQuery(crystal.Name).Trim();
+            _mdCrystalResult = await State.RunMarkdownCrystalAsync(new MarkdownCrystalRunRequest
+            {
+                RepositoryRoot = repo,
+                Name = crystal.Name,
+                MarkdownFile = crystal.SourceFile,
+                Query = string.IsNullOrEmpty(query) ? null : query,
+                IsUserInitiated = true,
+            });
+            if (_disposed) return;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task VerifyMarkdownCrystalLinksAsync(MarkdownCrystalSummary crystal)
+    {
+        var repo = State.RepositoryRoot;
+        if (string.IsNullOrWhiteSpace(repo) || _mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        try
+        {
+            _mdCrystalResult = await State.RunMarkdownCrystalAsync(new MarkdownCrystalRunRequest
+            {
+                RepositoryRoot = repo,
+                Name = crystal.Name,
+                MarkdownFile = crystal.SourceFile,
+                VerifyLinks = true,
+                IsUserInitiated = true,
+            });
+            if (_disposed) return;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task ApproveAndRunMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        var repo = State.RepositoryRoot;
+        if (string.IsNullOrWhiteSpace(repo) || _mdCrystalBusy) return;
+        if (crystal.Freshness is { Status: not MarkdownCrystalFreshnessStatus.Fresh })
+        {
+            _mdCrystalError = $"Crystal '{crystal.Name}' is not fresh; recompile it before approving.";
+            return;
+        }
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        _pendingConfirmCrystal = null;
+        try
+        {
+            await State.ApproveMarkdownCrystalAsync(crystal.Name, crystal.ContentSha256);
+            if (_disposed) return;
+            _mdCrystalResult = await State.RunMarkdownCrystalAsync(new MarkdownCrystalRunRequest
+            {
+                RepositoryRoot = repo,
+                Name = crystal.Name,
+                MarkdownFile = crystal.SourceFile,
+                // Never auto-confirm confirm=true crystals on a single click; show the explicit Confirm & run step.
+                Confirmed = false,
+                IsUserInitiated = true,
+            });
+            if (_disposed) return;
+            if (_mdCrystalResult.Status == MarkdownCrystalRunStatus.ConfirmationRequired)
+                _pendingConfirmCrystal = crystal;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task RunProceduralMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        var repo = State.RepositoryRoot;
+        if (string.IsNullOrWhiteSpace(repo) || _mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        _pendingConfirmCrystal = null;
+        try
+        {
+            _mdCrystalResult = await State.RunMarkdownCrystalAsync(new MarkdownCrystalRunRequest
+            {
+                RepositoryRoot = repo,
+                Name = crystal.Name,
+                MarkdownFile = crystal.SourceFile,
+                Confirmed = false,
+                IsUserInitiated = true,
+            });
+            if (_disposed) return;
+            if (_mdCrystalResult.Status == MarkdownCrystalRunStatus.ConfirmationRequired)
+                _pendingConfirmCrystal = crystal;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task ConfirmAndRunMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        var repo = State.RepositoryRoot;
+        if (string.IsNullOrWhiteSpace(repo) || _mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        _pendingConfirmCrystal = null;
+        try
+        {
+            _mdCrystalResult = await State.RunMarkdownCrystalAsync(new MarkdownCrystalRunRequest
+            {
+                RepositoryRoot = repo,
+                Name = crystal.Name,
+                MarkdownFile = crystal.SourceFile,
+                Confirmed = true,
+                IsUserInitiated = true,
+            });
+            if (_disposed) return;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task DeleteMarkdownCrystalAsync(MarkdownCrystalSummary crystal)
+    {
+        if (_mdCrystalBusy) return;
+        _mdCrystalBusy = true;
+        _mdCrystalError = null;
+        try
+        {
+            await State.DeleteMarkdownCrystalAsync(crystal.Name);
+            if (_disposed) return;
+            _expandedMdCrystals.Remove(crystal.Name);
+            _inspectedCrystals.Remove(crystal.Name);
+            if (string.Equals(_pendingConfirmCrystal?.Name, crystal.Name, StringComparison.OrdinalIgnoreCase))
+                _pendingConfirmCrystal = null;
+            if (string.Equals(_mdCrystalResult?.Name, crystal.Name, StringComparison.OrdinalIgnoreCase))
+                _mdCrystalResult = null;
+            await RefreshMarkdownCrystalsListUnlockedAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) _mdCrystalError = ex.Message;
+        }
+        finally
+        {
+            if (!_disposed) _mdCrystalBusy = false;
+        }
+    }
+
+    private async Task RefreshMarkdownCrystalsListUnlockedAsync()
+    {
+        var crystalsTask = State.ListMarkdownCrystalsAsync();
+        var mdFilesTask = State.DiscoverMarkdownFilesAsync();
+        await Task.WhenAll(crystalsTask, mdFilesTask);
+        if (_disposed) return;
+        _markdownCrystals = crystalsTask.Result;
+        _discoveredMarkdownFiles = mdFilesTask.Result;
+    }
+
+    private static string FreshnessChipClass(MarkdownCrystalFreshnessStatus status) => status switch
+    {
+        MarkdownCrystalFreshnessStatus.Fresh => "sc-chip--ok",
+        MarkdownCrystalFreshnessStatus.Stale => "sc-chip--warn",
+        _ => "sc-chip--danger",
+    };
+
+    private static string FormatFreshnessLabel(MarkdownCrystalFreshness? freshness) => freshness?.Status switch
+    {
+        null or MarkdownCrystalFreshnessStatus.Fresh => "Fresh",
+        MarkdownCrystalFreshnessStatus.Stale => freshness.IsOlderThanSource ? "Stale — .md is newer" : "Stale — .md changed",
+        MarkdownCrystalFreshnessStatus.SourceMissing => "Source missing",
+        MarkdownCrystalFreshnessStatus.InvalidSource => "Invalid source",
+        _ => freshness.Status.ToString(),
+    };
 
     public void Dispose()
     {
         _disposed = true;
         State.ActionsChanged -= OnChanged;
+        State.MarkdownCrystalsChanged -= OnChanged;
         State.ActionRunProgressChanged -= OnRunProgress;
         State.Changed -= OnChanged;
     }

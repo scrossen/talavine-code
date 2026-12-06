@@ -5663,7 +5663,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
     /// to the model as a tool_result. Strings pass through; everything else
     /// is JSON-serialized; null becomes <c>"null"</c>.
     /// </summary>
-    private static string SerializeResult(object? value)
+    public static string SerializeResult(object? value)
     {
         return value switch
         {

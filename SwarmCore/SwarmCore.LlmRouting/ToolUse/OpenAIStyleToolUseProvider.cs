@@ -263,7 +263,11 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IInertTextTra
         CancellationToken ct)
     {
         int? affordableOutputTokens = null;
-        var retryBudget = new ToolUseHttpRetryBudget(LlmRouter.HasBoundedPhysicalTransport || request.RequireInertTextTransport ? 1 : _maxAttempts);
+        var retryPolicy = ToolUseHttpRetry.ResolvePolicy(request, (int)Math.Min(_maxAttempts, int.MaxValue));
+        var retryBudget = new ToolUseHttpRetryBudget(
+            LlmRouter.HasBoundedPhysicalTransport || request.RequireInertTextTransport
+                ? 1
+                : _maxAttempts);
         while (true)
         {
             var payloadJson = LlmRouter.PreparedBudgetPayload ?? BuildRequestPayload(request, model, stream, nameMap, affordableOutputTokens).ToJsonString();
@@ -276,7 +280,9 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IInertTextTra
                     return new HttpRequestMessage(HttpMethod.Post, _chatCompletionsUrl) { Content = new StringContent(payloadJson, Encoding.UTF8, "application/json") };
                 },
                 stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
-                _logger, _providerName, ct, retryBudget).ConfigureAwait(false);
+                _logger, _providerName, ct, retryBudget,
+                totalWaitBudget: retryPolicy.TotalWaitBudget,
+                maxRetryAfter: retryPolicy.MaxRetryAfter).ConfigureAwait(false);
             if (response.IsSuccessStatusCode) return (response, payloadJson);
 
             string body;

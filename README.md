@@ -227,13 +227,22 @@ The desktop solution is `TalavineCode.slnx`. Windows needs Visual Studio, MSBuil
 
 Mac disk images built by `SwarmCode.App/Installer/macOS/build-release.sh` are named `TalavineCode-macos-arm64-<version>.dmg`. Pass `VERSION=x.y.z`. Use the same number the Windows installer uses: `TalavineCode-Setup-x64-<version>.exe`.
 
-Windows installers are packaged outside this repository and attached to the GitHub releases above. This repository's CI builds and tests the CLI. It does not publish releases. The Mac feed currently live at `talavine.com` still expects the old `SwarmCode-macos-arm64-` filename, so the next Mac publish has to update that check together with the new name.
+Windows installers are packaged outside this repository and attached to the GitHub releases above. This repository's CI builds and tests the CLI. It does not publish releases.
 
 ## What else is in the box
 
 The product page has the longer tour and screenshots: [talavine.com/talavine-code](https://talavine.com/talavine-code). In short, the harness can also track live file activity during turns, keep personal and repository memory, store credentials in the OS keystore, drive a connected Chrome or a native app, fork a conversation, run persistent `/goal` jobs and scheduled work, and (in a Debug source build) queue developer fixes in separate git worktrees. The public Release installer does not turn that repair loop on.
 
-Related products ([SwarmSpan](https://talavine.com/swarmspan), [Talavine](https://talavine.com), [Talavine CRM](https://talavine.com/products/crm)) are separate installs. They are not in this repository. The optional peer bridge needs a paired SwarmSpan host. Talavine Code works without it.
+Related products ([SwarmSpan](https://talavine.com/swarmspan?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme), [Talavine](https://talavine.com/download?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme), [Talavine CRM](https://talavine.com/products/crm?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme)) are separate installs and are not in this repository. Talavine Code works 100% standalone without them.
+
+### Optional companion bridges
+
+When you want coding sessions to pull real project context or build across multiple computers without manual copy-paste, open **Settings → Connected Apps** inside Talavine Code:
+
+- **Local inbox, PDF specs & call notes ([Talavine Desktop](https://talavine.com/download?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme)):** Connect a running Talavine hub over local MCP in one click (`talavine` read-only scopes by default) so sessions can inspect Matter dossiers (`talavine://matter/...`) and email threads while keeping personal mail walled off.
+- **Mac + Windows LAN clipboard, file handoff & `/peers` builds ([SwarmSpan](https://talavine.com/swarmspan?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme)):** Pair your own Windows PCs and direct-download Macs ($29 one-time website license, Mac App Store edition separate; or bundled with Talavine Desktop in the $99/yr [Builder Pack](https://talavine.com/pricing?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme#builder-pack)) so Talavine Code's `/peers` view can dispatch Mac DMG and Windows x64/ARM64 builds directly over your LAN.
+- **Customer tickets & portable CRM add-ons ([Talavine CRM](https://talavine.com/products/crm?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme)):** Sign in to your CRM workspace over OAuth 2.1 MCP (`crm`) to inspect permitted support tickets (`crm:ticket:...`) or author portable JSON custom tables and actions with Extension SDK v1. Your CRM stays in its own hosted workspace, separate from your local Talavine Desktop profile.
+- **See how all four connect:** [talavine.com/products/together](https://talavine.com/products/together?utm_source=github&utm_medium=oss&utm_campaign=talavine_code_readme)
 
 The executable is still `swarmcode`. Configuration directories, `SWARMCODE_*` variables, and existing local data paths keep the old name so upgrades keep working. The product name is Talavine Code.
 

@@ -38,6 +38,18 @@ public static class NativeHostContext
         if (options.NativeLaneInjectorNames is not { Count: > 0 } names) return [];
         var injectors = services.GetServices<IContextInjector>().ToList();
         var budget = Math.Max(0, options.MaxNativeHostContextCharacters);
+        // When using the default character cap and the active native route's context window is known,
+        // allow dynamic headroom so large-window CLIs do not truncate high-relevance packs mid-XML.
+        if (options.ContextEngine.UseDynamicHeadroom
+            && options.MaxNativeHostContextCharacters == 10_000
+            && request.RouteContextWindowTokens is > 0)
+        {
+            var resolved = Context.CodingContextBudgetPolicy.Compute(
+                options.ContextEngine,
+                request.RouteContextWindowTokens,
+                request.EstimatedUsedContextTokens);
+            budget = Math.Max(budget, resolved.MaxWireTokens * 4 + 2_000);
+        }
         var blocks = new List<NativeHostContextBlock>();
         foreach (var name in names.Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase))
         {

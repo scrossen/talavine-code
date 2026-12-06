@@ -47,6 +47,18 @@
             </button>
         }
     </div>
+    @if (Activity.Busy && !string.IsNullOrWhiteSpace(Activity.Heartbeat))
+    {
+        <div class="sess-current__heartbeat" role="status" aria-live="polite" data-testid="session-heartbeat">
+            <span class="sess-current__heartbeat-dot" aria-hidden="true"></span>
+            <span class="sess-current__heartbeat-label">Heartbeat</span>
+            <span class="sess-current__heartbeat-text">@Activity.Heartbeat</span>
+            @if (Activity.HeartbeatAt is { } checkedAt)
+            {
+                <span class="sess-current__heartbeat-time">checked <time datetime="@checkedAt.ToString("O")">@checkedAt.ToLocalTime().ToString("t")</time></span>
+            }
+        </div>
+    }
     @if (Activity.Reason is { } reason) { <p class="sess-current__reason">@reason</p> }
     @if (Activity.NeedsInspection)
     {
@@ -189,7 +201,7 @@
 
     private bool HasPlan => Plan is { Total: > 0 };
     private bool HasFiles => LiveFiles is { Count: > 0 };
-    private bool HasLiveProgress => HasPlan || HasFiles || CompletedTools > 0 || !string.IsNullOrWhiteSpace(ModelName) || ReportedCostUsd is not null;
+    private bool HasLiveProgress => HasPlan || HasFiles || CompletedTools > 0 || !string.IsNullOrWhiteSpace(ModelName) || ReportedCostUsd is not null || Elapsed is { TotalSeconds: >= 1 };
     private bool HasCollapsibleDetails => HasPlan || HasFiles || !string.IsNullOrWhiteSpace(Activity.PlanStep)
         || (ShowUpdatePreview && (!HasLiveProgress || !string.Equals(Activity.Update, "No progress update recorded yet.", StringComparison.Ordinal)))
         || Activity.ActionStartedAt is not null || Activity.RecordedAt is not null || Activity.PlanRecordedAt is not null || Activity.RetryAt is not null || InboxUrl is not null;

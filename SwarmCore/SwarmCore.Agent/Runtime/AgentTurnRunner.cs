@@ -256,6 +256,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                 () => injectedSourceProofComplete = false,
                 injectedAuthority.Add,
                 injectedAuthorityRefreshers.Add,
+                transcript,
                 ct);
             // Recovery is part of preparation: a durable turn already exists, so
             // registration faults/cancellation must use the same terminal checkpoint path.
@@ -1678,6 +1679,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         Action markSourceIncomplete,
         Action<string> captureAuthority,
         Action<Func<CancellationToken, Task<string>>> registerAuthorityRefresh,
+        IReadOnlyList<ChatMessage> transcript,
         CancellationToken ct)
     {
         var injectorNames = _injectorList?.GetForProfile(resolved.Snapshot.Id) ?? Array.Empty<string>();
@@ -1701,6 +1703,22 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             request.ContextObservation?.SystemSources(sources);
             return basePrompt;
         }
+
+        var estimatedUsedChars = basePrompt.Length + (request.UserMessage?.Length ?? 0);
+        foreach (var msg in transcript)
+        {
+            foreach (var part in msg.Parts)
+            {
+                estimatedUsedChars += part switch
+                {
+                    TextPart t => t.Text.Length,
+                    ToolUsePart u => u.Name.Length + (u.Input?.ToJsonString().Length ?? 0),
+                    ToolResultPart r => r.Content.Length,
+                    _ => 64
+                };
+            }
+        }
+        var estimatedUsedTokens = Math.Max(0, estimatedUsedChars / 4);
 
         var ctxRequest = new ContextInjectionRequest(
             ConversationId: request.ConversationId,
@@ -1726,6 +1744,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             AuthenticatedOriginalUserMessage = request.MissionObjectiveId is not null ? request.MissionOriginalUserIntent : request.AuthenticatedOriginalUserMessage,
             UnattendedAgentTurn = request.UnattendedAgentTurn,
             MissionObjectiveId = request.MissionObjectiveId,
+            EstimatedUsedContextTokens = estimatedUsedTokens,
         };
 
         var block = await _injectors.BuildCombinedAsync(injectorNames, ctxRequest, ct);

@@ -155,6 +155,7 @@ public sealed class GeminiCliNativeLaneRunner(
                 IChildProcess? process = null;
                 Process? diagnosticsProcess = null;
                 ChildProcessLifetimeContainment? containment = null;
+                NativeProcessHeartbeatMonitor? heartbeat = null;
                 var initialAdmitted = false;
                 var promptWriteAttempted = false;
                 try
@@ -166,6 +167,7 @@ public sealed class GeminiCliNativeLaneRunner(
                     diagnosticsProcess = process.AttachDiagnosticsProcess();
                     containment = diagnosticsProcess is null ? null : ChildProcessLifetimeContainment.Attach(diagnosticsProcess,
                         NativeLaneSupport.WorkloadKey(turn.RepositoryRoot, turn.ConversationId), logger);
+                    heartbeat = NativeProcessHeartbeatMonitor.Start(diagnosticsProcess, turnId, channel.Writer, pumpCt);
                     process.ErrorLineReceived += line =>
                     {
                         if (line is null) return;
@@ -190,6 +192,7 @@ public sealed class GeminiCliNativeLaneRunner(
                         try { evt = JsonNode.Parse(line) as JsonObject; }
                         catch (JsonException) { evt = null; }
                         if (evt is null) { logger.LogDebug("Gemini emitted a non-JSON line: {Line}", NativeLaneSupport.Truncate(line, 200)); continue; }
+                        heartbeat?.RecordActivity();
 
                         var agyEvent = isAgy || evt.ContainsKey("event");
                         if (!initialAdmitted && capturedInitialDelivery is not null
@@ -243,6 +246,7 @@ public sealed class GeminiCliNativeLaneRunner(
                     }
                     finally
                     {
+                        heartbeat?.Dispose();
                         containment?.Dispose();
                         diagnosticsProcess?.Dispose();
                         process?.Dispose();

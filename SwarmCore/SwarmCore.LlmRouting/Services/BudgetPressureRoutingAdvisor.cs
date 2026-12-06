@@ -115,13 +115,13 @@ public sealed class BudgetPressureRoutingAdvisor : ILlmRoutePolicyAdvisor
                      .OrderBy(s => s.Priority))
         {
             ct.ThrowIfCancellationRequested();
-            if (_cooldownTracker is not null && !_cooldownTracker.IsAvailable(setting.ProviderName)) continue;
             var provider = _providerRegistry.GetProvider(setting.ProviderName);
             if (provider is null) continue;
             var model = !string.IsNullOrWhiteSpace(setting.DefaultModel)
                 ? setting.DefaultModel!
                 : _settingsProvider.GetDefaultModel(setting.ProviderName);
             if (string.IsNullOrWhiteSpace(model)) continue;
+            if (!_cooldownTracker.IsRouteOrProviderAvailable(setting.ProviderName, model)) continue;
             return (setting.ProviderName, model);
         }
         return null;

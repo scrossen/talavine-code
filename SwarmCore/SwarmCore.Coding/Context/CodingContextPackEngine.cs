@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SwarmCore.Abstractions.Context;
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
+using SwarmCore.Coding.Crystals;
 using SwarmCore.Coding.History;
 using SwarmCore.Knowledge;
 
@@ -12,14 +14,24 @@ namespace SwarmCore.Coding.Context;
 /// <summary>
 /// Coding host over the shared <see cref="ContextPackEngine"/> in <c>SwarmCore.Knowledge</c>.
 /// Runs live-refreshed markdown, skills, saved chats, and workspace-file retrieval lanes
-/// concurrently inside a measured wire-token budget with source revalidation.
+/// concurrently inside a dynamic route-headroom budget with relevance Otsu gating, source
+/// revalidation, and Markdown Crystal coordination.
 /// </summary>
 public sealed class CodingContextPackEngine(
     CodingMarkdownCache markdownCache,
     IOptions<CodingOptions> codingOptions,
     IConversationHistorySource? historySource = null,
-    ILogger<CodingContextPackEngine>? logger = null) : ICodingContextPackEngine
+    ILogger<CodingContextPackEngine>? logger = null,
+    CodingSymbolGraphCache? symbolGraphCache = null,
+    CodingGitHistoryCache? gitHistoryCache = null,
+    CodingWorkingSetStore? workingSetStore = null,
+    IMarkdownCrystalStore? crystalStore = null,
+    IMarkdownCrystalPolicyProvider? crystalPolicy = null) : ICodingContextPackEngine
 {
+    private readonly CodingSymbolGraphCache _symbolGraphCache = symbolGraphCache ?? new CodingSymbolGraphCache();
+    private readonly CodingGitHistoryCache _gitHistoryCache = gitHistoryCache ?? new CodingGitHistoryCache();
+    private readonly CodingWorkingSetStore _workingSetStore = workingSetStore ?? new CodingWorkingSetStore();
+
     private static readonly IReadOnlySet<string> CodingStrictWindowExemptKinds =
         new HashSet<string>(
             ContextTemporalFilter.DefaultStrictWindowExemptKinds.Concat(
@@ -27,7 +39,10 @@ public sealed class CodingContextPackEngine(
                 "coding-markdown",
                 "coding-skill",
                 "coding-chat",
-                "coding-workspace-file"
+                "coding-workspace-file",
+                "coding-symbol-graph",
+                "coding-git-history",
+                "coding-working-set"
             ]),
             StringComparer.OrdinalIgnoreCase);
 
@@ -35,11 +50,40 @@ public sealed class CodingContextPackEngine(
     {
         ArgumentNullException.ThrowIfNull(request);
         var opts = request.OptionsOverride ?? codingOptions.Value.ContextEngine;
-        var lanes = new List<IContextRetrievalLane>(4);
-        var reviewedPaths = request.SuppliedSources.Where(s => s.Label is not null && s.Kind is "File" or "Folder" or "Editor").ToArray();
+        var budget = CodingContextBudgetPolicy.Compute(
+            opts,
+            request.RouteContextWindowTokens,
+            request.EstimatedUsedContextTokens,
+            hasExplicitOverride: request.OptionsOverride is not null);
+        var lanes = new List<IContextRetrievalLane>(7);
+        var reviewedPaths = request.SuppliedSources
+            .Where(static s => !string.IsNullOrWhiteSpace(s.Label) && s.Kind is "File" or "Folder" or "Editor")
+            .Select(static s => (Label: NormalizeSuppliedPath(s.Label!), s.Kind, s.Decision))
+            .ToArray();
+        var excludedPaths = reviewedPaths
+            .Where(static s => string.Equals(s.Decision, "Excluded", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        // Avoid double-injecting unchanged Markdown files already queried via crystals.query_md in this conversation.
+        // Explicit on-demand context.search tool calls bypass this skip so the model can still search explicitly.
+        var freshCrystalQueried = !string.Equals(request.Purpose, "context-search-tool", StringComparison.OrdinalIgnoreCase)
+            ? _workingSetStore.GetFreshCrystalQueriedPaths(request.ConversationId, request.WorkspaceRoot, opts.MaxMarkdownFileBytes)
+            : null;
         var pathComparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        bool AlreadyReviewed(string path) => reviewedPaths.Any(s => string.Equals(s.Label, path, pathComparison)
-            || s.Kind == "Folder" && s.Decision == "Excluded" && path.StartsWith(s.Label!.TrimEnd('/') + "/", pathComparison));
+        bool AlreadyReviewed(string path)
+        {
+            var normalized = NormalizeSuppliedPath(path);
+            if (freshCrystalQueried is { Count: > 0 } && freshCrystalQueried.Contains(normalized))
+                return true;
+            return reviewedPaths.Any(s => string.Equals(s.Label, normalized, pathComparison)
+                || s.Kind == "Folder" && string.Equals(s.Decision, "Excluded", StringComparison.OrdinalIgnoreCase)
+                   && normalized.StartsWith(s.Label.TrimEnd('/') + "/", pathComparison));
+        }
+        bool IsExcluded(string path)
+        {
+            var normalized = NormalizeSuppliedPath(path);
+            return excludedPaths.Any(s => string.Equals(s.Label, normalized, pathComparison)
+                || s.Kind == "Folder" && normalized.StartsWith(s.Label.TrimEnd('/') + "/", pathComparison));
+        }
 
         bool LaneWanted(string laneName, bool enabledFlag)
             => enabledFlag && (request.OnlyLanes is null || request.OnlyLanes.Count == 0 || request.OnlyLanes.Contains(laneName));
@@ -64,7 +108,15 @@ public sealed class CodingContextPackEngine(
         }
 
         if (LaneWanted(CodingContextLaneNames.Markdown, opts.IncludeMarkdown))
-            lanes.Add(new CodingMarkdownContextLane(request.WorkspaceRoot, markdownCache, opts, AlreadyReviewed, GetAttemptCorpus));
+            lanes.Add(new CodingMarkdownContextLane(
+                request.WorkspaceRoot,
+                markdownCache,
+                opts,
+                AlreadyReviewed,
+                GetAttemptCorpus,
+                maxExcerptChars: budget.MaxMarkdownExcerptChars,
+                crystalStore: crystalStore,
+                crystalPolicy: crystalPolicy));
         if (LaneWanted(CodingContextLaneNames.Skills, opts.IncludeSkills))
             lanes.Add(new CodingSkillsContextLane(
                 request.WorkspaceRoot,
@@ -80,6 +132,12 @@ public sealed class CodingContextPackEngine(
                 opts));
         if (LaneWanted(CodingContextLaneNames.WorkspaceFiles, opts.IncludeWorkspaceFiles))
             lanes.Add(new CodingWorkspaceFilesContextLane(request.WorkspaceRoot, opts, AlreadyReviewed));
+        if (LaneWanted(CodingContextLaneNames.SymbolGraph, opts.IncludeSymbolGraph))
+            lanes.Add(new CodingSymbolGraphContextLane(request.WorkspaceRoot, _symbolGraphCache, opts, AlreadyReviewed, IsExcluded));
+        if (LaneWanted(CodingContextLaneNames.GitHistory, opts.IncludeGitHistory))
+            lanes.Add(new CodingGitHistoryContextLane(request.WorkspaceRoot, _gitHistoryCache, opts, IsExcluded));
+        if (LaneWanted(CodingContextLaneNames.WorkingSet, opts.IncludeWorkingSet))
+            lanes.Add(new CodingWorkingSetContextLane(request.WorkspaceRoot, request.ConversationId, _workingSetStore, opts, IsExcluded));
 
         var engine = new ContextPackEngine(
             lanes,
@@ -87,7 +145,10 @@ public sealed class CodingContextPackEngine(
             auditor: new CodingContextPackAuditor(),
             repairService: CodingContextPackRepairService.Instance,
             revalidationService: opts.RevalidateSources
-                ? new CodingContextSourceRevalidationService(opts.MaxMarkdownFileBytes, markdownCache)
+                ? new CodingContextSourceRevalidationService(
+                    Math.Max(opts.MaxMarkdownFileBytes, opts.MaxCodeFileBytes),
+                    markdownCache,
+                    _symbolGraphCache)
                 : null,
             options: new ContextPackEngineOptions
             {
@@ -97,13 +158,14 @@ public sealed class CodingContextPackEngine(
                 TermFrequencyProvider = opts.IncludeMarkdown
                     ? new CodingContextTermFrequencyProvider(GetAttemptCorpus)
                     : null,
-                WireCharacterMeasurer = static p => KnowledgeContextPackFormatter.Render(p, "coding-context-pack").Length
+                WireCharacterMeasurer = static p => KnowledgeContextPackFormatter.Render(p, "coding-context-pack").Length,
+                EnableRelevanceOtsuCutoff = true
             },
             logger: logger);
 
-        var maxTokens = Math.Clamp(opts.MaxTokens, 200, 16_000);
-        var maxWireTokens = Math.Clamp(opts.MaxWireTokens, 256, 32_000);
-        var maxSources = Math.Clamp(opts.MaxSources, 1, 32);
+        var maxTokens = budget.MaxTokens;
+        var maxWireTokens = budget.MaxWireTokens;
+        var maxSources = budget.MaxSources;
         var timeoutMs = Math.Clamp(opts.LaneTimeoutMs, 100, 60_000);
         var cleanQuery = ContextQueryAnalyzer.StripSyntheticAnnotations(request.Query);
 
@@ -133,6 +195,14 @@ public sealed class CodingContextPackEngine(
         }
         return pack;
     }
+
+    private static string NormalizeSuppliedPath(string raw)
+    {
+        var normalized = raw.Trim().Replace('\\', '/');
+        while (normalized.StartsWith("./", StringComparison.Ordinal))
+            normalized = normalized[2..];
+        return normalized.TrimStart('/');
+    }
 }
 
 /// <summary>
@@ -147,37 +217,81 @@ public sealed class CodingContextEngineInjector(
     ICodingContextEngineAvailability? availability = null,
     IServiceScopeFactory? scopes = null,
     ActiveCodingWorkspaces? activeWorkspaces = null,
-    CodingContextTurnOverrides? turnOverrides = null) : IContextInjector
+    CodingContextTurnOverrides? turnOverrides = null,
+    CodingContextTelemetryStore? telemetryStore = null,
+    CodingWorkingSetStore? workingSetStore = null) : IContextInjector
 {
     public const string InjectorName = "codingContextEngine";
+    private static readonly IReadOnlySet<string> WorkingSetOnlyLanes =
+        new HashSet<string>(StringComparer.OrdinalIgnoreCase) { CodingContextLaneNames.WorkingSet };
 
     public string Name => InjectorName;
 
     public async Task<string?> BuildAsync(ContextInjectionRequest request, CancellationToken ct = default)
     {
         var o = options.Value;
+        var routeWindowTokens = request.RouteContextWindowTokens ?? turnOverrides?.RouteContextWindowTokens(request.ConversationId);
+        var resolvedBudget = CodingContextBudgetPolicy.Compute(o.ContextEngine, routeWindowTokens, request.EstimatedUsedContextTokens);
+        var maxWireTokens = resolvedBudget.MaxWireTokens;
         if (turnOverrides?.TryGet(request.ConversationId, out var forced) == true)
         {
-            if (!forced) return null;
+            if (!forced)
+            {
+                telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "disabled", "disabled", maxWireTokens));
+                return null;
+            }
         }
         else
         {
-            if (!o.ContextEngine.Enabled) return null;
-            if (availability is not null && !await availability.IsEnabledAsync(ct).ConfigureAwait(false))
+            if (!o.ContextEngine.Enabled)
+            {
+                telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "disabled", "disabled", maxWireTokens));
                 return null;
+            }
+            if (availability is not null && !await availability.IsEnabledAsync(ct).ConfigureAwait(false))
+            {
+                telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "disabled", "disabled", maxWireTokens));
+                return null;
+            }
         }
 
         var rawQuery = request.AuthenticatedOriginalUserMessage ?? request.UserMessage ?? string.Empty;
         var admission = CodingContextRetrievalPolicy.Evaluate(rawQuery);
-        if (!admission.ShouldRetrieve)
-            return null;
-
         var query = ContextQueryAnalyzer.StripSyntheticAnnotations(rawQuery).Trim();
+        IReadOnlySet<string>? onlyLanes = null;
+
+        if (!admission.ShouldRetrieve)
+        {
+            var canContinueWorkingSet = o.ContextEngine.IncludeWorkingSet
+                && admission.ReasonCode == "conversational-ack"
+                && CodingContextRetrievalPolicy.IsContinuationCommand(query)
+                && workingSetStore is not null;
+
+            if (!canContinueWorkingSet)
+            {
+                telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "skipped", admission.ReasonCode, maxWireTokens));
+                return null;
+            }
+
+            var wsCheck = await ResolveWorkspaceAsync(request, o, ct).ConfigureAwait(false);
+            if (wsCheck is null || !Directory.Exists(wsCheck.FullRoot)
+                || workingSetStore!.TryGetSnapshot(request.ConversationId, wsCheck.FullRoot) is null)
+            {
+                telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "skipped", admission.ReasonCode, maxWireTokens));
+                return null;
+            }
+
+            onlyLanes = WorkingSetOnlyLanes;
+        }
 
         var workspace = await ResolveWorkspaceAsync(request, o, ct).ConfigureAwait(false);
         if (workspace is null || !Directory.Exists(workspace.FullRoot))
+        {
+            telemetryStore?.Record(CodingContextTurnTelemetry.Skipped(request.ConversationId, "skipped", "no-workspace", maxWireTokens));
             return null;
+        }
 
+        var sw = Stopwatch.StartNew();
         var pack = await engine.BuildAsync(new CodingContextQueryRequest
         {
             WorkspaceRoot = workspace.FullRoot,
@@ -187,8 +301,19 @@ public sealed class CodingContextEngineInjector(
             Unattended = request.UnattendedAgentTurn,
             SuppressSavedChats = turnOverrides?.SuppressesSavedChats(request.ConversationId) == true,
             SuppliedSources = turnOverrides?.SuppliedSources(request.ConversationId) ?? [],
-            UserExtensionsDirectory = o.UserExtensionsDirectory
+            OnlyLanes = onlyLanes,
+            UserExtensionsDirectory = o.UserExtensionsDirectory,
+            RouteContextWindowTokens = routeWindowTokens,
+            EstimatedUsedContextTokens = request.EstimatedUsedContextTokens
         }, ct).ConfigureAwait(false);
+        sw.Stop();
+
+        telemetryStore?.Record(CodingContextTurnTelemetry.FromPack(
+            request.ConversationId,
+            pack,
+            admission.ReasonCode,
+            sw.Elapsed.TotalMilliseconds,
+            maxWireTokens));
 
         if (pack.Items.Count == 0 || pack.HasBlockingAuditFailure)
             return null;
@@ -234,7 +359,7 @@ public sealed record CodingContextSearchInput
     /// <summary>Question or keywords to search across markdown docs, skills, saved chats, and workspace files.</summary>
     public string Query { get; init; } = string.Empty;
 
-    /// <summary>Optional lane filter: coding-markdown, coding-skills, coding-chats, coding-workspace-files.</summary>
+    /// <summary>Optional lane filter: coding-markdown, coding-skills, coding-chats, coding-workspace-files, coding-symbol-graph, coding-git-history, coding-working-set.</summary>
     public IReadOnlyList<string>? Lanes { get; init; }
 
     /// <summary>Optional maximum sources (1..20).</summary>
@@ -313,11 +438,17 @@ public static class CodingContextTools
                         IncludeSkills = o.ContextEngine.IncludeSkills,
                         IncludeChats = o.ContextEngine.IncludeChats,
                         IncludeWorkspaceFiles = o.ContextEngine.IncludeWorkspaceFiles,
+                        IncludeSymbolGraph = o.ContextEngine.IncludeSymbolGraph,
+                        IncludeGitHistory = o.ContextEngine.IncludeGitHistory,
+                        IncludeWorkingSet = o.ContextEngine.IncludeWorkingSet,
                         RevalidateSources = o.ContextEngine.RevalidateSources,
                         MaxMarkdownFiles = o.ContextEngine.MaxMarkdownFiles,
                         MaxMarkdownFileBytes = o.ContextEngine.MaxMarkdownFileBytes,
                         MaxChatSessions = o.ContextEngine.MaxChatSessions,
-                        MaxWorkspaceFiles = o.ContextEngine.MaxWorkspaceFiles
+                        MaxWorkspaceFiles = o.ContextEngine.MaxWorkspaceFiles,
+                        MaxCodeFiles = o.ContextEngine.MaxCodeFiles,
+                        MaxCodeFileBytes = o.ContextEngine.MaxCodeFileBytes,
+                        MaxGitCommits = o.ContextEngine.MaxGitCommits
                     }
                     : null;
 
@@ -335,7 +466,8 @@ public static class CodingContextTools
                     Purpose = "context-search-tool",
                     OnlyLanes = laneFilter,
                     OptionsOverride = overrideOpts,
-                    UserExtensionsDirectory = o.UserExtensionsDirectory
+                    UserExtensionsDirectory = o.UserExtensionsDirectory,
+                    RouteContextWindowTokens = turnOverrides?.RouteContextWindowTokens(turnConversationId)
                 }, ct).ConfigureAwait(false);
 
                 if (pack.HasBlockingAuditFailure)

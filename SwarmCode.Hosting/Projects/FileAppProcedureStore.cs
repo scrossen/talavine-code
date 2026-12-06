@@ -41,7 +41,7 @@ public sealed class FileAppProcedureStore(SwarmCodeDataPaths paths) : IAgentProc
     {
         ct.ThrowIfCancellationRequested();
         if (replacement.Key != key || replacement.Version != expectedVersion + 1) throw new ArgumentException("Invalid procedure revision.");
-        return Task.FromResult(SettingsJsonFile.Mutate(FilePath(key), json =>
+        return Task.FromResult(SettingsJsonFile.MutateIf(FilePath(key), json =>
         {
             var prior = json["history"]?.Deserialize<AgentProcedureHistory>(SettingsJsonFile.Json);
             if ((prior?.Version ?? 0) != expectedVersion || !current()) return false;
@@ -52,10 +52,25 @@ public sealed class FileAppProcedureStore(SwarmCodeDataPaths paths) : IAgentProc
     public Task<IReadOnlyList<AgentProcedureHistory>> ListAsync(string profileId, string agentId, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        IReadOnlyList<AgentProcedureHistory> rows = !Directory.Exists(DirectoryPath) ? [] : Directory.EnumerateFiles(DirectoryPath, "*.json")
-            .Select(p => SettingsJsonFile.Read(p)["history"]?.Deserialize<AgentProcedureHistory>(SettingsJsonFile.Json))
-            .Where(h => h?.Key.ProfileId == profileId && h.Key.AgentId == agentId).Cast<AgentProcedureHistory>().ToArray();
-        return Task.FromResult(rows);
+        if (!Directory.Exists(DirectoryPath))
+            return Task.FromResult<IReadOnlyList<AgentProcedureHistory>>([]);
+
+        var rows = new List<AgentProcedureHistory>();
+        foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*.json"))
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                var h = SettingsJsonFile.Read(path)["history"]?.Deserialize<AgentProcedureHistory>(SettingsJsonFile.Json);
+                if (h?.Key.ProfileId == profileId && h.Key.AgentId == agentId)
+                    rows.Add(h);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                // Isolate malformed or transient files so one damaged procedure does not hide valid procedures.
+            }
+        }
+        return Task.FromResult<IReadOnlyList<AgentProcedureHistory>>(rows);
     }
 
     public IDisposable AcquireRunLease(string appId)

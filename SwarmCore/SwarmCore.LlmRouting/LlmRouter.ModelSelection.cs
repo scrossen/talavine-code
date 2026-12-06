@@ -182,7 +182,8 @@ public partial class LlmRouter
             if (IsScoutResearchRequest(options))
             {
                 if (!await IsProviderAvailableAsync(overrideProvider, options.RequestCancellationToken,
-                        waitForDeferredCapacity: true).ConfigureAwait(false)
+                        waitForDeferredCapacity: true,
+                        model: options.OverrideModel).ConfigureAwait(false)
                     || _providerRegistry.GetProvider(overrideProvider)?.SupportsModel(options.OverrideModel) != true)
                     throw new ModelScoutAdmissionException("Scout research candidate is unavailable.");
                 return new LlmModelSelection
@@ -771,7 +772,8 @@ public partial class LlmRouter
                                           // different provider lane.
                                           bypassCooldownGate: isUserPinnedPreference,
                                           honorPinWithoutDiscovery: isUserPinnedPreference,
-                                          honorConfiguredRouteWithoutDiscovery: !isUserPinnedPreference);
+                                          honorConfiguredRouteWithoutDiscovery: !isUserPinnedPreference,
+                                          model: preference.PreferredModel);
 
         // Local provider preferences are explicit routing decisions. Do not replace a
         // function-specific model with the provider default just because the provider is local;
@@ -890,7 +892,8 @@ public partial class LlmRouter
                 && await IsProviderAvailableAsync(
                     prefFallbackProvider,
                     options?.RequestCancellationToken ?? CancellationToken.None,
-                    honorConfiguredRouteWithoutDiscovery: true).ConfigureAwait(false))
+                    honorConfiguredRouteWithoutDiscovery: true,
+                    model: fallbackModel).ConfigureAwait(false))
             {
                 _logger.LogWarning(
                     "Preferred provider {Provider} for {FunctionType} is not available, using fallback {Fallback}",
@@ -1113,6 +1116,7 @@ public partial class LlmRouter
                 MinimumContextTokens = options?.MinimumContextTokens,
                 EstimatedInputTokens = EstimatePromptTokens(prompt),
                 EstimatedOutputTokens = ResolveEstimatedOutputTokens(options),
+                RequestedReasoningEffort = ResolveRequestedReasoningEffort(options),
                 LatencyTargetMs = context.LatencyBudgetMs,
                 MinimumCapabilityScore = minimumCapabilityScore,
                 RequireMeasuredCapabilityScore = requireMeasuredCapabilityScore,
@@ -1483,7 +1487,8 @@ public partial class LlmRouter
                     providerName,
                     options?.RequestCancellationToken ?? CancellationToken.None,
                     waitForDeferredCapacity: true,
-                    reportDeferredCapacity: options?.ModelRequest is not null).ConfigureAwait(false);
+                    reportDeferredCapacity: options?.ModelRequest is not null,
+                    model: ranked.Candidate.Model).ConfigureAwait(false);
             }
             catch (LlmRouteTemporarilyUnavailableException ex)
             {
@@ -1642,6 +1647,7 @@ public partial class LlmRouter
                 MinimumContextTokens = options?.MinimumContextTokens,
                 EstimatedInputTokens = EstimatePromptTokens(prompt),
                 EstimatedOutputTokens = ResolveEstimatedOutputTokens(options),
+                RequestedReasoningEffort = ResolveRequestedReasoningEffort(options),
                 LatencyTargetMs = context.LatencyBudgetMs,
                 MinimumCapabilityScore = minimumCapabilityScore,
                 RequireMeasuredCapabilityScore = requireMeasuredCapabilityScore,
@@ -1756,7 +1762,8 @@ public partial class LlmRouter
                 || !await IsProviderAvailableAsync(
                     provider,
                     options?.RequestCancellationToken ?? CancellationToken.None,
-                    waitForDeferredCapacity: true).ConfigureAwait(false)
+                    waitForDeferredCapacity: true,
+                    model: model).ConfigureAwait(false)
                 || (requiresVision
                     && (candidate.SupportsVision != true || !providerImpl.SupportsVision(model)))
                 || (options?.RequiresToolUse == true
@@ -2343,7 +2350,8 @@ public partial class LlmRouter
             && !await IsProviderAvailableAsync(
                 route.Provider,
                 options?.RequestCancellationToken ?? CancellationToken.None,
-                waitForDeferredCapacity: true).ConfigureAwait(false))
+                waitForDeferredCapacity: true,
+                model: route.Model).ConfigureAwait(false))
         {
             return "the provider is not available";
         }
@@ -3452,6 +3460,25 @@ public partial class LlmRouter
     /// use the conservative 500-token prior, while long-form callers such as
     /// authored Vibe surfaces provide an explicit portable output budget.
     /// </summary>
+    internal static string? ResolveRequestedReasoningEffort(LlmRouterOptions? options)
+    {
+        if (options?.GenerationParameters is { Reasoning: not LlmReasoningMode.ProviderDefault } parameters)
+        {
+            return parameters.Reasoning == LlmReasoningMode.Disabled
+                ? "none"
+                : parameters.Reasoning.ToString().ToLowerInvariant();
+        }
+
+        if (options?.ExecutionSettings is { } settings
+            && settings.TryGetValue("reasoning_effort", out var rawEffort)
+            && !string.IsNullOrWhiteSpace(rawEffort?.ToString()))
+        {
+            return rawEffort.ToString()!.Trim().ToLowerInvariant();
+        }
+
+        return null;
+    }
+
     internal static int ResolveEstimatedOutputTokens(LlmRouterOptions? options)
     {
         var requested = options?.GenerationParameters?.MaxOutputTokens
@@ -3607,7 +3634,7 @@ public partial class LlmRouter
             .ConfigureAwait(false);
         if (!LlmProviderLocalityPolicy.IsTrustedLocalRoute(providerName, model, providerSettings))
             return "LocalOnly privacy forbids the provider";
-        if (!await IsProviderAvailableAsync(providerName).ConfigureAwait(false))
+        if (!await IsProviderAvailableAsync(providerName, model: model).ConfigureAwait(false))
             return "the provider is unavailable";
 
         var provider = _providerRegistry.GetProvider(providerName);
@@ -3731,17 +3758,17 @@ public partial class LlmRouter
         bool bypassCooldownGate = false,
         bool honorPinWithoutDiscovery = false,
         bool honorConfiguredRouteWithoutDiscovery = false,
-        bool reportDeferredCapacity = false)
+        bool reportDeferredCapacity = false,
+        string? model = null)
     {
-        // Cooldown gate first — a provider that hit its rate limit ten
+        // Cooldown gate first — a provider or route that hit its rate limit ten
         // minutes ago is "available" by any other measure but every call
         // to it for the next hour would just round-trip another 429. Skip
         // it so the fallback chain picks something we can actually use.
         // Exact user/profile pins bypass this gate: cooldowns protect
         // automatic rotation, they do not override an explicit instruction.
         if (!bypassCooldownGate
-            && _cooldownTracker is not null
-            && !_cooldownTracker.IsAvailable(providerName))
+            && !IsRouteAvailableInCooldown(providerName, model))
         {
             return false;
         }

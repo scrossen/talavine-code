@@ -89,6 +89,16 @@ public static class ChildProcessLauncher
     /// directly with PATH resolution.
     /// </summary>
     public static IChildProcess Start(ProcessStartInfo startInfo)
+        => Start(startInfo, allowVisibleWindow: false);
+
+    /// <summary>
+    /// Starts a child described by <paramref name="startInfo"/>. On Windows,
+    /// <paramref name="allowVisibleWindow"/> defaults to <see langword="false"/>
+    /// so background child processes never flash console windows; set
+    /// <see langword="true"/> only for user-initiated interactive terminals
+    /// such as subscription CLI sign-in.
+    /// </summary>
+    public static IChildProcess Start(ProcessStartInfo startInfo, bool allowVisibleWindow)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
@@ -102,7 +112,7 @@ public static class ChildProcessLauncher
                 searchPath);
             return PosixSpawnChildProcess.Start(startInfo, resolvedFileName);
         }
-        return DiagnosticsChildProcess.Start(startInfo);
+        return DiagnosticsChildProcess.Start(startInfo, allowVisibleWindow);
     }
 }
 
@@ -123,9 +133,9 @@ internal sealed class DiagnosticsChildProcess : IChildProcess
         _process.Exited += (_, _) => _exitedRelay.Raise(this);
     }
 
-    public static DiagnosticsChildProcess Start(ProcessStartInfo startInfo)
+    public static DiagnosticsChildProcess Start(ProcessStartInfo startInfo, bool allowVisibleWindow = false)
     {
-        PrepareStartInfo(startInfo, OperatingSystem.IsWindows());
+        PrepareStartInfo(startInfo, OperatingSystem.IsWindows(), allowVisibleWindow);
         var process = new Process { StartInfo = startInfo };
         var wrapper = new DiagnosticsChildProcess(process);
         try
@@ -146,12 +156,16 @@ internal sealed class DiagnosticsChildProcess : IChildProcess
         return wrapper;
     }
 
-    internal static void PrepareStartInfo(ProcessStartInfo startInfo, bool isWindows)
+    internal static void PrepareStartInfo(
+        ProcessStartInfo startInfo,
+        bool isWindows,
+        bool allowVisibleWindow = false)
     {
         // Direct child launches from a Windows GUI host (such as Talavine Code) allocate
         // and flash a visible console window for console-subsystem executables unless
         // CREATE_NO_WINDOW is set. Windows ignores CREATE_NO_WINDOW for GUI executables.
-        if (isWindows && !startInfo.UseShellExecute)
+        // User-initiated interactive login terminals opt out explicitly via allowVisibleWindow.
+        if (isWindows && !startInfo.UseShellExecute && !allowVisibleWindow)
         {
             startInfo.CreateNoWindow = true;
         }

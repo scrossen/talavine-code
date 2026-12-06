@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using SwarmCore.Agent.Procedures;
 
 namespace SwarmCore.Coding.Actions;
 
@@ -8,7 +9,8 @@ public sealed record CodingActionAuthoringRequest(
     string Prompt,
     string? RepositoryRoot = null,
     string? SessionLane = null,
-    string? SessionModel = null);
+    string? SessionModel = null,
+    CodingActionScope? PreferredScope = null);
 
 public sealed record CodingActionAuthoringResult(
     bool Success,
@@ -40,7 +42,7 @@ public sealed class CodingActionAuthoringService(
             return new CodingActionAuthoringResult(false, "No AI model is configured yet. Open Settings to connect a provider or Ollama.", Elapsed: sw.Elapsed, Error: "No LLM callback available.");
 
         var existing = await store.ListAsync(request.RepositoryRoot, ct).ConfigureAwait(false);
-        var systemPrompt = BuildAuthoringPrompt(existing, request.RepositoryRoot);
+        var systemPrompt = BuildAuthoringPrompt(existing, request.RepositoryRoot, request.PreferredScope);
 
         string raw;
         try
@@ -115,19 +117,44 @@ public sealed class CodingActionAuthoringService(
         if (id is null)
             return new CodingActionAuthoringResult(false, $"Invalid action id '{input.Id}'.", Elapsed: sw.Elapsed, Error: "Invalid id.");
 
-        var scope = CodingActionParsing.TryParseScope(input.Scope, out var parsedScope)
-            ? parsedScope
-            : (string.IsNullOrWhiteSpace(request.RepositoryRoot) ? CodingActionScope.Global : CodingActionScope.Project);
+        var explicitScope = CodingActionPromptBuilder.TryDetectExplicitScope(request.Prompt);
+        CodingActionScope scope;
+        if (explicitScope is { } requestedScope)
+            scope = requestedScope;
+        else if (request.PreferredScope is { } preferredScope)
+            scope = preferredScope;
+        else if (CodingActionParsing.TryParseScope(input.Scope, out var parsedScope))
+            scope = parsedScope;
+        else
+            scope = string.IsNullOrWhiteSpace(request.RepositoryRoot) ? CodingActionScope.Global : CodingActionScope.Project;
         if (scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(request.RepositoryRoot))
             scope = CodingActionScope.Global;
 
         var kind = CodingActionParsing.TryParseKind(input.Kind, out var parsedKind)
             ? parsedKind
-            : (!string.IsNullOrWhiteSpace(input.Script) ? CodingActionKind.CSharp : CodingActionKind.Commands);
+            : (!string.IsNullOrWhiteSpace(input.CrystalJson)
+                ? CodingActionKind.Crystal
+                : (!string.IsNullOrWhiteSpace(input.Script) ? CodingActionKind.CSharp : CodingActionKind.Commands));
         if (kind == CodingActionKind.BuiltIn) kind = CodingActionKind.CSharp;
 
         var script = input.Script;
-        if (kind == CodingActionKind.CSharp)
+        string? crystalJson = null;
+        CrystalDocument? parsedCrystalDoc = null;
+        if (kind == CodingActionKind.Crystal)
+        {
+            if (string.IsNullOrWhiteSpace(input.CrystalJson))
+            {
+                return new CodingActionAuthoringResult(false, "Generated crystal action is missing crystalJson.", Elapsed: sw.Elapsed, Error: "Missing crystalJson.");
+            }
+            if (!CrystalCodec.TryParse(input.CrystalJson, out parsedCrystalDoc, out var crystalValidation)
+                || parsedCrystalDoc is null)
+            {
+                var err = $"Generated crystal/0.1 failed validation ({crystalValidation.FirstFailureCode ?? "schema_invalid"}): {string.Join("; ", crystalValidation.Errors)}";
+                return new CodingActionAuthoringResult(false, err, Elapsed: sw.Elapsed, Error: err);
+            }
+            crystalJson = CrystalCodec.Serialize(parsedCrystalDoc, indented: true);
+        }
+        else if (kind == CodingActionKind.CSharp)
         {
             var (ok, compileError) = scriptHost.Validate(script);
             if (!ok)
@@ -167,9 +194,11 @@ public sealed class CodingActionAuthoringService(
         if (kind == CodingActionKind.Commands && (steps is null || steps.Length == 0))
             return new CodingActionAuthoringResult(false, "Generated command action has no steps.", Elapsed: sw.Elapsed, Error: "No steps.");
 
-        var parameters = (input.Parameters ?? [])
-            .Select(p => new CodingActionParameter(p.Name, p.Description, p.Type ?? "string", p.Required, p.DefaultValue, p.Choices))
-            .ToArray();
+        var parameters = input.Parameters is { Count: > 0 }
+            ? input.Parameters.Select(p => new CodingActionParameter(p.Name, p.Description, p.Type ?? "string", p.Required, p.DefaultValue, p.Choices)).ToArray()
+            : (parsedCrystalDoc is not null
+                ? CodingActionCrystalBridge.MapCrystalParameters(parsedCrystalDoc)
+                : []);
 
         var llmOptions = input.Llm is not null && (!string.IsNullOrWhiteSpace(input.Llm.Lane) || !string.IsNullOrWhiteSpace(input.Llm.Provider) || !string.IsNullOrWhiteSpace(input.Llm.Model))
             ? new CodingActionLlmOptions(input.Llm.Lane, input.Llm.Provider, input.Llm.Model, input.Llm.MaxTokens ?? 1024)
@@ -179,18 +208,19 @@ public sealed class CodingActionAuthoringService(
         {
             Id = id,
             Name = input.Name.Trim(),
-            Description = input.Description?.Trim() ?? existing?.Description ?? "",
+            Description = input.Description?.Trim() ?? existing?.Description ?? parsedCrystalDoc?.Description ?? "",
             Scope = scope,
             Kind = kind,
             Steps = steps,
             Script = kind == CodingActionKind.CSharp ? script : null,
+            CrystalJson = kind == CodingActionKind.Crystal ? crystalJson : null,
             Parameters = parameters,
             Placements = placements,
             SecretRefs = input.SecretRefs ?? existing?.Definition.SecretRefs ?? [],
             Llm = llmOptions,
             AgentCallable = input.AgentCallable ?? existing?.Definition.AgentCallable ?? false,
             TimeoutSeconds = Math.Clamp(input.TimeoutSeconds ?? existing?.Definition.TimeoutSeconds ?? 300, 5, 3600),
-            Icon = input.Icon ?? existing?.Definition.Icon,
+            Icon = input.Icon ?? existing?.Definition.Icon ?? (kind == CodingActionKind.Crystal ? "◆" : null),
         };
 
         var saved = await store.SaveAsync(def, request.RepositoryRoot, null, ct).ConfigureAwait(false);
@@ -277,7 +307,10 @@ public sealed class CodingActionAuthoringService(
         return list.Count == 0 ? fallback : list;
     }
 
-    private static string BuildAuthoringPrompt(IReadOnlyList<CodingActionResolved> existing, string? repoRoot)
+    private static string BuildAuthoringPrompt(
+        IReadOnlyList<CodingActionResolved> existing,
+        string? repoRoot,
+        CodingActionScope? preferredScope)
     {
         var sb = new StringBuilder();
         sb.AppendLine("You create, edit, pin, move, or remove Talavine Code Actions.");
@@ -290,6 +323,10 @@ public sealed class CodingActionAuthoringService(
             sb.AppendLine($"- id={a.Id}, name=\"{a.Name}\", scope={a.Scope.ToString().ToLowerInvariant()}, kind={a.Kind.ToString().ToLowerInvariant()}, hidden={a.Hidden}, pins=[{pins}]");
         }
         sb.AppendLine($"Open repository: {(string.IsNullOrWhiteSpace(repoRoot) ? "(none)" : repoRoot)}");
+        var defaultScope = preferredScope ?? (string.IsNullOrWhiteSpace(repoRoot) ? CodingActionScope.Global : CodingActionScope.Project);
+        if (defaultScope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repoRoot))
+            defaultScope = CodingActionScope.Global;
+        sb.AppendLine($"Default target scope: {defaultScope.ToString().ToLowerInvariant()} (use this scope unless the user explicitly asks for the other scope).");
         sb.AppendLine();
         sb.AppendLine("JSON schema:");
         sb.AppendLine("""
@@ -302,9 +339,10 @@ public sealed class CodingActionAuthoringService(
                 "name": "Short Button Label",
                 "description": "One-sentence description",
                 "scope": "global" | "project",
-                "kind": "commands" | "csharp",
+                "kind": "commands" | "csharp" | "crystal",
                 "steps": [ { "name": "Build", "executable": "dotnet", "arguments": ["build"], "background": false } ],
                 "script": "concise C# script body using ctx (only for kind='csharp')",
+                "crystalJson": "portable crystal/0.1 JSON string (only for kind='crystal')",
                 "parameters": [ { "name": "branch", "description": "Target branch", "required": false, "defaultValue": "master" } ],
                 "placements": [ { "surface": "sidebar" | "after-result" | "rail" | "slash" | "agent", "when": "always" | "hasChanges" | "hasWorktree" | "afterFailedBuild" } ],
                 "llm": null
@@ -326,6 +364,7 @@ public sealed class CodingActionAuthoringService(
             """);
         sb.AppendLine();
         sb.AppendLine("Rules:");
+        sb.AppendLine("- The user's input describes what the reusable action should do, even if phrased as a direct command (e.g. 'Build and sign the app'). Always return operation='save' unless they asked to pin, unpin, hide, move, or delete an existing action.");
         sb.AppendLine("- Keep C# scripts concise (typically 15-45 lines), clean, and deterministic (0 tokens unless ctx.AskAiAsync is truly needed, e.g. generating a short commit message).");
         sb.AppendLine("- Never use `dynamic`, reflection invoke, or `Assembly.Load`. Leave `llm` null unless the user explicitly named a model.");
         sb.AppendLine("- Available C# script `ctx` API (pre-imported: System, System.Collections.Generic, System.IO, System.Linq, System.Text, System.Text.Json, System.Text.RegularExpressions, System.Threading, System.Threading.Tasks, SwarmCore.Coding.Actions):");

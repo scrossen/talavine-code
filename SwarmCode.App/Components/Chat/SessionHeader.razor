@@ -14,7 +14,19 @@
         <div class="sess-header__context">
         @if (!string.IsNullOrEmpty(RepositoryName))
         {
-            <span class="sess-chip sess-chip--repo" title="@RepositoryPath">@RepositoryName</span>
+            @if (OnOpenProject.HasDelegate)
+            {
+                <button type="button"
+                        class="sess-chip sess-chip--repo sess-chip--repo-action @(!HasProject ? "sess-chip--repo-empty" : "")"
+                        disabled="@(IsRunning || OpenProjectDisabled)"
+                        title="@RepoChipTooltip"
+                        aria-label="@RepoChipAriaLabel"
+                        @onclick="() => OnOpenProject.InvokeAsync()">@RepoChipLabel</button>
+            }
+            else
+            {
+                <span class="sess-chip sess-chip--repo" title="@RepositoryPath">@RepositoryName</span>
+            }
         }
         <ChatLaneChip Lane="@Lane" Title="@(string.IsNullOrWhiteSpace(Model) ? "Lane" : $"Lane {Lane} · model {Model}")" Class="sess-chip sess-chip--lane" />
         @if (IsRunning)
@@ -114,6 +126,9 @@
     [Parameter] public string? Title { get; set; }
     [Parameter] public string? RepositoryName { get; set; }
     [Parameter] public string? RepositoryPath { get; set; }
+    [Parameter] public bool HasProject { get; set; }
+    [Parameter] public bool OpenProjectDisabled { get; set; }
+    [Parameter] public EventCallback OnOpenProject { get; set; }
     [Parameter] public string? Lane { get; set; }
     [Parameter] public string? Model { get; set; }
     [Parameter] public bool ArtifactsOpen { get; set; }
@@ -154,6 +169,25 @@
     [Parameter] public EventCallback OnOpenTerminal { get; set; }
 
     private string TemporaryTooltip => $"A temporary chat neither uses nor saves to what {DesktopHost.ApplicationTitle} remembers about you.";
+
+    private string RepoChipLabel => HasProject ? (RepositoryName ?? "Project") : "Open project…";
+
+    private string RepoChipAriaLabel => HasProject
+        ? $"Open another project (current: {RepositoryName})"
+        : "Open project folder";
+
+    private string RepoChipTooltip
+    {
+        get
+        {
+            if (IsRunning) return "Stop the current run before switching projects";
+            if (OpenProjectDisabled) return "Opening project…";
+            if (!HasProject) return "No project open — click to open a project folder";
+            return string.IsNullOrWhiteSpace(RepositoryPath)
+                ? "Click to open another project"
+                : $"{RepositoryPath} — Click to open another project";
+        }
+    }
 
     private string TitleTooltip
     {

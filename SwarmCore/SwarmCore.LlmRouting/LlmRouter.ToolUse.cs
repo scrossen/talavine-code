@@ -137,6 +137,7 @@ public partial class LlmRouter
         var requestId = Guid.NewGuid().ToString("N")[..8];
         ChatToolUseResponse response;
         IDisposable? localSlot = null;
+        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
         var primaryExecutionStarted = false;
         try
         {
@@ -212,11 +213,11 @@ public partial class LlmRouter
             // Claude Code surface "usage limit" here; cloud APIs surface 429.
             if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             var fallbackResponse = await TryToolUseFallbackAsync(
                 functionType,
@@ -240,6 +241,7 @@ public partial class LlmRouter
 
         if (!request.RequireInertTextTransport) RecordObservedToolUseCapability(selectedModel, response);
         await TrackToolUseUsageAsync(functionType, selectedModel, response, stopwatch.ElapsedMilliseconds, mutatedOptions, promptSummary, omitContent: request.RequireInertTextTransport);
+        RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, primaryRecoveryLease);
         if (!request.RequireInertTextTransport && IsSuccessfulToolUseCompletion(response))
         {
             await MaterializeFunctionPreferenceIfMissingAsync(
@@ -331,6 +333,7 @@ public partial class LlmRouter
         var primaryExecutionStarted = false;
         var primaryTerminalReceiptWritten = false;
         IDisposable? localSlot = null;
+        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
 
         try
         {
@@ -456,6 +459,7 @@ public partial class LlmRouter
                     }
                     if (IsSuccessfulToolUseCompletion(stopped.Response))
                     {
+                        RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, primaryRecoveryLease);
                         await MaterializeFunctionPreferenceIfMissingAsync(
                                 functionType,
                                 selectedModel,
@@ -588,11 +592,11 @@ public partial class LlmRouter
         await TrackToolUseErrorAsync(functionType, selectedModel, elapsedMs, options, ex.Message).ConfigureAwait(false);
         if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
         {
-            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
         }
         else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
         {
-            await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
         }
     }
 
@@ -726,6 +730,7 @@ public partial class LlmRouter
                 fallbackSelection.Context,
                 fallbackOptions.ExecutionSettings,
                 ct: ct);
+            using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
 
             await AppendExecutionStartedAuditAsync(
                 functionType,
@@ -755,6 +760,7 @@ public partial class LlmRouter
                 throw await RecordModelResponseFailureAsync(fallbackSelection, response);
             if (IsSuccessfulToolUseCompletion(response))
             {
+                RecordRouteCompletionSuccess(fallbackSelection.Provider, fallbackSelection.Model, fallbackRecoveryLease);
                 await MaterializeFunctionPreferenceIfMissingAsync(
                         functionType,
                         fallbackSelection,
@@ -799,11 +805,11 @@ public partial class LlmRouter
             }
             if (IsRateLimitError(fallbackException))
             {
-                await RecordCooldownIfRateLimitAsync(fallbackSelection.Provider, fallbackException).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(fallbackSelection.Provider, fallbackException, fallbackSelection.Model).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(fallbackException))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, fallbackException).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, fallbackException, fallbackSelection.Model).ConfigureAwait(false);
             }
 
             throw CreateToolUseFailoverOrTransientException(
@@ -1001,6 +1007,7 @@ public partial class LlmRouter
                 primaryCategory);
         }
         using var fallbackSlotLease = fallbackSlot;
+        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
 
         IAsyncEnumerator<ToolUseStreamEvent> enumerator;
         try
@@ -1103,11 +1110,11 @@ public partial class LlmRouter
                     fallbackTerminalReceiptWritten = true;
                     if (ex is not ModelResponseFailureException && IsRateLimitError(ex))
                     {
-                        await RecordCooldownIfRateLimitAsync(fallbackSelection.Provider, ex).ConfigureAwait(false);
+                        await RecordCooldownIfRateLimitAsync(fallbackSelection.Provider, ex, fallbackSelection.Model).ConfigureAwait(false);
                     }
                     else if (ex is not ModelResponseFailureException && IsTimeoutOrTransientError(ex))
                     {
-                        await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, ex).ConfigureAwait(false);
+                        await RecordCooldownIfTimeoutOrTransientAsync(fallbackSelection.Provider, ex, fallbackSelection.Model).ConfigureAwait(false);
                     }
                     break;
                 }
@@ -1154,6 +1161,7 @@ public partial class LlmRouter
                     }
                     if (IsSuccessfulToolUseCompletion(stopped.Response))
                     {
+                        RecordRouteCompletionSuccess(fallbackSelection.Provider, fallbackSelection.Model, fallbackRecoveryLease);
                         await MaterializeFunctionPreferenceIfMissingAsync(
                                 functionType,
                                 fallbackSelection,

@@ -66,6 +66,26 @@
         <p class="sc-muted">Takes effect on the next turn. CLI override: <span class="sc-mono">--context-engine</span> / <span class="sc-mono">--no-context-engine</span>.</p>
     </section>
 
+    <section class="sc-card" data-settings-md-crystals-section>
+        <h2 class="sc-card__title">Markdown Crystals</h2>
+        <p class="sc-card__copy">
+            Compiles workspace Markdown files (<span class="sc-mono">MEMORY.md</span>, <span class="sc-mono">AGENTS.md</span>, <span class="sc-mono">docs/*.md</span>)
+            into zero-token crystals under <span class="sc-mono">.crystals/</span> for fast lookup and link checks.
+            Every run checks the source <span class="sc-mono">.md</span> hash and timestamp, refreshing read-only Knowledge Crystals automatically when the file changes.
+        </p>
+        <label class="sc-toggle">
+            <input type="checkbox"
+                   data-settings-md-crystals-autocompile
+                   checked="@State.AutoCompileMarkdownCrystalsOnFirstUse"
+                   disabled="@_busy"
+                   @onchange="ToggleAutoCompileMarkdownCrystalsAsync"
+                   aria-label="Auto-compile .md files on first use" />
+            <span class="sc-toggle__track"></span>
+            <span>Auto-compile <span class="sc-mono">.md</span> files on first use</span>
+        </label>
+        <p class="sc-muted">Takes effect immediately. Manage compiled crystals in <a href="/actions">Actions</a>.</p>
+    </section>
+
     <section class="sc-card">
         <div class="sc-row sc-row--between">
             <h2 class="sc-card__title">What Talavine Code knows about you</h2>
@@ -213,20 +233,36 @@
     private Guid? _confirmForget;
     private string? _message;
     private bool _messageIsError;
+    private bool _disposed;
 
     protected override async Task OnInitializedAsync()
     {
         State.Changed += OnChanged;
+        State.MarkdownCrystalsChanged += OnMarkdownCrystalsChanged;
         await RefreshAsync();
     }
 
     // App events arrive for every runner event (each streamed chunk): proposal refreshes are coalesced, one at a
     // time, a change during a refresh reruns it once, and reruns are spaced a second apart while a turn streams.
     private int _refreshState; // 0 idle, 1 running, 2 running + rerun requested
-    private void OnChanged() => _ = InvokeAsync(RefreshOnChangeAsync);
+    private void OnChanged()
+    {
+        if (_disposed) return;
+        _ = InvokeAsync(RefreshOnChangeAsync);
+    }
+
+    private void OnMarkdownCrystalsChanged()
+    {
+        if (_disposed) return;
+        _ = InvokeAsync(() =>
+        {
+            if (!_disposed) StateHasChanged();
+        });
+    }
 
     private async Task RefreshOnChangeAsync()
     {
+        if (_disposed) return;
         if (Interlocked.CompareExchange(ref _refreshState, 1, 0) != 0)
         {
             Interlocked.Exchange(ref _refreshState, 2);
@@ -236,12 +272,14 @@
         {
             do
             {
+                if (_disposed) return;
                 Interlocked.Exchange(ref _refreshState, 1);
                 await RefreshProposalsAsync();
+                if (_disposed) return;
                 StateHasChanged();
                 if (State.AnyTurnRunning) await Task.Delay(1000);
             }
-            while (Interlocked.CompareExchange(ref _refreshState, 0, 1) == 2);
+            while (!_disposed && Interlocked.CompareExchange(ref _refreshState, 0, 1) == 2);
         }
         catch (Exception ex)
         {
@@ -286,6 +324,15 @@
             ? "Context engine is on: markdown files, skills, past chats, and matching files will be searched on each turn."
             : "Context engine is off: no context packs or scans will run on turns.", false);
         StateHasChanged();
+    }
+
+    private async Task ToggleAutoCompileMarkdownCrystalsAsync(ChangeEventArgs e)
+    {
+        var enabled = e.Value is true || (e.Value is string s && bool.TryParse(s, out var parsed) && parsed);
+        await Task.Run(() => State.SetAutoCompileMarkdownCrystalsOnFirstUse(enabled));
+        Show(enabled
+            ? "Markdown Crystals auto-compile is on: uncompiled .md files compile on first use and read-only crystals refresh when source .md changes."
+            : "Markdown Crystals auto-compile is off: compile .md files manually in Actions; stale crystals will not auto-refresh.", false);
     }
 
     private void StartEdit(MemoryFact fact) { _editing = fact.Id; _editText = fact.Text; _confirmForget = null; }
@@ -382,5 +429,10 @@
 
     private void Show(string message, bool error) { _message = message; _messageIsError = error; }
 
-    public void Dispose() => State.Changed -= OnChanged;
+    public void Dispose()
+    {
+        _disposed = true;
+        State.Changed -= OnChanged;
+        State.MarkdownCrystalsChanged -= OnMarkdownCrystalsChanged;
+    }
 }

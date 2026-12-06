@@ -1257,7 +1257,24 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             }
         }
 
-        if (localOnlyCandidates.Count > 0)
+        if (!anyProbeCompleted && anyLaunchInfrastructureBlocked)
+        {
+            // No probe actually ran to completion, so a signed-out session was
+            // never observed — every candidate died to transient launch
+            // infrastructure (co-run guard, preemption, or a killed hang).
+            // Reporting "sign in and retry" here blamed a healthy, logged-in
+            // provider and earned it a 15-minute cooldown, and falling back to
+            // local-only candidates (e.g. standalone gemini when agy is
+            // present) would cache the wrong CLI for the process lifetime.
+            BeginLaunchDeclineBackoff();
+            return (null, LaunchDeclinedMessage);
+        }
+
+        var blockedByPreferredAntigravity =
+            ProviderName.Equals(SubscriptionCliProviders.GeminiCli, StringComparison.OrdinalIgnoreCase)
+            && !anyProbeCompleted
+            && candidates.Any(AntigravityCliProtocol.IsAntigravityExecutable);
+        if (localOnlyCandidates.Count > 0 && !blockedByPreferredAntigravity)
         {
             var localProbe = await Task.Run(ProbeSubscriptionSessionWithoutCli, ct).ConfigureAwait(false);
             if (localProbe.IsAuthenticated)
@@ -1265,20 +1282,6 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                 return await ResolveLocallyAuthenticatedExecutableAsync(localOnlyCandidates, priority, ct, awaitCleanup)
                     .ConfigureAwait(false);
             }
-        }
-
-        if (!anyProbeCompleted && anyLaunchInfrastructureBlocked)
-        {
-            // No probe actually ran to completion, so a signed-out session was
-            // never observed — every candidate died to transient launch
-            // infrastructure (co-run guard, preemption, or a killed hang).
-            // Reporting "sign in and retry" here blamed a healthy, logged-in
-            // provider and earned it a 15-minute cooldown. Keep the cached
-            // auth readiness too (the decline says nothing about the login
-            // session — same rule as the inference-path decline arm), and
-            // debounce further launch attempts briefly.
-            BeginLaunchDeclineBackoff();
-            return (null, LaunchDeclinedMessage);
         }
 
         ClearAuthenticatedExecutable();
@@ -2001,6 +2004,9 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     private string BuildNonZeroExitErrorMessage(SubscriptionCliProcessResult result)
     {
         var output = string.Join('\n', result.StandardError, result.StandardOutput);
+        if (Regex.IsMatch(output, @"""(?:code|subreason)""\s*:\s*""(?:model_not_found|model_not_in_accessible_catalog)""", RegexOptions.CultureInvariant)
+            || Regex.IsMatch(output, @"^error: invalid model selection \(--model ", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+            return $"{ProviderName} model_not_found. Select a model available to the signed-in CLI account.";
         if (Regex.IsMatch(output, "\"input_error_code\"\\s*:\\s*\"input_too_large\"", RegexOptions.CultureInvariant))
             return $"{ProviderName} input character limit exceeded. The complete request must be made smaller without discarding required evidence.";
         if (string.IsNullOrWhiteSpace(output) || !RateLimitOutputRegex.IsMatch(output))
@@ -2950,7 +2956,7 @@ public sealed class GrokCliLlmProvider : SubscriptionCliLlmProviderBase
     protected override ChatUsage? ReadReportedUsage(SubscriptionCliProcessResult result)
         => TryParseJsonOutput(result.StandardOutput, out _, out var usage) ? usage : null;
 
-    internal static string? TryReadJsonError(string? output)
+    public static string? TryReadJsonError(string? output)
     {
         if (string.IsNullOrWhiteSpace(output)) return null;
         var firstBrace = output.IndexOf('{');
@@ -3001,7 +3007,7 @@ public sealed class GrokCliLlmProvider : SubscriptionCliLlmProviderBase
         return null;
     }
 
-    internal static bool TryParseJsonOutput(
+    public static bool TryParseJsonOutput(
         string? output,
         out string responseText,
         out ChatUsage? usage)
@@ -3080,7 +3086,7 @@ public sealed class GrokCliLlmProvider : SubscriptionCliLlmProviderBase
     /// Parses <c>grok models</c> stdout (supporting JSON array/object or line-oriented
     /// model listings) into a prefixed <see cref="LlmModelCatalog"/>.
     /// </summary>
-    internal static LlmModelCatalog ParseModelCatalog(
+    public static LlmModelCatalog ParseModelCatalog(
         string? standardOutput,
         string modelPrefix,
         out IReadOnlyList<string> slugs)

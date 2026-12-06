@@ -170,7 +170,8 @@ public partial class Session
     private async Task InvokeSessionActionAsync(
         CodingActionResolved action,
         Dictionary<string, string>? arguments = null,
-        bool bypassApproval = false)
+        bool bypassApproval = false,
+        bool confirmed = false)
     {
         if (IsBuiltInProjectCommands(action))
         {
@@ -186,8 +187,11 @@ public partial class Session
             sessionLane: _lane,
             sessionModel: _model,
             arguments: arguments,
-            bypassApproval: bypassApproval);
+            bypassApproval: bypassApproval,
+            confirmed: confirmed,
+            isUserInitiated: true);
 
+        if (_disposed) return;
         _sessionActionRun = App.ActionRunner.RecentRuns.FirstOrDefault(r => r.RunId == result.RunId);
         StateHasChanged();
     }
@@ -205,16 +209,46 @@ public partial class Session
 
     private async Task ApproveAndRunSessionActionAsync(CodingActionRunProgress run)
     {
-        if (string.IsNullOrEmpty(run.ApprovalSha256) || string.IsNullOrEmpty(run.RepositoryRoot)) return;
-        await App.ActionStore.ApproveProjectActionAsync(run.RepositoryRoot, run.ActionId, run.ApprovalSha256);
-        var action = await App.ActionStore.GetAsync(run.ActionId, run.Scope, run.RepositoryRoot);
-        if (action is not null) await InvokeSessionActionAsync(action, bypassApproval: true);
+        try
+        {
+            var pendingArgs = run.PendingArguments is { Count: > 0 }
+                ? new Dictionary<string, string>(run.PendingArguments, StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            if (run.NeedsConfirmation)
+            {
+                var confirmAction = await App.GetActionAsync(run.ActionId, run.Scope, run.RepositoryRoot);
+                if (!_disposed && confirmAction is not null)
+                    await InvokeSessionActionAsync(confirmAction, arguments: pendingArgs, confirmed: true);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(run.ApprovalSha256) || string.IsNullOrEmpty(run.RepositoryRoot)) return;
+            await App.ApproveProjectActionAsync(run.RepositoryRoot, run.ActionId, run.ApprovalSha256);
+            var action = await App.GetActionAsync(run.ActionId, run.Scope, run.RepositoryRoot);
+            if (!_disposed && action is not null)
+                await InvokeSessionActionAsync(action, arguments: pendingArgs, bypassApproval: true);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                AddNote("warn", "Could not approve action.", ex.Message);
+        }
     }
 
     private async Task SubmitSessionActionInputsAsync((CodingActionRunProgress Run, Dictionary<string, string> Arguments) submission)
     {
-        var action = await App.ActionStore.GetAsync(submission.Run.ActionId, submission.Run.Scope, submission.Run.RepositoryRoot);
-        if (action is not null) await InvokeSessionActionAsync(action, submission.Arguments);
+        try
+        {
+            var action = await App.GetActionAsync(submission.Run.ActionId, submission.Run.Scope, submission.Run.RepositoryRoot);
+            if (!_disposed && action is not null)
+                await InvokeSessionActionAsync(action, submission.Arguments);
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                AddNote("warn", "Could not run action.", ex.Message);
+        }
     }
 
     private async Task FixSessionActionWithAgentAsync(CodingActionRunProgress run)

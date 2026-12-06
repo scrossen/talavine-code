@@ -44,6 +44,11 @@ public sealed record AgentProcedureRevision(Guid Id, Guid? ParentRevisionId, str
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public Guid? InspectionId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? InspectionLabel { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public AgentProcedureVerification? EffectInspection { get; init; }
+    // Host-local activation metadata. Imports and exports carry only the portable definition.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? LearnedTrigger { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyDictionary<string, string>? VerifiedFileHashes { get; init; }
+    /// <summary>Optional immutable portable crystal/0.1 JSON definition (zero secrets, zero host CAS state).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? CrystalDefinitionJson { get; init; }
 }
 
 public sealed record AgentProcedureHistory(AgentProcedureKey Key, long Version, Guid? ActiveRevisionId,

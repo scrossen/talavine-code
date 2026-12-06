@@ -1199,6 +1199,7 @@ public partial class LlmRouter : ILlmRouter
                 selectedModel.Model,
                 selectedModel.Context,
                 executionSettings);
+            using var recoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
             try
             {
                 await AppendExecutionStartedAuditAsync(
@@ -1259,7 +1260,7 @@ public partial class LlmRouter : ILlmRouter
                         }
                     }
 
-                    await RecordFailedResponseCooldownAsync(selectedModel.Provider, reason, response.ErrorMessage, response.HttpStatusCode, response.FailureCategory);
+                    await RecordFailedResponseCooldownAsync(selectedModel.Provider, reason, response.ErrorMessage, response.HttpStatusCode, response.FailureCategory, selectedModel.Model);
 
                     _logger.LogWarning("Provider {Provider}/{Model} returned unsuccessful response: {Error}. Trying fallback.",
                         selectedModel.Provider, selectedModel.Model, response.ErrorMessage);
@@ -1343,6 +1344,7 @@ public partial class LlmRouter : ILlmRouter
                     stopwatch.ElapsedMilliseconds,
                     options);
                 primaryTerminalReceiptWritten = true;
+                RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, recoveryLease);
 
                 return response.Content;
             }
@@ -1405,7 +1407,7 @@ public partial class LlmRouter : ILlmRouter
                     ex.Message).ConfigureAwait(false);
                 primaryTerminalReceiptWritten = true;
             }
-            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             // The wire-compatible reason stays "rate_limit"; the category
             // resolved from the actual message (QuotaExhausted vs RateLimit)
             // travels alongside so a thrown quota exhaustion cannot surface
@@ -1459,7 +1461,7 @@ public partial class LlmRouter : ILlmRouter
             // accepted and billed the request. Commit cooldown before exposing a
             // retryable automatic-route failure so the next attempt cannot repeat
             // the same physical route.
-            await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             // The wire-compatible reason stays "timeout"; the classification of
             // the actual message rides alongside so a thrown adverse HTTP
             // status (a 401 travelling as HttpRequestException) surfaces its
@@ -1568,11 +1570,11 @@ public partial class LlmRouter : ILlmRouter
             // path: a rate-limited HttpRequestException is recorded once.)
             if (IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             throw;
         }
@@ -1662,6 +1664,7 @@ public partial class LlmRouter : ILlmRouter
                 selectedModel.Context,
                 executionSettings,
                 LocalLlmWorkloadKind.Vision);
+            using var recoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
             try
             {
                 await AppendExecutionStartedAuditAsync(
@@ -1720,7 +1723,7 @@ public partial class LlmRouter : ILlmRouter
                         }
                     }
 
-                    await RecordFailedResponseCooldownAsync(selectedModel.Provider, reason, response.ErrorMessage, response.HttpStatusCode, response.FailureCategory);
+                    await RecordFailedResponseCooldownAsync(selectedModel.Provider, reason, response.ErrorMessage, response.HttpStatusCode, response.FailureCategory, selectedModel.Model);
 
                     _logger.LogWarning("Vision provider {Provider}/{Model} returned unsuccessful response: {Error}. Trying fallback.",
                         selectedModel.Provider, selectedModel.Model, response.ErrorMessage);
@@ -1800,6 +1803,7 @@ public partial class LlmRouter : ILlmRouter
                     stopwatch.ElapsedMilliseconds,
                     options,
                     requiresVision: true);
+                RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, recoveryLease);
 
                 return response.Content;
             }
@@ -1853,7 +1857,7 @@ public partial class LlmRouter : ILlmRouter
                     options,
                     ex.Message).ConfigureAwait(false);
             }
-            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             // See the text path: the reason token stays wire-compatible while
             // the classification-time category rides alongside.
             return await HandleVisionFallbackAsync(
@@ -2000,11 +2004,11 @@ public partial class LlmRouter : ILlmRouter
             // path: a rate-limited HttpRequestException is recorded once.)
             if (IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             throw;
         }
@@ -2523,7 +2527,7 @@ public partial class LlmRouter : ILlmRouter
             if (retryRouteIsAnsweringRoute)
             {
                 var primaryIsUntried = !IsSameRoute(selection.Provider, selection.Model, answeringProvider!, answeringModel!)
-                                       && _cooldownTracker?.IsAvailable(selection.Provider) != false;
+                                       && IsRouteAvailableInCooldown(selection.Provider, selection.Model);
                 if (primaryIsUntried)
                 {
                     (fallbackProvider, fallbackModel) = (selection.Provider, selection.Model);
@@ -2709,7 +2713,7 @@ public partial class LlmRouter : ILlmRouter
             if (answeringRouteKnown
                 && IsSameRoute(fallbackProvider, fallbackModel, answeringProvider!, answeringModel!)
                 && !IsSameRoute(selection.Provider, selection.Model, answeringProvider!, answeringModel!)
-                && _cooldownTracker?.IsAvailable(selection.Provider) != false)
+                && IsRouteAvailableInCooldown(selection.Provider, selection.Model))
             {
                 (fallbackProvider, fallbackModel) = (selection.Provider, selection.Model);
             }

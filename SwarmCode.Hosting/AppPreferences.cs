@@ -83,6 +83,14 @@ public sealed class AppPreferences
     public bool ContextEngineEnabled { get; set; } = true;
 
     /// <summary>
+    /// Built-in Markdown Crystals switch (Actions &amp; Settings &gt; Memory). On by default: querying an uncompiled
+    /// workspace <c>.md</c> file compiles it deterministically into <c>.crystals/&lt;name&gt;.crystal.json</c> at 0 LLM tokens,
+    /// and every run automatically verifies source SHA-256 and modification timestamps (refreshing read-only Knowledge
+    /// Crystals when the source <c>.md</c> changes). Off: requires manual compilation and refuses stale crystals.
+    /// </summary>
+    public bool AutoCompileMarkdownCrystalsOnFirstUse { get; set; } = true;
+
+    /// <summary>
     /// Optional editor command for "Open in editor" (e.g. <c>cursor</c> or <c>"C:\Tools\subl.exe" {file}:{line}</c>).
     /// Empty: VS Code's CLI, then the <c>vscode://</c> link, then the OS default app. See <c>SwarmCore.Coding.Ide.EditorCommandResolver</c>.
     /// </summary>

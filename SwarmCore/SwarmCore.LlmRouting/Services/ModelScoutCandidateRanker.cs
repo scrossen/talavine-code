@@ -60,38 +60,41 @@ public static class ModelScoutCandidateRanker
         // score is scaled by its queue. Folding the queue into the projection
         // instead would compare busy local routes only with each other while
         // routes without measurements keep their categorical prior speed.
-        decimal? Projected(ModelScoutCandidate candidate)
-            => ProjectedLatencyMs(candidate, request.EstimatedOutputTokens);
+        decimal? Projected(ModelScoutCandidate candidate, ModelScoutEffortVariantEvidence? variant)
+            => ProjectedLatencyMs(candidate, variant, request.EstimatedOutputTokens);
 
         var eligibleForNormalization = materialized
-            .Where(c => BasicRejectionReason(request, c, capabilityFloor, demand) is null)
+            .Select(c => (Candidate: c, Variant: ModelScoutEffortPolicy.ResolveVariant(request, c)))
+            .Where(pair => BasicRejectionReason(request, pair.Candidate, pair.Variant, capabilityFloor, demand) is null)
             .ToList();
         var costs = eligibleForNormalization
-            .Select(c => EffectiveCost(c))
+            .Select(pair => EffectiveCost(request, pair.Candidate, pair.Variant))
             .Where(v => v is not null)
             .Select(v => v!.Value)
             .ToList();
         var projectedLatencies = eligibleForNormalization
-            .Select(Projected)
+            .Select(pair => Projected(pair.Candidate, pair.Variant))
             .Where(v => v is > 0)
             .Select(v => v!.Value)
             .ToList();
 
         var ranked = materialized.Select(candidate =>
         {
-            var rejection = BasicRejectionReason(request, candidate, capabilityFloor, demand);
+            var variant = ModelScoutEffortPolicy.ResolveVariant(request, candidate);
+            var rejection = BasicRejectionReason(request, candidate, variant, capabilityFloor, demand);
             var routingPrior = CompleteRoutingPrior(candidate);
             var capability = candidate.FunctionPerformance is { } performance && performance.Matches(request, candidate)
-                ? performance.Score : CapabilityScore(candidate, routingPrior);
-            var projected = Projected(candidate);
+                ? performance.Score
+                : CapabilityScore(candidate, variant, routingPrior);
+            var projected = Projected(candidate, variant);
             var speed = SpeedScore(
                 candidate,
                 projected,
                 projectedLatencies,
                 request.LatencyTargetMs) * QueueFactor(candidate, projected, demand, load);
-            var cost = CostScore(candidate, costs, quota);
+            var cost = CostScore(request, candidate, variant, costs, quota);
             var reliability = Clamp01(candidate.ReliabilityScore ?? 0.75m);
-            var evidence = EvidenceConfidence(request, candidate);
+            var evidence = EvidenceConfidence(request, candidate, variant);
             var weighted = capability * weights.Capability
                          + speed * weights.Speed
                          + cost * weights.Cost;
@@ -101,7 +104,7 @@ public static class ModelScoutCandidateRanker
             {
                 Candidate = candidate,
                 RejectionReason = rejection,
-                RankingNote = BuildRankingNote(request, demand, candidate, quota, load)
+                RankingNote = BuildRankingNote(request, demand, candidate, variant, quota, load)
                     + (purpose == LlmTaskPurpose.Unspecified ? "" : $" Task stage: {purpose}; cheapest qualified route in its quality group.")
                     + (candidate.FunctionPerformance is { } measured && measured.Matches(request, candidate)
                         ? $" Function probe score {measured.Score:0.###} ({measured.CaseCount} cases; suite {measured.SuiteSha256})." : ""),
@@ -125,32 +128,37 @@ public static class ModelScoutCandidateRanker
         .ThenBy(c => ContextFitOrder(demand, c.Candidate))
         // Demand is a preference group, not another pass/fail gate: if no
         // preferred route survives the hard gates, the best admissible route serves.
-        .ThenBy(c => DemandRouteOrder(request, demand, c.Candidate, quota))
+        .ThenBy(c => DemandRouteOrder(request, demand, c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate), quota))
+        // Personal computers can keep one local generative LLM plus the pinned
+        // embedding model resident without eviction thrashing. Once an active
+        // local model is designated, secondary local models rank after both the
+        // active local model and non-evicting remote routes unless explicitly requested.
+        .ThenBy(c => LocalResidentOrder(request, c.Candidate))
         // A waiting request does not queue behind background work: a shared
         // node already holding at least this request's own work ranks after
         // routes that can start now. Speed normalization is relative, so this
         // cannot be left to the score alone.
-        .ThenBy(c => QueueFactor(c.Candidate, Projected(c.Candidate), demand, load) <= BusyNodeQueueFactor ? 1 : 0)
+        .ThenBy(c => QueueFactor(c.Candidate, Projected(c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)), demand, load) <= BusyNodeQueueFactor ? 1 : 0)
         // Do not turn a short waiting task into a long wait just to save cost.
         // Compare measured projections, never provider names or guessed speed.
         .ThenBy(c => purpose != LlmTaskPurpose.Unspecified && demand.IsUserWaiting
-            && projectedLatencies.Count > 0 && Projected(c.Candidate) > projectedLatencies.Min() * 2 ? 1 : 0)
+            && projectedLatencies.Count > 0 && Projected(c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)) > projectedLatencies.Min() * 2 ? 1 : 0)
         .ThenBy(c => ModelScoutTaskPurposePolicy.QualityOrder(purpose, c.Candidate))
         .ThenBy(c => purpose != LlmTaskPurpose.Unspecified
             ? ModelScoutCostPolicy.RoutineOrder(c.Candidate.Provider, c.Candidate.Model,
-                c.Candidate.IsLocal, c.Candidate.EstimatedCostUsd)
+                c.Candidate.IsLocal, EffectiveCost(request, c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)))
             : (0, 0m))
         // Quality is a preference group, not another pass/fail gate. If no
         // preferred route survives hard gates, the best admissible route serves.
-        .ThenByDescending(c => preferQuality && HasPreferredQualityEvidence(c.Candidate))
+        .ThenByDescending(c => preferQuality && HasPreferredQualityEvidence(c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)))
         .ThenBy(c => request.Weights is null
                     && LlmWorkloadPolicy.UsesEconomicalOrdering(workload, request.Tier)
             ? ModelScoutCostPolicy.RoutineOrder(c.Candidate.Provider, c.Candidate.Model,
-                c.Candidate.IsLocal, c.Candidate.EstimatedCostUsd)
+                c.Candidate.IsLocal, EffectiveCost(request, c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)))
             : (0, 0m))
         .ThenByDescending(c => c.Score.Total)
-        .ThenByDescending(c => c.Candidate.CapabilityScore)
-        .ThenBy(c => c.Candidate.EstimatedCostUsd ?? decimal.MaxValue)
+        .ThenByDescending(c => ModelScoutEffortPolicy.EffectiveCapabilityScore(c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)))
+        .ThenBy(c => EffectiveCost(request, c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)) ?? decimal.MaxValue)
         .ThenBy(c => c.ProviderModelKey(), StringComparer.OrdinalIgnoreCase)
         .ToList();
 
@@ -192,11 +200,14 @@ public static class ModelScoutCandidateRanker
     /// tier, or any route with measured evidence for this exact function. A
     /// local route's categorical clearance ranks it among local routes only.
     /// </summary>
-    public static bool IsFrontierClassForDemand(ModelScoutCandidate candidate, string functionType)
+    public static bool IsFrontierClassForDemand(
+        ModelScoutCandidate candidate,
+        string functionType,
+        ModelScoutEffortVariantEvidence? variant = null)
     {
         ArgumentNullException.ThrowIfNull(candidate);
         return IsFrontierClass(
-            candidate.CapabilityScore,
+            ModelScoutEffortPolicy.EffectiveCapabilityScore(candidate, variant),
             candidate.IsLocal,
             candidate.CapabilityEvidenceKind,
             candidate.EvidenceFunctionType,
@@ -263,6 +274,7 @@ public static class ModelScoutCandidateRanker
         ModelScoutRecommendationRequest request,
         LlmResolvedTaskDemand demand,
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         ModelScoutSubscriptionQuotaContext quota)
     {
         if (request.Weights is not null
@@ -274,15 +286,43 @@ public static class ModelScoutCandidateRanker
 
         if (demand.IsComplexOrHighStakes)
         {
-            if (IsFrontierClassForDemand(candidate, request.FunctionType))
+            if (IsFrontierClassForDemand(candidate, request.FunctionType, variant))
                 return candidate.IsLocal ? 0 : ChannelOrder(request, candidate, quota);
             return candidate.IsLocal ? 20 : 10 + ChannelOrder(request, candidate, quota);
         }
 
         if (demand.ConversationalAssistant)
-            return candidate.IsSubscription && !IsSubscriptionPressured(request, candidate, quota) ? 0 : 10;
+        {
+            var frontier = IsFrontierClassForDemand(candidate, request.FunctionType, variant);
+            if (candidate.IsSubscription && !IsSubscriptionPressured(request, candidate, quota))
+                return frontier ? 0 : 4;
+            if (!candidate.IsLocal)
+                return frontier ? 8 : 10;
+            return frontier ? 12 : 16;
+        }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Enforces single-resident local LLM discipline per local host (1 active
+    /// local generative LLM + 1 pinned embedding model). A secondary local model
+    /// on a host that already has a designated active local LLM ranks after both
+    /// the active local model and non-evicting remote routes unless the caller
+    /// explicitly requested it.
+    /// </summary>
+    private static int LocalResidentOrder(
+        ModelScoutRecommendationRequest request,
+        ModelScoutCandidate candidate)
+    {
+        if (!candidate.IsLocal || candidate.IsActiveLocalModel != false)
+            return 0;
+        if (!string.IsNullOrWhiteSpace(request.ExactModel)
+            && candidate.Model.Equals(request.ExactModel, StringComparison.OrdinalIgnoreCase))
+            return 0;
+        if (ModelScoutModelRequests.PreferenceIndex(request.ModelRequest, candidate.Provider, candidate.Model) != int.MaxValue)
+            return 0;
+        return 1;
     }
 
     /// <summary>
@@ -317,6 +357,7 @@ public static class ModelScoutCandidateRanker
         ModelScoutRecommendationRequest request,
         LlmResolvedTaskDemand demand,
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         ModelScoutSubscriptionQuotaContext quota,
         ModelScoutRouteLoadContext load)
     {
@@ -327,7 +368,7 @@ public static class ModelScoutCandidateRanker
         {
             if (demand.IsComplexOrHighStakes)
             {
-                notes.Add(IsFrontierClassForDemand(candidate, request.FunctionType)
+                notes.Add(IsFrontierClassForDemand(candidate, request.FunctionType, variant)
                     ? candidate.IsLocal ? "frontier-class (measured function evidence)" : "frontier-class remote route"
                     : candidate.IsLocal
                         ? "local categorical prior; ranks after frontier routes for this demand"
@@ -353,8 +394,18 @@ public static class ModelScoutCandidateRanker
                 notes.Add($"grows its {candidate.MaxContextTokens:N0}-token window toward {window:N0} to hold ~{demand.RequiredContextTokens:N0} tokens (reloads the model)");
         }
 
+        if (candidate.IsLocal && candidate.IsActiveLocalModel == true)
+            notes.Add("active local model");
+        else if (LocalResidentOrder(request, candidate) > 0)
+            notes.Add("secondary local model; ranks after the active local model to avoid VRAM swaps");
+
         if (demand.IsUserWaiting && candidate.IsLocal && load.TryGet(candidate.Provider, out var nodeLoad) && nodeLoad.InFlight > 0)
             notes.Add($"node busy: {nodeLoad.InFlight} in flight ({nodeLoad.InFlightBackground} background)");
+
+        if (variant is not null)
+            notes.Add(variant.IsEstimated
+                ? $"effort '{variant.Effort}' variant (estimated)"
+                : $"effort '{variant.Effort}' variant");
 
         return notes.Count == 0 ? null : string.Join("; ", notes);
     }
@@ -386,10 +437,13 @@ public static class ModelScoutCandidateRanker
     private static string? BasicRejectionReason(
         ModelScoutRecommendationRequest request,
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         decimal capabilityFloor,
         LlmResolvedTaskDemand demand)
     {
         if (!candidate.IsAvailable) return "provider/model is not currently available";
+        if (ModelScoutEffortPolicy.RejectionReason(request, candidate, variant) is { } effortIssue)
+            return effortIssue;
         if (ModelScoutModelRequests.Rejection(request.ModelRequest, candidate.Provider, candidate.Model,
                 candidate.SupportsToolUse, candidate.SupportsVision, candidate.SupportsStructuredOutput) is { } requirementIssue)
             return requirementIssue;
@@ -456,15 +510,16 @@ public static class ModelScoutCandidateRanker
         if (request.RequireMeasuredCapabilityScore
             && !ModelScoutCapabilityEvidence.IsMeasured(candidate.CapabilityEvidenceKind))
             return "a measured capability score is required; catalog or heuristic priors are not admissible";
-        if (candidate.CapabilityScore < capabilityFloor)
-            return $"capability {candidate.CapabilityScore:0.0} is below the {capabilityFloor:0.0} gate";
+        var effectiveCapability = ModelScoutEffortPolicy.EffectiveCapabilityScore(candidate, variant);
+        if (effectiveCapability < capabilityFloor)
+            return $"capability {effectiveCapability:0.0} is below the {capabilityFloor:0.0} gate";
         if (candidate.ReliabilityScore is { } reliability
             && (candidate.ReliabilitySampleCount is null or >= 5)
             && reliability < Math.Clamp(request.MinimumReliabilityScore, 0m, 1m))
             return $"measured reliability {reliability:P0} is below the {Math.Clamp(request.MinimumReliabilityScore, 0m, 1m):P0} gate";
         if (request.MaximumEstimatedCostUsd is { } maxCost)
         {
-            var cost = EffectiveCost(candidate);
+            var cost = EffectiveCost(request, candidate, variant);
             if (cost is null)
                 return "a hard cost limit was requested but this route has no verified cost";
             if (cost > maxCost)
@@ -565,12 +620,21 @@ public static class ModelScoutCandidateRanker
     /// </summary>
     private static decimal? ProjectedLatencyMs(
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         int estimatedOutputTokens)
     {
-        var targetOutputTokens = Math.Max(1, estimatedOutputTokens);
-        var hasTotalLatency = candidate.EstimatedLatencyMs is > 0;
-        var hasBaselineOutput = candidate.LatencySampleOutputTokens is > 0;
-        var hasThroughput = candidate.TokensPerSecond is > 0;
+        var effectiveOutputTokens = ModelScoutEffortPolicy.EffectiveEstimatedOutputTokens(
+            estimatedOutputTokens, variant);
+        var estimatedLatencyMs = variant?.EstimatedLatencyMs ?? candidate.EstimatedLatencyMs;
+        var sampleOutputTokens = variant?.EstimatedLatencyMs is not null
+            ? variant.LatencySampleOutputTokens
+            : candidate.LatencySampleOutputTokens;
+        var tokensPerSecond = variant?.TokensPerSecond ?? candidate.TokensPerSecond;
+
+        var targetOutputTokens = Math.Max(1, effectiveOutputTokens);
+        var hasTotalLatency = estimatedLatencyMs is > 0;
+        var hasBaselineOutput = sampleOutputTokens is > 0;
+        var hasThroughput = tokensPerSecond is > 0;
         if (!hasTotalLatency && !hasThroughput)
         {
             return null;
@@ -580,18 +644,18 @@ public static class ModelScoutCandidateRanker
         {
             if (hasTotalLatency && hasBaselineOutput)
             {
-                var baselineLatencyMs = candidate.EstimatedLatencyMs!.Value;
-                var baselineOutputTokens = candidate.LatencySampleOutputTokens!.Value;
+                var baselineLatencyMs = estimatedLatencyMs!.Value;
+                var baselineOutputTokens = sampleOutputTokens!.Value;
                 if (hasThroughput)
                 {
                     // Throughput is a decode measurement or a fitted response-time
                     // slope. Subtract only the baseline's measured generation share;
                     // the residual is the bounded startup/prefill estimate.
                     var measuredBaselineGenerationMs =
-                        baselineOutputTokens / candidate.TokensPerSecond!.Value * 1_000m;
+                        baselineOutputTokens / tokensPerSecond!.Value * 1_000m;
                     var nonGenerationMs = Math.Max(0m, baselineLatencyMs - measuredBaselineGenerationMs);
                     return nonGenerationMs
-                           + targetOutputTokens / candidate.TokensPerSecond.Value * 1_000m;
+                           + targetOutputTokens / tokensPerSecond.Value * 1_000m;
                 }
 
                 // Sparse/non-varying telemetry cannot separate startup from decode.
@@ -613,16 +677,16 @@ public static class ModelScoutCandidateRanker
             if (hasThroughput)
             {
                 var generationProjectionMs =
-                    targetOutputTokens / candidate.TokensPerSecond!.Value * 1_000m;
+                    targetOutputTokens / tokensPerSecond!.Value * 1_000m;
                 // A static/website total-latency row has no sampled output size, so
                 // its latency and throughput cannot safely be added. Preserve both
                 // as lower-bound evidence instead of double-counting either one.
                 return hasTotalLatency
-                    ? Math.Max(candidate.EstimatedLatencyMs!.Value, generationProjectionMs)
+                    ? Math.Max(estimatedLatencyMs!.Value, generationProjectionMs)
                     : generationProjectionMs;
             }
 
-            return candidate.EstimatedLatencyMs;
+            return estimatedLatencyMs;
         }
         catch (Exception ex) when (ex is OverflowException or DivideByZeroException)
         {
@@ -630,13 +694,15 @@ public static class ModelScoutCandidateRanker
             // malformed or arithmetically unsafe throughput/sample combinations;
             // retain a valid measured total latency when one exists.
             return hasTotalLatency
-                ? candidate.EstimatedLatencyMs
+                ? estimatedLatencyMs
                 : null;
         }
     }
 
     private static decimal CostScore(
+        ModelScoutRecommendationRequest request,
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         IReadOnlyList<decimal> costs,
         ModelScoutSubscriptionQuotaContext quota)
     {
@@ -645,10 +711,14 @@ public static class ModelScoutCandidateRanker
             quota.TryGetBurnFraction(candidate.Provider, out var burn);
             return ModelScoutCostPolicy.CapacityUtility(candidate.Provider, candidate.Model, burn);
         }
-        return BaseCostScore(candidate, costs);
+        return BaseCostScore(request, candidate, variant, costs);
     }
 
-    private static decimal BaseCostScore(ModelScoutCandidate candidate, IReadOnlyList<decimal> costs)
+    private static decimal BaseCostScore(
+        ModelScoutRecommendationRequest request,
+        ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
+        IReadOnlyList<decimal> costs)
     {
         // A subscription route has no marginal API bill, but different model
         // families consume meaningfully different amounts of finite quota. Use
@@ -659,15 +729,21 @@ public static class ModelScoutCandidateRanker
             return ModelScoutCostPolicy.CapacityUtility(candidate.Provider, candidate.Model);
         }
 
-        var cost = EffectiveCost(candidate);
+        var cost = EffectiveCost(request, candidate, variant);
         if (cost is null) return 0.25m;
         return InverseNormalize(cost.Value, costs);
     }
 
     private static decimal CapabilityScore(
         ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant,
         ModelScoutRoutingPrior? prior)
     {
+        if (variant?.CapabilityScore is { } variantScore)
+        {
+            return Clamp01(variantScore / 100m);
+        }
+
         if (ModelScoutCapabilityEvidence.IsMeasured(candidate.CapabilityEvidenceKind)
             || prior is null)
         {
@@ -683,19 +759,28 @@ public static class ModelScoutCandidateRanker
         };
     }
 
-    private static decimal? EffectiveCost(ModelScoutCandidate candidate)
-        => candidate.IsLocal || candidate.IsSubscription ? 0m : candidate.EstimatedCostUsd;
+    private static decimal? EffectiveCost(
+        ModelScoutRecommendationRequest request,
+        ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant)
+        => ModelScoutEffortPolicy.EffectiveCost(request, candidate, variant);
 
-    private static decimal EvidenceConfidence(ModelScoutRecommendationRequest request, ModelScoutCandidate candidate)
+    private static decimal EvidenceConfidence(
+        ModelScoutRecommendationRequest request,
+        ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant)
     {
-        if (!EvidenceIsCurrent(candidate)) return 0.25m;
-        if (string.Equals(
-                ModelScoutFunctionEvidence.NormalizeFunctionType(candidate.EvidenceFunctionType),
-                ModelScoutFunctionEvidence.NormalizeFunctionType(request.FunctionType),
-                StringComparison.OrdinalIgnoreCase)) return 1m;
-        if (!string.IsNullOrWhiteSpace(candidate.EvidenceFunctionType)) return 0.60m;
-        if (candidate.EvidenceSource?.Contains("heuristic", StringComparison.OrdinalIgnoreCase) == true) return 0.45m;
-        return 0.75m;
+        decimal baseConfidence;
+        if (!EvidenceIsCurrent(candidate)) baseConfidence = 0.25m;
+        else if (string.Equals(
+                     ModelScoutFunctionEvidence.NormalizeFunctionType(candidate.EvidenceFunctionType),
+                     ModelScoutFunctionEvidence.NormalizeFunctionType(request.FunctionType),
+                     StringComparison.OrdinalIgnoreCase)) baseConfidence = 1m;
+        else if (!string.IsNullOrWhiteSpace(candidate.EvidenceFunctionType)) baseConfidence = 0.60m;
+        else if (candidate.EvidenceSource?.Contains("heuristic", StringComparison.OrdinalIgnoreCase) == true) baseConfidence = 0.45m;
+        else baseConfidence = 0.75m;
+
+        return variant is { IsEstimated: true } ? baseConfidence * 0.80m : baseConfidence;
     }
 
     private static decimal InverseNormalize(decimal value, IReadOnlyList<decimal> values)
@@ -748,32 +833,40 @@ public static class ModelScoutCandidateRanker
         ModelScoutRouteLoadContext load)
     {
         var c = selected.Candidate;
+        var variant = ModelScoutEffortPolicy.ResolveVariant(request, c);
         var prior = CompleteRoutingPrior(c);
-        var projectedLatency = ProjectedLatencyMs(c, request.EstimatedOutputTokens);
+        var projectedLatency = ProjectedLatencyMs(c, variant, request.EstimatedOutputTokens);
+        var effectiveOutputTokens = ModelScoutEffortPolicy.EffectiveEstimatedOutputTokens(
+            request.EstimatedOutputTokens, variant);
+        var effectiveLatencyMs = variant?.EstimatedLatencyMs ?? c.EstimatedLatencyMs;
+        var effectiveSampleOutputTokens = variant?.EstimatedLatencyMs is not null
+            ? variant.LatencySampleOutputTokens
+            : c.LatencySampleOutputTokens;
+        var effectiveThroughput = variant?.TokensPerSecond ?? c.TokensPerSecond;
         var queueText = QueueWaitMs(c, projectedLatency, demand, load) is { } queueMs
             ? $"; about {queueMs / 1_000m:0} s of queued work ahead on this node"
             : string.Empty;
-        var speedEvidence = c.EstimatedLatencyMs is { } sampledLatency
-                            && c.LatencySampleOutputTokens is { } sampledOutput
+        var speedEvidence = effectiveLatencyMs is { } sampledLatency
+                            && effectiveSampleOutputTokens is { } sampledOutput
             ? $"{projectedLatency:0} ms projected for "
-              + $"{Math.Max(1, request.EstimatedOutputTokens):N0} output tokens from a "
+              + $"{effectiveOutputTokens:N0} output tokens from a "
               + $"{sampledLatency:0} ms/{sampledOutput:0} token successful baseline"
-              + (c.TokensPerSecond is { } fittedThroughput
+              + (effectiveThroughput is { } fittedThroughput
                   ? $" and {fittedThroughput:0.0} tok/s measured throughput"
                   : string.Empty)
-            : c.EstimatedLatencyMs is { } latency
-                ? c.TokensPerSecond is { } staticThroughput
+            : effectiveLatencyMs is { } latency
+                ? effectiveThroughput is { } staticThroughput
                     ? $"{projectedLatency:0} ms projected for "
-                      + $"{Math.Max(1, request.EstimatedOutputTokens):N0} output tokens from "
+                      + $"{effectiveOutputTokens:N0} output tokens from "
                       + $"{latency:0} ms total-latency and {staticThroughput:0.0} tok/s evidence"
                     : $"{latency:0} ms total-response latency (sample output size unavailable)"
-                : c.TokensPerSecond is { } throughput
+                : effectiveThroughput is { } throughput
                     ? $"{throughput:0.0} tok/s projected across "
-                      + $"{Math.Max(1, request.EstimatedOutputTokens):N0} output tokens"
+                      + $"{effectiveOutputTokens:N0} output tokens"
                     : prior is not null
                         ? $"{prior.Speed.ToString().ToLowerInvariant()} categorical prior"
                         : "unknown speed";
-        var costEvidence = c.EstimatedCostUsd is { } measuredCost
+        var costEvidence = EffectiveCost(request, c, variant) is { } measuredCost
             ? $"estimated request cost {measuredCost:C4}"
             : prior is not null
                 ? $"{prior.CapacityEfficiency.ToString().ToLowerInvariant()} categorical subscription-capacity efficiency"
@@ -797,12 +890,12 @@ public static class ModelScoutCandidateRanker
         var workload = LlmWorkloadPolicy.Resolve(request.Workload, request.Interactivity, request.FunctionType);
         var qualityDegraded = request.Weights is null
                               && LlmWorkloadPolicy.PrefersHighQuality(workload, request.Tier)
-                              && !HasPreferredQualityEvidence(c);
+                              && !HasPreferredQualityEvidence(c, variant);
         var demandText = $"; demand {demand.Class}"
                          + (demand.Signals.Count == 0 ? string.Empty : $" ({string.Join(", ", demand.Signals)})")
                          + $" ({LlmTaskDemandPolicy.Version})";
         var noteText = string.IsNullOrWhiteSpace(selected.RankingNote) ? string.Empty : $"; {selected.RankingNote}";
-        return $"Selected {c.Provider}/{c.Model}: capability {c.CapabilityScore:0.0}, "
+        return $"Selected {c.Provider}/{c.Model}: capability {ModelScoutEffortPolicy.EffectiveCapabilityScore(c, variant):0.0}, "
              + $"speed {speedEvidence}, cost basis {costEvidence}{qualityEvidence}, "
              + $"score {selected.Score.Total:0.000} with capability/speed/cost weights "
              + $"{weights.Capability:0.00}/{weights.Speed:0.00}/{weights.Cost:0.00}; "
@@ -818,9 +911,11 @@ public static class ModelScoutCandidateRanker
     private static ModelScoutRoutingPrior? CompleteRoutingPrior(ModelScoutCandidate candidate)
         => candidate.RoutingPrior is { IsComplete: true } prior ? prior : null;
 
-    private static bool HasPreferredQualityEvidence(ModelScoutCandidate candidate)
+    private static bool HasPreferredQualityEvidence(
+        ModelScoutCandidate candidate,
+        ModelScoutEffortVariantEvidence? variant = null)
         => ModelScoutCapabilityEvidence.IsMeasured(candidate.CapabilityEvidenceKind)
-            ? candidate.CapabilityScore >= 90m
+            ? ModelScoutEffortPolicy.EffectiveCapabilityScore(candidate, variant) >= 90m
             : CompleteRoutingPrior(candidate)?.Quality is ModelScoutRelativeQualityPrior.Standard
                 or ModelScoutRelativeQualityPrior.High;
 

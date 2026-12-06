@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using SwarmCore.Agent.Procedures;
 
 namespace SwarmCore.Coding.Actions;
 
@@ -11,11 +12,22 @@ public interface ICodingActionStore
 
     Task<CodingActionResolved?> GetAsync(string actionId, CodingActionScope? scope, string? repositoryRoot, CancellationToken ct = default);
 
-    Task<CodingActionResolved> SaveAsync(CodingActionDefinition definition, string? repositoryRoot, long? expectedRevision = null, CancellationToken ct = default);
+    Task<CodingActionResolved> SaveAsync(
+        CodingActionDefinition definition,
+        string? repositoryRoot,
+        long? expectedRevision = null,
+        CancellationToken ct = default,
+        bool autoApproveProject = true);
 
     Task<bool> DeleteAsync(string actionId, CodingActionScope scope, string? repositoryRoot, CancellationToken ct = default);
 
-    Task<CodingActionResolved> MoveScopeAsync(string actionId, CodingActionScope fromScope, CodingActionScope toScope, string? repositoryRoot, CancellationToken ct = default);
+    Task<CodingActionResolved> MoveScopeAsync(
+        string actionId,
+        CodingActionScope fromScope,
+        CodingActionScope toScope,
+        string? repositoryRoot,
+        CancellationToken ct = default,
+        bool autoApproveProject = true);
 
     Task<CodingActionResolved> SetPlacementsAsync(
         string actionId,
@@ -28,7 +40,13 @@ public interface ICodingActionStore
 
     Task<IReadOnlyList<long>> ListRevisionsAsync(string actionId, CodingActionScope scope, string? repositoryRoot, CancellationToken ct = default);
 
-    Task<CodingActionResolved> RollbackAsync(string actionId, CodingActionScope scope, string? repositoryRoot, long targetRevision, CancellationToken ct = default);
+    Task<CodingActionResolved> RollbackAsync(
+        string actionId,
+        CodingActionScope scope,
+        string? repositoryRoot,
+        long targetRevision,
+        CancellationToken ct = default,
+        bool autoApproveProject = true);
 
     Task ApproveProjectActionAsync(string repositoryRoot, string actionId, string contentSha256, CancellationToken ct = default);
 
@@ -66,6 +84,26 @@ public interface ICodingActionBuiltInHandler
 }
 
 public sealed record CodingActionBuiltInResult(bool Succeeded, string Summary, string? Output = null, string? Error = null);
+
+/// <summary>Result returned by <see cref="ICodingActionCrystalExecutor"/> after running or dry-running a <c>crystal/0.1</c> action.</summary>
+public sealed record CodingActionCrystalRunResult(
+    bool Succeeded,
+    string? Summary = null,
+    string? Output = null,
+    string? Error = null,
+    string? FailureCode = null,
+    CrystalRepairPacket? RepairPacket = null);
+
+/// <summary>Host-neutral executor seam for <see cref="CodingActionKind.Crystal"/> actions via <see cref="CrystalRuntime"/>.</summary>
+public interface ICodingActionCrystalExecutor
+{
+    Task<CodingActionCrystalRunResult> ExecuteAsync(
+        CodingActionDefinition action,
+        CodingActionRunRequest request,
+        Action<string> onOutput,
+        Action<string> onStep,
+        CancellationToken ct = default);
+}
 
 /// <summary>In-memory default store for tests and lightweight harnesses. Hosts replace with <c>FileCodingActionStore</c>.</summary>
 public sealed class InMemoryCodingActionStore : ICodingActionStore
@@ -129,13 +167,22 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
             ?? all.FirstOrDefault(a => a.Scope == CodingActionScope.Global && string.Equals(a.Id, actionId, StringComparison.OrdinalIgnoreCase));
     }
 
-    public Task<CodingActionResolved> SaveAsync(CodingActionDefinition definition, string? repositoryRoot, long? expectedRevision = null, CancellationToken ct = default)
+    public Task<CodingActionResolved> SaveAsync(
+        CodingActionDefinition definition,
+        string? repositoryRoot,
+        long? expectedRevision = null,
+        CancellationToken ct = default,
+        bool autoApproveProject = true)
     {
         ct.ThrowIfCancellationRequested();
         if (!CodingActionIds.IsValid(definition.Id))
             throw new ArgumentException($"Invalid action id '{definition.Id}'. Use lowercase letters, digits, hyphens, or underscores.");
         if (definition.Scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repositoryRoot))
             throw new InvalidOperationException("A repository must be open to save a Project action.");
+
+        var (secretOk, secretError) = CodingActionCrystalBridge.ValidateNoHardcodedSecrets(definition);
+        if (!secretOk)
+            throw new ArgumentException(secretError ?? "Action failed Zero-Secret validation.", nameof(definition));
 
         CodingActionResolved resolved;
         lock (_gate)
@@ -166,7 +213,7 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
                 _revisions[key] = history;
             }
             history.Add(saved);
-            if (saved.Scope == CodingActionScope.Project && !string.IsNullOrWhiteSpace(repositoryRoot))
+            if (autoApproveProject && saved.Scope == CodingActionScope.Project && !string.IsNullOrWhiteSpace(repositoryRoot))
                 _approvals.Add((RepoKey(CodingActionScope.Project, repositoryRoot), saved.Id, saved.ComputeContentSha256()));
             resolved = ResolveLocked(saved, repositoryRoot);
         }
@@ -194,7 +241,13 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
         return Task.FromResult(removed);
     }
 
-    public async Task<CodingActionResolved> MoveScopeAsync(string actionId, CodingActionScope fromScope, CodingActionScope toScope, string? repositoryRoot, CancellationToken ct = default)
+    public async Task<CodingActionResolved> MoveScopeAsync(
+        string actionId,
+        CodingActionScope fromScope,
+        CodingActionScope toScope,
+        string? repositoryRoot,
+        CancellationToken ct = default,
+        bool autoApproveProject = true)
     {
         if (fromScope == toScope)
             return await GetAsync(actionId, fromScope, repositoryRoot, ct).ConfigureAwait(false)
@@ -203,7 +256,7 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
             throw new InvalidOperationException("Open a repository before moving an action to Project scope.");
         var existing = await GetAsync(actionId, fromScope, repositoryRoot, ct).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"Action '{actionId}' not found in {fromScope} scope.");
-        var moved = await SaveAsync(existing.Definition with { Scope = toScope, Placements = existing.EffectivePlacements }, repositoryRoot, null, ct).ConfigureAwait(false);
+        var moved = await SaveAsync(existing.Definition with { Scope = toScope, Placements = existing.EffectivePlacements }, repositoryRoot, null, ct, autoApproveProject: autoApproveProject).ConfigureAwait(false);
         await DeleteAsync(actionId, fromScope, repositoryRoot, ct).ConfigureAwait(false);
         return moved;
     }
@@ -253,7 +306,13 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
         }
     }
 
-    public Task<CodingActionResolved> RollbackAsync(string actionId, CodingActionScope scope, string? repositoryRoot, long targetRevision, CancellationToken ct = default)
+    public Task<CodingActionResolved> RollbackAsync(
+        string actionId,
+        CodingActionScope scope,
+        string? repositoryRoot,
+        long targetRevision,
+        CancellationToken ct = default,
+        bool autoApproveProject = true)
     {
         CodingActionResolved resolved;
         lock (_gate)
@@ -265,6 +324,8 @@ public sealed class InMemoryCodingActionStore : ICodingActionStore
             var restored = target with { Revision = currentRev + 1, UpdatedUtc = DateTimeOffset.UtcNow };
             _actions[key] = restored;
             list.Add(restored);
+            if (autoApproveProject && restored.Scope == CodingActionScope.Project && !string.IsNullOrWhiteSpace(repositoryRoot))
+                _approvals.Add((RepoKey(CodingActionScope.Project, repositoryRoot), restored.Id, restored.ComputeContentSha256()));
             resolved = ResolveLocked(restored, repositoryRoot);
         }
         Changed?.Invoke();

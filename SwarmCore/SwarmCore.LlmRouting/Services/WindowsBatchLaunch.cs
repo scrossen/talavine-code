@@ -24,11 +24,30 @@ public static class WindowsBatchLaunch
     /// batch file re-reads its arguments as command text, so such a value cannot be passed through it safely.
     /// </summary>
     public static void Configure(ProcessStartInfo startInfo, string batchFile, IReadOnlyList<string> arguments)
+        => ConfigureCore(startInfo, batchFile, arguments, interactiveConsole: false);
+
+    /// <summary>
+    /// Configures <paramref name="startInfo"/> to run <paramref name="executablePath"/> with
+    /// <paramref name="arguments"/> inside a visible Windows interactive console (<c>cmd.exe /k</c>)
+    /// using the same inert environment-variable bridge so both native executables and <c>.cmd</c>
+    /// shims receive their exact environment and keep any sign-in prompts or URLs visible.
+    /// </summary>
+    internal static void ConfigureInteractiveConsole(
+        ProcessStartInfo startInfo,
+        string executablePath,
+        IReadOnlyList<string> arguments)
+        => ConfigureCore(startInfo, executablePath, arguments, interactiveConsole: true);
+
+    private static void ConfigureCore(
+        ProcessStartInfo startInfo,
+        string targetPath,
+        IReadOnlyList<string> arguments,
+        bool interactiveConsole)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
-        ArgumentException.ThrowIfNullOrWhiteSpace(batchFile);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
         ArgumentNullException.ThrowIfNull(arguments);
-        ValidateBatchValue(batchFile, nameof(batchFile));
+        ValidateBatchValue(targetPath, nameof(targetPath));
         foreach (var argument in arguments)
         {
             ValidateBatchValue(argument, nameof(arguments));
@@ -70,25 +89,27 @@ public static class WindowsBatchLaunch
         const int commandLimit = 8191;
         const int envelopeCharacters = 22;
         var clearCharacters = variables.Sum(variable => $"set \"{variable}=\" & ".Length);
-        var expandedCharacters = (long)clearCharacters + batchFile.Length + 2
+        var expandedCharacters = (long)clearCharacters + targetPath.Length + 2
             + arguments.Sum(argument => (long)argument.Length + 3);
         if (command.Length + envelopeCharacters > commandLimit || expandedCharacters + envelopeCharacters > commandLimit)
             throw new ArgumentException("This batch-backed CLI invocation exceeds the Windows command limit. Select the CLI's native executable or reduce its arguments without removing required controls.", nameof(arguments));
 
         startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec")
                              ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
-        startInfo.CreateNoWindow = true;
+        startInfo.UseShellExecute = false;
+        startInfo.CreateNoWindow = !interactiveConsole;
         startInfo.ArgumentList.Clear();
-        startInfo.Environment[executableVariable] = batchFile;
+        startInfo.Environment[executableVariable] = targetPath;
         for (var index = 0; index < arguments.Count; index++) startInfo.Environment[variables[index + 1]] = arguments[index];
 
-        // cmd.exe parses the text after /c from its raw command line rather
-        // than with the normal CommandLineToArgvW rules. Supplying this final
-        // command through ArgumentList causes .NET's normal quote escaping to
-        // surface literal backslashes to cmd. The raw string is safe here: it
-        // contains only the internally generated hexadecimal variable prefix;
-        // all external values remain in the environment bridge above.
-        startInfo.Arguments = $"/d /v:off /s /c \"{command}\"";
+        // cmd.exe parses the text after /c (or /k for interactive consoles) from
+        // its raw command line rather than with the normal CommandLineToArgvW rules.
+        // Supplying this final command through ArgumentList causes .NET's normal
+        // quote escaping to surface literal backslashes to cmd. The raw string is
+        // safe here: it contains only the internally generated hexadecimal variable
+        // prefix; all external values remain in the environment bridge above.
+        var shellSwitch = interactiveConsole ? "/k" : "/c";
+        startInfo.Arguments = $"/d /v:off /s {shellSwitch} \"{command}\"";
     }
 
     private static void ValidateBatchValue(string value, string parameterName)

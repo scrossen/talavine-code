@@ -19,4 +19,25 @@ public sealed class SessionWelcomeTests : BunitContext
 
         Assert.Equal(["/goal "], drafts);
     }
+
+    [Fact]
+    public async Task Empty_no_project_welcome_exposes_open_and_new_project_actions()
+    {
+        var opened = 0;
+        var component = Render<SessionWelcome>(parameters => parameters
+            .Add(p => p.HasProject, false)
+            .Add(p => p.OnOpenProject, () => { opened++; }));
+
+        var openButton = component.FindAll("button").Single(b => b.TextContent.Trim() == "Open project…");
+        await openButton.ClickAsync(new());
+        Assert.Equal(1, opened);
+
+        var newProjectLink = component.FindAll("a").Single(a => a.TextContent.Trim() == "New project…");
+        Assert.Equal("/new-project", newProjectLink.GetAttribute("href"));
+
+        component.Render(parameters => parameters
+            .Add(p => p.HasProject, true)
+            .Add(p => p.OnOpenProject, () => { opened++; }));
+        Assert.Empty(component.FindAll(".sess-hello__actions"));
+    }
 }

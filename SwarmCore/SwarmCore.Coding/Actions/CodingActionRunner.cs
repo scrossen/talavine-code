@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.Processes;
+using SwarmCore.Abstractions.Security;
+using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding.Tools;
 using SwarmCore.Scripting;
 using SwarmCore.Services.Abstractions;
@@ -10,7 +12,7 @@ using SwarmCore.Services.Abstractions;
 namespace SwarmCore.Coding.Actions;
 
 /// <summary>
-/// Host-neutral execution engine for Talavine Code Actions (Command pipelines, C# scripts, and Built-in handlers).
+/// Host-neutral execution engine for Talavine Code Actions (Command pipelines, C# scripts, Agent Crystals, and Built-in handlers).
 /// Tracks active runs, streams live progress, supports Stop/cancellation with process-tree cleanup,
 /// redacts vault secrets, and keeps bounded recent run history.
 /// </summary>
@@ -25,6 +27,7 @@ public sealed partial class CodingActionRunner
     private readonly Func<ICodingActionLlmCallback?> _llm;
     private readonly Func<ICodingActionBackgroundStarter?> _background;
     private readonly Func<ICodingActionBuiltInHandler?> _builtIn;
+    private readonly Func<ICodingActionCrystalExecutor?> _crystalExecutor;
 
     private readonly ConcurrentDictionary<string, ActiveRun> _active = new(StringComparer.Ordinal);
     private readonly object _historyGate = new();
@@ -36,7 +39,8 @@ public sealed partial class CodingActionRunner
         Func<ICredentialStore?>? credentials = null,
         Func<ICodingActionLlmCallback?>? llm = null,
         Func<ICodingActionBackgroundStarter?>? background = null,
-        Func<ICodingActionBuiltInHandler?>? builtIn = null)
+        Func<ICodingActionBuiltInHandler?>? builtIn = null,
+        Func<ICodingActionCrystalExecutor?>? crystalExecutor = null)
     {
         _store = store;
         _scriptHost = scriptHost ?? new CodingActionScriptHost();
@@ -44,6 +48,7 @@ public sealed partial class CodingActionRunner
         _llm = llm ?? (() => null);
         _background = background ?? (() => null);
         _builtIn = builtIn ?? (() => null);
+        _crystalExecutor = crystalExecutor ?? (() => null);
     }
 
     /// <summary>Raised whenever any action run starts, logs output, changes step, finishes, or stops.</summary>
@@ -123,8 +128,9 @@ public sealed partial class CodingActionRunner
 
         var def = resolved.Definition;
 
-        // Project actions from an untrusted repo require one-time approval for their exact content SHA-256.
-        if (resolved.NeedsRepoApproval && !request.DryRun && !request.BypassRepoApproval)
+        // Project actions from an untrusted repo require one-time approval for their exact content SHA-256
+        // even for DryRun so unapproved repo definitions cannot probe preconditions/env/files before approval.
+        if (resolved.NeedsRepoApproval && !request.BypassRepoApproval)
         {
             var pending = new CodingActionRunProgress
             {
@@ -140,6 +146,7 @@ public sealed partial class CodingActionRunner
                 StartedUtc = started,
                 EndedUtc = DateTimeOffset.UtcNow,
                 ApprovalSha256 = resolved.ContentSha256,
+                PendingArguments = ScrubPendingArguments(request.Arguments, redactor: null),
             };
             RecordProgress(pending);
             return ToResult(pending);
@@ -281,7 +288,7 @@ public sealed partial class CodingActionRunner
         void AppendOutput(string text)
         {
             if (string.IsNullOrEmpty(text)) return;
-            var safe = secrets.Redact(text);
+            var safe = CredentialPatterns.Scrub(secrets.Redact(text), "[redacted]");
             string snapshot;
             lock (outputGate)
             {
@@ -308,7 +315,7 @@ public sealed partial class CodingActionRunner
 
         async Task<string?> ReadSecretAsync(string secretName)
         {
-            if (def.SecretRefs.Count > 0 && !def.SecretRefs.Contains(secretName, StringComparer.OrdinalIgnoreCase))
+            if (!def.SecretRefs.Contains(secretName, StringComparer.OrdinalIgnoreCase))
                 throw new InvalidOperationException($"Secret '{secretName}' is not declared in this action's secretRefs.");
             var store = _credentials();
             if (store is null) return null;
@@ -323,7 +330,8 @@ public sealed partial class CodingActionRunner
             string? workingDir,
             int? timeoutSeconds,
             IReadOnlyDictionary<string, string>? env,
-            bool continueOnError)
+            bool continueOnError,
+            bool expandSecrets)
         {
             var resolvedDir = string.IsNullOrWhiteSpace(workingDir)
                 ? workingRoot
@@ -336,24 +344,33 @@ public sealed partial class CodingActionRunner
                 return new ActionProcessResult(0, line, "");
             }
 
-            // Expand any {{secret:name}} references in arguments or environment values.
+            // Expand any {{secret:name}} references in arguments or environment values only when requested
+            // (command pipelines already expand secrets in the single-pass template scanner so caller arguments
+            // cannot inject second-order {{secret:...}} tokens).
             var expandedArgs = new string[args.Count];
             for (var i = 0; i < args.Count; i++)
-                expandedArgs[i] = await ExpandSecretsAsync(args[i], ReadSecretAsync).ConfigureAwait(false);
+                expandedArgs[i] = expandSecrets
+                    ? await ExpandSecretsAsync(args[i], ReadSecretAsync).ConfigureAwait(false)
+                    : args[i];
 
             Dictionary<string, string>? expandedEnv = null;
             if (env is not null && env.Count > 0)
             {
                 expandedEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var (k, v) in env)
-                    expandedEnv[k] = await ExpandSecretsAsync(v, ReadSecretAsync).ConfigureAwait(false);
+                    expandedEnv[k] = expandSecrets
+                        ? await ExpandSecretsAsync(v, ReadSecretAsync).ConfigureAwait(false)
+                        : v;
             }
 
             AppendOutput($"> {secrets.Redact(CodingActionShell.QuoteCommandLine(executable, expandedArgs))}\n");
 
             var timeout = TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds ?? def.TimeoutSeconds, 5, 3600));
             var result = await RunChildProcessAsync(executable, expandedArgs, resolvedDir, expandedEnv, timeout, AppendOutput, linkedCts.Token).ConfigureAwait(false);
-            var safeResult = new ActionProcessResult(result.ExitCode, secrets.Redact(result.Stdout), secrets.Redact(result.Stderr));
+            var safeResult = new ActionProcessResult(
+                result.ExitCode,
+                CredentialPatterns.Scrub(secrets.Redact(result.Stdout), "[redacted]"),
+                CredentialPatterns.Scrub(secrets.Redact(result.Stderr), "[redacted]"));
             if (!safeResult.Succeeded && !continueOnError)
             {
                 var reason = string.IsNullOrWhiteSpace(safeResult.Stderr) ? safeResult.Stdout : safeResult.Stderr;
@@ -416,8 +433,17 @@ public sealed partial class CodingActionRunner
         {
             if (def.Kind == CodingActionKind.Commands)
             {
-                await ExecuteCommandPipelineAsync(def, workingRoot, request.RepositoryRoot ?? workingRoot, boundArgs,
-                    SetStep, ExecuteProcessAsync, StartBackgroundAsync, linkedCts.Token).ConfigureAwait(false);
+                await ExecuteCommandPipelineAsync(
+                    def,
+                    workingRoot,
+                    request.RepositoryRoot ?? workingRoot,
+                    boundArgs,
+                    expandSecrets: !request.DryRun,
+                    ReadSecretAsync,
+                    SetStep,
+                    (exe, stepArgs, wd, timeoutSec, env, cont) => ExecuteProcessAsync(exe, stepArgs, wd, timeoutSec, env, cont, expandSecrets: false),
+                    StartBackgroundAsync,
+                    linkedCts.Token).ConfigureAwait(false);
             }
             else if (def.Kind == CodingActionKind.CSharp)
             {
@@ -429,7 +455,7 @@ public sealed partial class CodingActionRunner
                     boundArgs,
                     request.DryRun,
                     linkedCts.Token,
-                    ExecuteProcessAsync,
+                    (exe, stepArgs, wd, timeoutSec, env, cont) => ExecuteProcessAsync(exe, stepArgs, wd, timeoutSec, env, cont, expandSecrets: true),
                     StartBackgroundAsync,
                     AskAiAsync,
                     ReadSecretAsync,
@@ -447,6 +473,89 @@ public sealed partial class CodingActionRunner
                 {
                     customSummary = secrets.Redact(returnedText.Trim());
                 }
+            }
+            else if (def.Kind == CodingActionKind.Crystal)
+            {
+                if (string.IsNullOrWhiteSpace(def.CrystalJson))
+                {
+                    throw new ActionCrystalFailedException(
+                        $"Crystal action '{def.Name}' has no crystal/0.1 definition.",
+                        "schema_invalid",
+                        null);
+                }
+                if (!CrystalCodec.TryParse(def.CrystalJson, out _, out var validation))
+                {
+                    var errMsg = $"Invalid crystal/0.1 definition ({validation.FirstFailureCode ?? "schema_invalid"}): {string.Join("; ", validation.Errors)}";
+                    throw new ActionCrystalFailedException(errMsg, validation.FirstFailureCode ?? "schema_invalid", null);
+                }
+
+                var executor = _crystalExecutor()
+                    ?? throw new ActionCrystalFailedException(
+                        $"Crystal executor is not available in this host to run '{def.Name}'.",
+                        "executor_unavailable",
+                        null);
+
+                // Omit empty/whitespace optional parameter values before forwarding into Crystal typed inputs.
+                var crystalArgs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (k, v) in boundArgs)
+                {
+                    if (!string.IsNullOrWhiteSpace(v))
+                        crystalArgs[k] = v;
+                }
+
+                SetStep(request.DryRun ? "Running Crystal pre-flight…" : "Running Crystal (0 tokens)…");
+                using var crystalTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+                crystalTimeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(def.TimeoutSeconds, 5, 3600)));
+
+                CodingActionCrystalRunResult crystalResult;
+                try
+                {
+                    crystalResult = await executor.ExecuteAsync(
+                        def,
+                        request with { WorkingRoot = workingRoot, Arguments = crystalArgs },
+                        AppendOutput,
+                        SetStep,
+                        crystalTimeoutCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!linkedCts.IsCancellationRequested)
+                {
+                    throw new ActionCrystalFailedException(
+                        $"Crystal '{def.Name}' timed out after {Math.Clamp(def.TimeoutSeconds, 5, 3600)}s.",
+                        "timeout",
+                        null);
+                }
+
+                if (!string.IsNullOrWhiteSpace(crystalResult.Output))
+                    AppendOutput(crystalResult.Output);
+
+                if (!crystalResult.Succeeded && string.Equals(crystalResult.FailureCode, "confirmation_required", StringComparison.Ordinal))
+                {
+                    var confirmNeeded = UpdateActive(active, p => p with
+                    {
+                        Status = CodingActionRunStatus.NeedsApproval,
+                        StepLabel = "Confirmation required",
+                        Summary = $"Confirmation required to run {def.Name}.",
+                        Error = CredentialPatterns.Scrub(secrets.Redact(crystalResult.Error ?? $"Crystal '{def.Name}' requires explicit confirmation before running."), "[redacted]"),
+                        NeedsConfirmation = true,
+                        PendingArguments = ScrubPendingArguments(crystalArgs, secrets),
+                        FailureCode = "confirmation_required",
+                        LlmCalls = 0,
+                        EndedUtc = DateTimeOffset.UtcNow,
+                    });
+                    _active.TryRemove(runId, out _);
+                    return ToResult(confirmNeeded);
+                }
+
+                if (!crystalResult.Succeeded)
+                {
+                    throw new ActionCrystalFailedException(
+                        crystalResult.Error ?? $"Crystal '{def.Name}' failed ({crystalResult.FailureCode ?? "failed"}).",
+                        crystalResult.FailureCode,
+                        crystalResult.RepairPacket);
+                }
+
+                if (!string.IsNullOrWhiteSpace(crystalResult.Summary))
+                    customSummary = CredentialPatterns.Scrub(secrets.Redact(crystalResult.Summary), "[redacted]");
             }
 
             var finalStatus = backgroundShellId is not null && !request.DryRun
@@ -484,9 +593,26 @@ public sealed partial class CodingActionRunner
             _active.TryRemove(runId, out _);
             return ToResult(canceled);
         }
+        catch (ActionCrystalFailedException ex)
+        {
+            var safeError = CredentialPatterns.Scrub(secrets.Redact(ex.Message), "[redacted]");
+            var failed = UpdateActive(active, p => p with
+            {
+                Status = CodingActionRunStatus.Failed,
+                StepLabel = ex.FailureCode is not null ? $"Failed ({ex.FailureCode})" : "Failed",
+                Summary = $"{def.Name} failed.",
+                Error = safeError,
+                FailureCode = ex.FailureCode,
+                RepairPacket = ex.RepairPacket,
+                LlmCalls = 0,
+                EndedUtc = DateTimeOffset.UtcNow,
+            });
+            _active.TryRemove(runId, out _);
+            return ToResult(failed);
+        }
         catch (Exception ex)
         {
-            var safeError = secrets.Redact(ex.Message);
+            var safeError = CredentialPatterns.Scrub(secrets.Redact(ex.Message), "[redacted]");
             var failed = UpdateActive(active, p => p with
             {
                 Status = CodingActionRunStatus.Failed,
@@ -506,6 +632,8 @@ public sealed partial class CodingActionRunner
         string workingRoot,
         string repoRoot,
         IReadOnlyDictionary<string, string> args,
+        bool expandSecrets,
+        Func<string, Task<string?>> readSecret,
         Action<string> setStep,
         Func<string, IReadOnlyList<string>, string?, int?, IReadOnlyDictionary<string, string>?, bool, Task<ActionProcessResult>> runProcess,
         Func<string, IReadOnlyList<string>, string?, string?, bool, Task<CodingActionBackgroundStartResult>> startBackground,
@@ -518,29 +646,110 @@ public sealed partial class CodingActionRunner
         string? cachedBranch = null;
         string? cachedDefaultBranch = null;
 
-        async Task<string> ExpandTemplateAsync(string raw)
+        async Task<string> ExpandTemplateAsync(string raw, bool allowSecrets)
         {
             if (string.IsNullOrEmpty(raw) || !raw.Contains('{')) return raw;
-            var result = raw
-                .Replace("{repo}", repoRoot, StringComparison.OrdinalIgnoreCase)
-                .Replace("{workingRoot}", workingRoot, StringComparison.OrdinalIgnoreCase);
 
-            if (result.Contains("{branch}", StringComparison.OrdinalIgnoreCase))
+            var sb = new StringBuilder(raw.Length + 32);
+            var i = 0;
+            while (i < raw.Length)
             {
-                cachedBranch ??= await ProbeGitAsync(workingRoot, ["rev-parse", "--abbrev-ref", "HEAD"], ct).ConfigureAwait(false);
-                result = result.Replace("{branch}", cachedBranch, StringComparison.OrdinalIgnoreCase);
+                if (raw[i] == '{')
+                {
+                    // Single-pass handling of {{secret:name}} directly from the static template.
+                    // Caller arguments are appended directly and NEVER re-scanned, eliminating second-order secret injection.
+                    if (i + 1 < raw.Length && raw[i + 1] == '{')
+                    {
+                        var closeDouble = raw.IndexOf("}}", i + 2, StringComparison.Ordinal);
+                        if (closeDouble >= 0)
+                        {
+                            var doubleToken = raw[i..(closeDouble + 2)];
+                            if (allowSecrets && expandSecrets)
+                            {
+                                var secMatch = SecretTokenRegex().Match(doubleToken);
+                                if (secMatch.Success && secMatch.Index == 0 && secMatch.Length == doubleToken.Length)
+                                {
+                                    var secretName = secMatch.Groups[1].Value;
+                                    var secretVal = await readSecret(secretName).ConfigureAwait(false)
+                                        ?? throw new InvalidOperationException($"Vault secret '{secretName}' was not found.");
+                                    sb.Append(secretVal);
+                                    i = closeDouble + 2;
+                                    continue;
+                                }
+                            }
+                            sb.Append(doubleToken);
+                            i = closeDouble + 2;
+                            continue;
+                        }
+                        sb.Append("{{");
+                        i += 2;
+                        continue;
+                    }
+
+                    var close = raw.IndexOf('}', i + 1);
+                    if (close > i + 1)
+                    {
+                        // If another '{' appears before '}', treat the outer '{' as literal and advance.
+                        var nestedOpen = raw.IndexOf('{', i + 1, close - i - 1);
+                        if (nestedOpen < 0)
+                        {
+                            var token = raw[(i + 1)..close];
+                            string? replacement = null;
+                            var matched = false;
+
+                            if (string.Equals(token, "repo", StringComparison.OrdinalIgnoreCase))
+                            {
+                                replacement = repoRoot;
+                                matched = true;
+                            }
+                            else if (string.Equals(token, "workingRoot", StringComparison.OrdinalIgnoreCase))
+                            {
+                                replacement = workingRoot;
+                                matched = true;
+                            }
+                            else if (string.Equals(token, "branch", StringComparison.OrdinalIgnoreCase))
+                            {
+                                cachedBranch ??= await ProbeGitAsync(workingRoot, ["rev-parse", "--abbrev-ref", "HEAD"], ct).ConfigureAwait(false);
+                                replacement = cachedBranch;
+                                matched = true;
+                            }
+                            else if (string.Equals(token, "defaultBranch", StringComparison.OrdinalIgnoreCase))
+                            {
+                                cachedDefaultBranch ??= await ProbeDefaultBranchAsync(workingRoot, ct).ConfigureAwait(false);
+                                replacement = cachedDefaultBranch;
+                                matched = true;
+                            }
+                            else if (token.StartsWith("arg:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var key = token[4..];
+                                if (args.TryGetValue(key, out var val))
+                                {
+                                    replacement = val;
+                                    matched = true;
+                                }
+                            }
+                            else if (args.TryGetValue(token, out var directVal))
+                            {
+                                replacement = directVal;
+                                matched = true;
+                            }
+
+                            if (matched)
+                            {
+                                // Single-pass: append directly and advance past '}'; never re-scan replacement!
+                                sb.Append(replacement);
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                sb.Append(raw[i]);
+                i++;
             }
-            if (result.Contains("{defaultBranch}", StringComparison.OrdinalIgnoreCase))
-            {
-                cachedDefaultBranch ??= await ProbeDefaultBranchAsync(workingRoot, ct).ConfigureAwait(false);
-                result = result.Replace("{defaultBranch}", cachedDefaultBranch, StringComparison.OrdinalIgnoreCase);
-            }
-            foreach (var (key, value) in args)
-            {
-                result = result.Replace("{arg:" + key + "}", value, StringComparison.OrdinalIgnoreCase);
-                result = result.Replace("{" + key + "}", value, StringComparison.OrdinalIgnoreCase);
-            }
-            return result;
+
+            return sb.ToString();
         }
 
         for (var i = 0; i < steps.Count; i++)
@@ -552,14 +761,14 @@ public sealed partial class CodingActionRunner
                 : $"Step {i + 1}/{steps.Count}: {step.Name}";
             setStep(stepLabel);
 
-            var exe = await ExpandTemplateAsync(step.Executable).ConfigureAwait(false);
+            var exe = await ExpandTemplateAsync(step.Executable, allowSecrets: false).ConfigureAwait(false);
             var stepArgs = new List<string>(step.Arguments?.Count ?? 0);
             if (step.Arguments is not null)
             {
                 foreach (var a in step.Arguments)
-                    stepArgs.Add(await ExpandTemplateAsync(a).ConfigureAwait(false));
+                    stepArgs.Add(await ExpandTemplateAsync(a, allowSecrets: !step.Background).ConfigureAwait(false));
             }
-            var stepDir = step.WorkingDirectory is null ? null : await ExpandTemplateAsync(step.WorkingDirectory).ConfigureAwait(false);
+            var stepDir = step.WorkingDirectory is null ? null : await ExpandTemplateAsync(step.WorkingDirectory, allowSecrets: false).ConfigureAwait(false);
 
             if (step.Background)
             {
@@ -572,7 +781,7 @@ public sealed partial class CodingActionRunner
                 {
                     stepEnv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var (k, v) in step.Environment)
-                        stepEnv[k] = await ExpandTemplateAsync(v).ConfigureAwait(false);
+                        stepEnv[k] = await ExpandTemplateAsync(v, allowSecrets: true).ConfigureAwait(false);
                 }
                 await runProcess(exe, stepArgs, stepDir, step.TimeoutSeconds, stepEnv, step.ContinueOnError).ConfigureAwait(false);
             }
@@ -676,7 +885,7 @@ public sealed partial class CodingActionRunner
         }
     }
 
-    [GeneratedRegex(@"\{\{secret:([A-Za-z0-9_.\-:]+)\}\}", RegexOptions.Compiled)]
+    [GeneratedRegex(@"\{\{\s*secret\s*:\s*([A-Za-z0-9_][A-Za-z0-9._/\-:]{0,119})\s*\}\}", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex SecretTokenRegex();
 
     private static async Task<string> ExpandSecretsAsync(string raw, Func<string, Task<string?>> readSecret)
@@ -732,7 +941,24 @@ public sealed partial class CodingActionRunner
     private static CodingActionRunResult ToResult(CodingActionRunProgress p) => new(
         p.RunId, p.ActionId, p.ActionName, p.Scope, p.Status,
         p.Output, p.Summary, p.Error, p.BackgroundShellId, p.LlmCalls,
-        p.Elapsed, p.MissingParameters, p.ApprovalSha256);
+        p.Elapsed, p.MissingParameters, p.ApprovalSha256, p.FailureCode, p.RepairPacket, p.NeedsConfirmation);
+
+    private static IReadOnlyDictionary<string, string>? ScrubPendingArguments(
+        IReadOnlyDictionary<string, string>? args,
+        ScriptSecretRegistry? redactor)
+    {
+        if (args is null || args.Count == 0)
+            return null;
+        var scrubbed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in args)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+                continue;
+            var safe = redactor is not null ? redactor.Redact(value ?? "") : (value ?? "");
+            scrubbed[key] = CredentialPatterns.Scrub(safe, "[redacted]");
+        }
+        return scrubbed.Count > 0 ? scrubbed : null;
+    }
 
     private static string FirstLine(string text)
     {
@@ -770,5 +996,11 @@ public sealed partial class CodingActionRunner
     private sealed class ActionStepFailedException(string message, ActionProcessResult result) : InvalidOperationException(message)
     {
         public ActionProcessResult Result { get; } = result;
+    }
+
+    private sealed class ActionCrystalFailedException(string message, string? failureCode, CrystalRepairPacket? repairPacket) : InvalidOperationException(message)
+    {
+        public string? FailureCode { get; } = failureCode;
+        public CrystalRepairPacket? RepairPacket { get; } = repairPacket;
     }
 }

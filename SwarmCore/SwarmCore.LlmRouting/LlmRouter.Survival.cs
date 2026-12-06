@@ -387,9 +387,10 @@ public partial class LlmRouter
     {
         var providerName = ResolveRegisteredProviderName(candidate.Provider);
 
-        // Cooldowns are channel-specific. In particular, an exhausted direct API
-        // route does not make its subscription CLI sibling unavailable, or vice versa.
-        if (_cooldownTracker?.IsAvailable(providerName) == false)
+        // Cooldowns are channel-specific and route-scoped where supported.
+        // An exhausted direct API model does not make sibling models or its
+        // subscription CLI sibling unavailable, or vice versa.
+        if (!IsRouteAvailableInCooldown(providerName, candidate.Model))
         {
             return true;
         }
@@ -1117,7 +1118,7 @@ public partial class LlmRouter
                 diagnostic)
             .LegacyReason;
         return RecordFailedResponseCooldownAsync(
-            selection.Provider, reason, diagnostic, httpStatusCode, category);
+            selection.Provider, reason, diagnostic, httpStatusCode, category, selection.Model);
     }
 
     private async Task<SurvivalResponseExecution?> TryExecuteResponseSurvivalSetAsync(

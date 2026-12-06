@@ -258,6 +258,12 @@ public static class SwarmCodeHostComposer
             lanes => configuration.GetSection(CodingLaneOptions.SectionName).Bind(lanes));
         Goals.SwarmCodeGoals.AddSwarmCodeGoals(services);
         // Owned scratch roots for fs.remove_owned: the workspace's test and build folders, profile scratch and this host's temp roots.
+        services.TryAddSingleton<SwarmCore.Agent.Procedures.IAgentProcedureStore, Projects.FileAppProcedureStore>();
+        services.TryAddSingleton(sp => new SwarmCore.Agent.Procedures.CrystalRuntime(
+            sp.GetRequiredService<SwarmCore.Agent.Procedures.IAgentProcedureStore>()));
+        services.TryAddSingleton<SwarmCore.Coding.Procedures.CrystalTraceObserver>();
+        services.TryAddSingleton<SwarmCore.Coding.Procedures.CodingCrystalService>();
+        services.TryAddSingleton<SwarmCore.Coding.Procedures.CodingLearnedProcedureService>();
         services.TryAddSingleton<SwarmCore.Missions.IOwnedScratchRoots, SwarmCodeOwnedScratchRoots>();
         services.TryAddSingleton<SwarmCore.Missions.IOwnedScratchClaims, FileOwnedScratchClaims>();
         // Host state the file tools never write or remove, on any authority (a shell acts with the person's own authority).
@@ -267,7 +273,9 @@ public static class SwarmCodeHostComposer
             foreach (var path in new[] { Path.Combine(paths.RootDirectory, "owned-claims.json"), paths.UserConfigPath, paths.SettingsPath, paths.SecretsDbPath,
                          paths.McpServersPath, Path.Combine(paths.RootDirectory, "preferences.json"), Path.Combine(paths.RootDirectory, "goals"),
                          Path.Combine(paths.RootDirectory, "memory"), Path.Combine(paths.RootDirectory, "actions"),
+                         Path.Combine(paths.RootDirectory, "app-procedures"),
                          Path.Combine(paths.RootDirectory, "action-placements.json"), Path.Combine(paths.RootDirectory, "action-approvals.json"),
+                         Path.Combine(paths.RootDirectory, "crystal-approvals.json"),
                          paths.SessionsDirectory })
                 if (!sandbox.ProtectedPaths.Contains(path)) sandbox.ProtectedPaths.Add(path);
         });
@@ -314,6 +322,8 @@ public static class SwarmCodeHostComposer
         SwarmCore.Coding.Scheduling.ScheduleServiceCollectionExtensions.AddSwarmCoreCodingScheduleTools(services);
         // Deterministic user/project Actions (actions.*): 0-token pipelines and C# scripts with dynamic UI placements.
         Actions.SwarmCodeActionsRegistration.AddSwarmCodeActions(services, options.DataPaths);
+        // Built-in Markdown Crystals (crystals.*): deterministic zero-LLM Markdown compilation, freshness checks, and querying.
+        Crystals.SwarmCodeMarkdownCrystalsRegistration.AddSwarmCodeMarkdownCrystals(services, options.DataPaths);
         // Operating the person's apps (Talavine, the CRM, any MCP server) by prompt.
         services.TryAddSingleton(_ => new SwarmCore.Mcp.Core.McpSessionPool<SwarmCore.Mcp.Core.HttpMcpRelay>());
         services.TryAddSingleton(sp => new Apps.ConnectedApps(options.DataPaths, sp.GetRequiredService<SwarmCore.Secrets.ISecretVault>(), sp.GetService<Microsoft.Extensions.Logging.ILoggerFactory>()?.CreateLogger("SwarmCode.Apps"),

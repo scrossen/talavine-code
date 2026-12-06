@@ -167,6 +167,46 @@ public sealed class CodexNativeLaneRunnerTests : IDisposable
     }
 
     [Fact]
+    public void Non_fatal_deprecation_or_reconnect_error_items_do_not_fail_a_completed_turn()
+    {
+        string[] lines =
+        [
+            """{"type":"thread.started","thread_id":"01a239f2-11d1-7261-9f89-4d37790ce600"}""",
+            """{"type":"turn.started"}""",
+            """{"type":"item.completed","item":{"id":"item_0","type":"error","message":"`[features].multi_agent` is deprecated. It still controls the V1 fallback."}}""",
+            """{"type":"error","message":"Reconnecting... 1/5"}""",
+            """{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Created global C# action Merge & Push."}}""",
+            """{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}""",
+            """{"type":"item.completed","item":{"id":"item_2","type":"error","message":"trailing non-fatal notice"}}""",
+        ];
+        var channel = Channel.CreateUnbounded<TurnEvent>();
+        var transcript = new List<ChatMessage>();
+        var state = new CodexNativeLaneRunner.ParseState();
+        foreach (var line in lines)
+            CodexNativeLaneRunner.HandleEvent(CodexNativeLaneRunner.ParseEvent(line)!, "t", channel.Writer, transcript, state);
+
+        Assert.True(state.TurnCompleted);
+        Assert.False(state.TurnFailed);
+        Assert.Null(state.Error);
+        Assert.Null(state.FailureCategory);
+        Assert.Equal("Created global C# action Merge & Push.", state.LastMessage);
+    }
+
+    [Fact]
+    public void Turn_failed_is_not_cleared_by_turn_completed()
+    {
+        var channel = Channel.CreateUnbounded<TurnEvent>();
+        var state = new CodexNativeLaneRunner.ParseState();
+        CodexNativeLaneRunner.HandleEvent((JsonObject)JsonNode.Parse("""{"type":"turn.failed","error":{"message":"You are not logged in. Run codex login."}}""")!, "t", channel.Writer, [], state);
+        CodexNativeLaneRunner.HandleEvent((JsonObject)JsonNode.Parse("""{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}""")!, "t", channel.Writer, [], state);
+
+        Assert.True(state.TurnFailed);
+        Assert.False(state.TurnCompleted);
+        Assert.Contains("not logged in", state.Error);
+        Assert.Equal(LlmFailureCategory.AuthInvalid, state.FailureCategory);
+    }
+
+    [Fact]
     public void Supports_only_its_provider()
     {
         var runner = new CodexNativeLaneRunner(null!, null!, Microsoft.Extensions.Options.Options.Create(new CodingOptions()), Microsoft.Extensions.Logging.Abstractions.NullLogger<CodexNativeLaneRunner>.Instance);

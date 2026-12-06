@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.Context;
+using SwarmCore.Coding.Crystals;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.History;
 using SwarmCore.Coding.Prompting;
@@ -17,6 +18,9 @@ public static class CodingContextLaneNames
     public const string Skills = "coding-skills";
     public const string Chats = "coding-chats";
     public const string WorkspaceFiles = "coding-workspace-files";
+    public const string SymbolGraph = "coding-symbol-graph";
+    public const string GitHistory = "coding-git-history";
+    public const string WorkingSet = "coding-working-set";
 }
 
 /// <summary>Deterministic workspace scope IDs for <see cref="ContextSource.AccountId"/>.</summary>
@@ -62,9 +66,13 @@ public sealed class CodingMarkdownContextLane(
     CodingMarkdownCache cache,
     CodingContextEngineOptions options,
     Func<string, bool>? isReviewed = null,
-    Func<CancellationToken, CodingWorkspaceCorpusSnapshot>? getCorpus = null) : IContextRetrievalLane
+    Func<CancellationToken, CodingWorkspaceCorpusSnapshot>? getCorpus = null,
+    int maxExcerptChars = 700,
+    IMarkdownCrystalStore? crystalStore = null,
+    IMarkdownCrystalPolicyProvider? crystalPolicy = null) : IContextRetrievalLane
 {
     private const int MaxBoilerplateSiblings = 2;
+    private readonly int _maxExcerptChars = Math.Clamp(maxExcerptChars, 400, 4_000);
 
     public string Name => CodingContextLaneNames.Markdown;
     public int Phase => 1;
@@ -80,6 +88,10 @@ public sealed class CodingMarkdownContextLane(
                 options.MaxMarkdownFileBytes,
                 ct);
         if (corpus.AllSections.Count == 0) return;
+
+        // Discover any already-compiled fresh Knowledge Crystals so Context Engine coordinates
+        // seamlessly with Crystals (no recompilation on the hot retrieval path; fail-safe on errors).
+        var freshCrystalPaths = await LoadFreshCrystalSourcePathsAsync(ct).ConfigureAwait(false);
 
         var cleanQuery = ContextQueryAnalyzer.StripSyntheticAnnotations(context.Request.Query);
         var anchors = ContextQueryAnalyzer.ExtractStrictAnchors(cleanQuery);
@@ -115,6 +127,7 @@ public sealed class CodingMarkdownContextLane(
                 if (siblingKey is not null)
                     boilerplateSiblings[siblingKey] = boilerplateSiblings.GetValueOrDefault(siblingKey) + 1;
 
+                var hasFreshCrystal = freshCrystalPaths.Contains(sec.RelativePath);
                 var sourceId = $"md-src:{sec.RelativePath}#L{sec.StartLine}-{sec.EndLine}";
                 var excerpt = Clip(sec.Content, 360);
                 context.Sources.Add(new ContextSource
@@ -131,17 +144,22 @@ public sealed class CodingMarkdownContextLane(
                 });
 
                 var tags = new List<string> { ContextPackTrimmer.GroupTagPrefix + "md:" + sec.RelativePath, "lane:markdown" };
+                if (hasFreshCrystal) tags.Add("crystal-backed");
                 if (hit.ExactPhraseMatch || ContextQueryAnalyzer.MatchesAnyQuotedPhrase(sec.Content, anchors.QuotedPhrases)
                     || ContextQueryAnalyzer.MatchesAnyQuotedPhrase(sec.Heading, anchors.QuotedPhrases))
                 {
                     tags.Add("exact-phrase-match");
                 }
 
+                var headerTag = hasFreshCrystal
+                    ? $"[{sec.RelativePath}#L{sec.StartLine}-L{sec.EndLine} | {sec.Heading} | crystal:available]"
+                    : $"[{sec.RelativePath}#L{sec.StartLine}-L{sec.EndLine} | {sec.Heading}]";
+
                 context.Items.Add(new ContextItem
                 {
                     Id = itemId,
                     Kind = "coding-markdown",
-                    Text = $"[{sec.RelativePath}#L{sec.StartLine}-L{sec.EndLine} | {sec.Heading}]\n{Clip(sec.Content, 700)}",
+                    Text = $"{headerTag}\n{Clip(sec.Content, _maxExcerptChars)}",
                     Relevance = hit.Score,
                     Confidence = hit.HeadingMatch || hit.ExactPhraseMatch ? 0.92 : 0.82,
                     ObservedAt = sec.LastWriteUtc,
@@ -153,6 +171,37 @@ public sealed class CodingMarkdownContextLane(
                 return true;
             },
             ct: ct).ConfigureAwait(false);
+    }
+
+    private async Task<HashSet<string>> LoadFreshCrystalSourcePathsAsync(CancellationToken ct)
+    {
+        var comparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+        var set = new HashSet<string>(comparer);
+        if (crystalStore is null) return set;
+
+        try
+        {
+            var summaries = await crystalStore.ListAsync(workspaceRoot, ct).ConfigureAwait(false);
+            if (summaries.Count == 0) return set;
+            var protectedPaths = crystalPolicy?.ProtectedPaths;
+            foreach (var summary in summaries)
+            {
+                if (string.IsNullOrWhiteSpace(summary.SourceFile)) continue;
+                var doc = await crystalStore.GetByNameAsync(workspaceRoot, summary.Name, ct).ConfigureAwait(false);
+                if (doc is null) continue;
+                var freshness = MarkdownCrystalRunner.CheckFreshness(doc, workspaceRoot, protectedPaths);
+                if (freshness.Status == MarkdownCrystalFreshnessStatus.Fresh)
+                    set.Add(summary.SourceFile.Replace('\\', '/').TrimStart('/'));
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            // Crystal metadata enrichment is strictly advisory; never block markdown retrieval.
+        }
+        return set;
     }
 
     private static string? BuildBoilerplateSiblingKey(MarkdownSectionEntry sec)
@@ -973,7 +1022,10 @@ public sealed class CodingContextFreshnessProvider(string workspaceRoot) : ICont
 /// <c>workspace-file</c>) against live disk existence and SHA-256 <see cref="ContextSource.SourceVersion"/>
 /// so deleted or mid-flight-modified files are never returned as stale evidence.
 /// </summary>
-public sealed class CodingContextSourceRevalidationService(long maxFileBytes, CodingMarkdownCache? markdownCache = null) : IContextSourceRevalidationService
+public sealed class CodingContextSourceRevalidationService(
+    long maxFileBytes,
+    CodingMarkdownCache? markdownCache = null,
+    CodingSymbolGraphCache? symbolGraphCache = null) : IContextSourceRevalidationService
 {
     public Task<ContextPack> RevalidateAsync(ContextPack pack, CancellationToken ct = default)
     {
@@ -984,7 +1036,7 @@ public sealed class CodingContextSourceRevalidationService(long maxFileBytes, Co
         foreach (var source in pack.Sources)
         {
             ct.ThrowIfCancellationRequested();
-            if (source.Kind is not ("markdown" or "skill" or "workspace-file"))
+            if (source.Kind is not ("markdown" or "skill" or "workspace-file" or "code-symbol"))
                 continue;
 
             if (string.IsNullOrWhiteSpace(source.Uri))
@@ -1000,6 +1052,7 @@ public sealed class CodingContextSourceRevalidationService(long maxFileBytes, Co
                 {
                     invalidSourceIds.Add(source.Id);
                     markdownCache?.Invalidate(source.Uri, source.SourceVersion);
+                    symbolGraphCache?.Invalidate(source.Uri, source.SourceVersion);
                 }
             }
             else if (!IsValidLiveFile(source.Uri))
@@ -1342,7 +1395,10 @@ public sealed class CodingContextPackAuditor : IContextPackAuditService
         var idfTerms = groundingTerms.Count > 0 ? groundingTerms : codingTokens;
         var textBearingItems = pack.Items
             .Select((item, index) => (Item: item, Index: index))
-            .Where(static x => !x.Item.Kind.Equals("coding-workspace-file", StringComparison.OrdinalIgnoreCase))
+            .Where(static x => !x.Item.Kind.Equals("coding-workspace-file", StringComparison.OrdinalIgnoreCase)
+                               && !x.Item.Kind.Equals("coding-symbol-graph", StringComparison.OrdinalIgnoreCase)
+                               && !x.Item.Kind.Equals("coding-git-history", StringComparison.OrdinalIgnoreCase)
+                               && !x.Item.Kind.Equals("coding-working-set", StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (!anchors.HasStrictNamedAnchors && idfTerms.Count >= 3 && textBearingItems.Length > 0)
         {
@@ -1406,6 +1462,32 @@ public sealed class CodingContextPackAuditor : IContextPackAuditService
         // 4. Per-item zero-overlap guard (across both grounding terms and coding identifier sub-tokens).
         if (codingTokens.Count == 0 && groundingTerms.Count == 0) return;
 
+        var queryHasHistoryWord = codingTokens.Any(static t =>
+            t.Equals("git", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("history", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("commit", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("commits", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("recent", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("recently", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("changed", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("changes", StringComparison.OrdinalIgnoreCase));
+
+        var queryHasFollowUpWorkWord = codingTokens.Any(static t =>
+            t.Equals("continue", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("remaining", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("failing", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("failure", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("error", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("errors", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("test", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("tests", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("build", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("fix", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("broken", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("verify", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("earlier", StringComparison.OrdinalIgnoreCase)
+            || t.Equals("previous", StringComparison.OrdinalIgnoreCase));
+
         for (var i = 0; i < pack.Items.Count; i++)
         {
             var item = pack.Items[i];
@@ -1414,7 +1496,12 @@ public sealed class CodingContextPackAuditor : IContextPackAuditService
             var text = itemTexts[i];
             var hasCodingOverlap = codingTokens.Any(term => ContextQueryAnalyzer.SpecificTermMatches(text, term));
             var hasGroundingOverlap = !hasCodingOverlap && groundingTerms.Any(term => ContextQueryAnalyzer.SpecificTermMatches(text, term));
-            if (!hasCodingOverlap && !hasGroundingOverlap)
+            var isMatchedHistorySummary = queryHasHistoryWord
+                && item.Kind.Equals("coding-git-history", StringComparison.OrdinalIgnoreCase)
+                && item.Text.StartsWith("[Git history: recent commits", StringComparison.Ordinal);
+            var isMatchedWorkingSet = item.Kind.Equals("coding-working-set", StringComparison.OrdinalIgnoreCase)
+                && queryHasFollowUpWorkWord;
+            if (!hasCodingOverlap && !hasGroundingOverlap && !isMatchedHistorySummary && !isMatchedWorkingSet)
             {
                 FlagOffTopic(item, ContextPackAuditSeverity.Major, "Coding context item has zero lexical overlap with the query.");
             }

@@ -245,6 +245,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
         IChildProcess? process = null;
         Process? diagnosticsProcess = null;
         ChildProcessLifetimeContainment? containment = null;
+        NativeProcessHeartbeatMonitor? heartbeat = null;
         try
         {
             foreach (var notice in await NativeLaneSupport.PrepareHttpEnvironmentAsync(psi, coding.Value.NativeAgents,
@@ -253,6 +254,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
             process = ProcessStarter(NativeLaneSupport.ForLaunch(psi)) ?? throw new InvalidOperationException("The Claude Code process did not start.");
             diagnosticsProcess = process.AttachDiagnosticsProcess();
             containment = diagnosticsProcess is null ? null : ChildProcessLifetimeContainment.Attach(diagnosticsProcess, NativeLaneSupport.WorkloadKey(psi.WorkingDirectory, conversationId), logger);
+            heartbeat = NativeProcessHeartbeatMonitor.Start(diagnosticsProcess, turnId, writer, ct);
             process.ErrorLineReceived += line =>
             {
                 if (line is null) return;
@@ -277,6 +279,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
                 try { evt = JsonNode.Parse(line) as JsonObject; }
                 catch (JsonException) { evt = null; }
                 if (evt is null) { logger.LogDebug("Claude Code emitted a non-JSON line: {Line}", NativeLaneSupport.Truncate(line, 200)); continue; }
+                heartbeat?.RecordActivity();
 
                 if (!attempt.InitialAdmitted && attempt.InitialDelivery is { } initial
                     && IsPromptAdmission(evt, NativeLaneSupport.LastAssistantText(attempt.Transcript)))
@@ -359,6 +362,7 @@ public sealed class ClaudeCodeNativeLaneRunner(
             }
             finally
             {
+                heartbeat?.Dispose();
                 containment?.Dispose();
                 diagnosticsProcess?.Dispose();
                 process?.Dispose();

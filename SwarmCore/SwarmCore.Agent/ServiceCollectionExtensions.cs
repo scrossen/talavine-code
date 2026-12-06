@@ -3,6 +3,7 @@ using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Culture;
 using SwarmCore.Agent.CodingTasks;
 using SwarmCore.Agent.Continual;
+using SwarmCore.Agent.Routing;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Agent.ToolUseEngine;
 using SwarmCore.Agent.InstructionChat;
@@ -59,8 +60,31 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<SwarmCore.Skills.Abstractions.IPermissionConsentPolicy, MissionPermissionConsentPolicy>());
         services.TryAddSingleton<ICurrentViewContext, CurrentViewContext>();
         services.TryAddSingleton<ICurrentTurnContextAccessor, AsyncLocalCurrentTurnContextAccessor>();
-        services.TryAddScoped<IAgentTurnRunner, AgentTurnRunner>();
+        services.AddOptions<AgentLaneOptions>();
+        services.AddOptions<RepeatedToolCallOptions>();
+        services.TryAddSingleton<AgentLaneHealthTracker>();
+        services.TryAddSingleton<AgentRepeatedToolCallGuard>();
+        services.TryAddSingleton<ConversationContextObservationStore>();
+        services.TryAddScoped<IAgentLaneSource, ModelScoutAgentLaneSource>();
+        services.TryAddScoped<AgentTurnRunner>();
+        services.TryAddScoped<IAgentTurnRunner, MultiLaneAgentTurnRunner>();
         services.TryAddScoped<IAgentInstructionAmendmentService, AgentInstructionAmendmentService>();
+        return services;
+    }
+
+    /// <summary>
+    /// Ensures <see cref="IAgentTurnRunner"/> uses <see cref="MultiLaneAgentTurnRunner"/> with
+    /// optional <see cref="AgentLaneOptions"/> configuration. Prefer calling
+    /// <see cref="AddSwarmCoreAgent"/> directly; both now use the unified multi-lane runner.
+    /// </summary>
+    public static IServiceCollection AddSwarmCoreMultiLaneAgent(
+        this IServiceCollection services,
+        Action<AgentLaneOptions>? configure = null)
+    {
+        services.AddSwarmCoreAgent();
+        if (configure is not null) services.Configure(configure);
+
+        services.Replace(ServiceDescriptor.Scoped<IAgentTurnRunner, MultiLaneAgentTurnRunner>());
         return services;
     }
 

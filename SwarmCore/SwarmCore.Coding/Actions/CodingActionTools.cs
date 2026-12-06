@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using SwarmCore.Agent.Abstractions;
 using SwarmCore.Agent.Catalog;
+using SwarmCore.Agent.Procedures;
 using SwarmCore.Agent.Runtime;
 
 namespace SwarmCore.Coding.Actions;
@@ -49,7 +50,18 @@ public sealed record ActionsSaveInput(
     bool? AgentCallable = null,
     int? TimeoutSeconds = null,
     string? Icon = null,
-    long? ExpectedRevision = null);
+    long? ExpectedRevision = null,
+    string? CrystalJson = null);
+
+public sealed record ActionsImportCrystalInput(
+    string CrystalJson,
+    string? Scope = null,
+    string? Id = null,
+    IReadOnlyList<ActionPlacementInput>? Placements = null);
+
+public sealed record ActionsExportCrystalInput(
+    string ActionId,
+    string? Scope = null);
 
 public sealed record ActionsSetPlacementsInput(
     string ActionId,
@@ -92,7 +104,8 @@ public sealed record ActionView(
     CodingActionLlmOptions? Llm = null,
     string? LastRunStatus = null,
     string? LastRunSummary = null,
-    int? LastRunLlmCalls = null)
+    int? LastRunLlmCalls = null,
+    string? CrystalJson = null)
 {
     public static ActionView From(CodingActionResolved resolved, CodingActionRunner? runner, bool includeBody)
     {
@@ -119,7 +132,8 @@ public sealed record ActionView(
             def.Llm,
             last?.Status.ToString().ToLowerInvariant(),
             last?.Summary,
-            last?.LlmCalls);
+            last?.LlmCalls,
+            includeBody ? def.CrystalJson : null);
     }
 }
 
@@ -128,7 +142,8 @@ public sealed record ActionsToolResult(
     string? Message,
     IReadOnlyList<ActionView> Actions,
     CodingActionRunResult? Run = null,
-    IReadOnlyList<long>? Revisions = null)
+    IReadOnlyList<long>? Revisions = null,
+    string? CrystalJson = null)
 {
     public static ActionsToolResult Fail(string message) => new(false, message, []);
 }
@@ -153,6 +168,7 @@ public static class CodingActionParsing
         {
             case "commands" or "command" or "shell" or "pipeline": kind = CodingActionKind.Commands; return true;
             case "csharp" or "c#" or "cs" or "csx" or "script": kind = CodingActionKind.CSharp; return true;
+            case "crystal" or "crystal/0.1" or "procedure": kind = CodingActionKind.Crystal; return true;
             case "builtin" or "built-in": kind = CodingActionKind.BuiltIn; return true;
             default: kind = CodingActionKind.Commands; return false;
         }
@@ -220,10 +236,13 @@ public static class CodingActionTools
     public const string DeleteToolId = "actions.delete";
     public const string RunToolId = "actions.run";
     public const string RollbackToolId = "actions.rollback";
+    public const string ImportCrystalToolId = "actions.import_crystal";
+    public const string ExportCrystalToolId = "actions.export_crystal";
 
     public static readonly IReadOnlyList<string> AllToolIds =
     [
         ListToolId, GetToolId, SaveToolId, SetPlacementsToolId, MoveScopeToolId, DeleteToolId, RunToolId, RollbackToolId,
+        ImportCrystalToolId, ExportCrystalToolId,
     ];
 
     public static IReadOnlyList<ToolDescriptor> Create(
@@ -233,7 +252,18 @@ public static class CodingActionTools
         Func<string?> getRepositoryRoot,
         Func<string?> getWorkingRoot,
         Func<string?> getSessionId,
-        Func<(string? Lane, string? Model)> getSessionRoute) =>
+        Func<(string? Lane, string? Model)> getSessionRoute)
+        => Create(store, runner, scriptHost, getRepositoryRoot, getWorkingRoot, getSessionId,
+            _ => Task.FromResult(getSessionRoute()));
+
+    public static IReadOnlyList<ToolDescriptor> Create(
+        ICodingActionStore store,
+        CodingActionRunner runner,
+        CodingActionScriptHost scriptHost,
+        Func<string?> getRepositoryRoot,
+        Func<string?> getWorkingRoot,
+        Func<string?> getSessionId,
+        Func<CancellationToken, Task<(string? Lane, string? Model)>> getSessionRouteAsync) =>
     [
         ToolDescriptor.Create<ActionsListInput, ActionsToolResult>(
             ListToolId, OwnerAgentId,
@@ -268,8 +298,8 @@ public static class CodingActionTools
 
         ToolDescriptor.Create<ActionsSaveInput, ActionsToolResult>(
             SaveToolId, OwnerAgentId,
-            "Create or update a deterministic Talavine Code Action (kind: 'commands' or 'csharp') in 'global' or 'project' scope. "
-            + "C# scripts are compile-checked and safety-checked before saving; fix any reported compiler errors and call again. "
+            "Create or update a deterministic Talavine Code Action (kind: 'commands', 'csharp', or 'crystal') in 'global' or 'project' scope. "
+            + "C# scripts are compile-checked and safety-checked before saving; crystal/0.1 JSON documents are strictly schema-checked and Zero-Secret validated. "
             + "Placements may include surfaces: sidebar, after-result, rail, slash, agent; conditions: always, hasChanges, hasWorktree, afterFailedBuild. "
             + "Leave llm null unless the user explicitly requested a specific model for ctx.AskAiAsync calls.",
             ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
@@ -293,6 +323,8 @@ public static class CodingActionTools
                 CodingActionKind kind;
                 if (CodingActionParsing.TryParseKind(input.Kind, out var parsedKind))
                     kind = parsedKind;
+                else if (!string.IsNullOrWhiteSpace(input.CrystalJson))
+                    kind = CodingActionKind.Crystal;
                 else if (!string.IsNullOrWhiteSpace(input.Script))
                     kind = CodingActionKind.CSharp;
                 else if (input.Steps is { Count: > 0 })
@@ -300,13 +332,15 @@ public static class CodingActionTools
                 else if (existing is not null)
                     kind = existing.Kind;
                 else
-                    return ActionsToolResult.Fail("Specify either kind='commands' with steps or kind='csharp' with script.");
+                    return ActionsToolResult.Fail("Specify kind='commands' with steps, kind='csharp' with script, or kind='crystal' with crystalJson.");
 
                 if (kind == CodingActionKind.BuiltIn)
-                    return ActionsToolResult.Fail("Custom actions must use kind='commands' or kind='csharp'.");
+                    return ActionsToolResult.Fail("Custom actions must use kind='commands', kind='csharp', or kind='crystal'.");
 
                 IReadOnlyList<CodingActionCommandStep>? steps = null;
                 string? script = null;
+                string? crystalJson = null;
+                CrystalDocument? parsedCrystalDoc = null;
 
                 if (kind == CodingActionKind.Commands)
                 {
@@ -321,6 +355,15 @@ public static class CodingActionTools
                         if (string.IsNullOrWhiteSpace(step.Executable))
                             return ActionsToolResult.Fail("Every command step must specify an executable.");
                     }
+                }
+                else if (kind == CodingActionKind.Crystal)
+                {
+                    var rawCrystal = input.CrystalJson ?? existing?.Definition.CrystalJson;
+                    if (string.IsNullOrWhiteSpace(rawCrystal))
+                        return ActionsToolResult.Fail("Crystal actions require a crystalJson payload conforming to crystal/0.1.");
+                    if (!CrystalCodec.TryParse(rawCrystal, out parsedCrystalDoc, out var validation) || parsedCrystalDoc is null)
+                        return ActionsToolResult.Fail($"Invalid crystal/0.1 document ({validation.FirstFailureCode ?? "schema_invalid"}): {string.Join("; ", validation.Errors)}");
+                    crystalJson = CrystalCodec.Serialize(parsedCrystalDoc, indented: true);
                 }
                 else
                 {
@@ -347,7 +390,9 @@ public static class CodingActionTools
 
                 var parameters = input.Parameters is not null
                     ? input.Parameters.Select(p => new CodingActionParameter(p.Name, p.Description, p.Type ?? "string", p.Required, p.DefaultValue, p.Choices)).ToArray()
-                    : (existing?.Definition.Parameters ?? []);
+                    : (parsedCrystalDoc is not null
+                        ? CodingActionCrystalBridge.MapCrystalParameters(parsedCrystalDoc)
+                        : (existing?.Definition.Parameters ?? []));
 
                 var llm = input.Llm is not null
                     ? new CodingActionLlmOptions(input.Llm.Lane, input.Llm.Provider, input.Llm.Model, input.Llm.MaxTokens ?? 1024)
@@ -357,26 +402,29 @@ public static class CodingActionTools
                 {
                     Id = normalizedId,
                     Name = input.Name.Trim(),
-                    Description = input.Description?.Trim() ?? existing?.Description ?? "",
+                    Description = input.Description?.Trim() ?? existing?.Description ?? parsedCrystalDoc?.Description ?? "",
                     Scope = scope,
                     Kind = kind,
                     Steps = steps,
                     Script = script,
+                    CrystalJson = crystalJson,
                     Parameters = parameters,
                     Placements = placements,
                     SecretRefs = input.SecretRefs ?? existing?.Definition.SecretRefs ?? [],
                     Llm = llm,
                     AgentCallable = input.AgentCallable ?? existing?.Definition.AgentCallable ?? placements.Any(p => p.Surface == CodingActionPlacementSurface.Agent),
                     TimeoutSeconds = Math.Clamp(input.TimeoutSeconds ?? existing?.Definition.TimeoutSeconds ?? 300, 5, 3600),
-                    Icon = input.Icon ?? existing?.Definition.Icon,
+                    Icon = input.Icon ?? existing?.Definition.Icon ?? (kind == CodingActionKind.Crystal ? "◆" : null),
                 };
 
                 try
                 {
-                    var saved = await store.SaveAsync(def, repo, input.ExpectedRevision, ct).ConfigureAwait(false);
+                    // Autonomous agent saves must not self-approve Project-scoped actions; human approval is required before first run.
+                    var saved = await store.SaveAsync(def, repo, input.ExpectedRevision, ct, autoApproveProject: false).ConfigureAwait(false);
                     var verb = existing is null ? "Created" : "Updated";
+                    var approvalNote = saved.NeedsRepoApproval ? " Approve it before its first run." : "";
                     return new ActionsToolResult(true,
-                        $"{verb} {saved.Scope.ToString().ToLowerInvariant()} action '{saved.Name}' (/{saved.Id}). UI buttons updated immediately.",
+                        $"{verb} {saved.Scope.ToString().ToLowerInvariant()} action '{saved.Name}' (/{saved.Id}). UI buttons updated immediately.{approvalNote}",
                         [ActionView.From(saved, runner, includeBody: false)]);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
@@ -384,7 +432,7 @@ public static class CodingActionTools
                     return ActionsToolResult.Fail(ex.Message);
                 }
             },
-            keywords: ["action", "create", "build", "save", "button", "script", "workflow", "merge", "push", "automation"]),
+            keywords: ["action", "create", "build", "save", "button", "script", "crystal", "workflow", "merge", "push", "automation"]),
 
         ToolDescriptor.Create<ActionsSetPlacementsInput, ActionsToolResult>(
             SetPlacementsToolId, OwnerAgentId,
@@ -459,8 +507,12 @@ public static class CodingActionTools
                     return ActionsToolResult.Fail("Specify valid fromScope and toScope ('global' or 'project').");
                 try
                 {
-                    var moved = await store.MoveScopeAsync(input.ActionId, from, to, getRepositoryRoot(), ct).ConfigureAwait(false);
-                    return new ActionsToolResult(true, $"Moved '{moved.Name}' to {moved.Scope.ToString().ToLowerInvariant()} scope.", [ActionView.From(moved, runner, includeBody: false)]);
+                    // Moving into Project scope via autonomous agent tool must not self-approve execution.
+                    var moved = await store.MoveScopeAsync(input.ActionId, from, to, getRepositoryRoot(), ct, autoApproveProject: false).ConfigureAwait(false);
+                    var approvalNote = moved.NeedsRepoApproval ? " Approve it before its first run." : "";
+                    return new ActionsToolResult(true,
+                        $"Moved '{moved.Name}' to {moved.Scope.ToString().ToLowerInvariant()} scope.{approvalNote}",
+                        [ActionView.From(moved, runner, includeBody: false)]);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
                 {
@@ -498,8 +550,9 @@ public static class CodingActionTools
                 if (existing is null) return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
                 try
                 {
-                    var restored = await store.RollbackAsync(existing.Id, existing.Scope, repo, input.TargetRevision, ct).ConfigureAwait(false);
-                    return new ActionsToolResult(true, $"Rolled back '{restored.Name}' to revision {input.TargetRevision}.", [ActionView.From(restored, runner, includeBody: false)]);
+                    var restored = await store.RollbackAsync(existing.Id, existing.Scope, repo, input.TargetRevision, ct, autoApproveProject: false).ConfigureAwait(false);
+                    var approvalNote = restored.NeedsRepoApproval ? " Approve it before its first run." : "";
+                    return new ActionsToolResult(true, $"Rolled back '{restored.Name}' to revision {input.TargetRevision}.{approvalNote}", [ActionView.From(restored, runner, includeBody: false)]);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
                 {
@@ -516,7 +569,7 @@ public static class CodingActionTools
             {
                 var repo = getRepositoryRoot();
                 var work = getWorkingRoot() ?? repo;
-                var (lane, model) = getSessionRoute();
+                var (lane, model) = await getSessionRouteAsync(ct).ConfigureAwait(false);
                 CodingActionScope? scope = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
                 var result = await runner.RunAsync(new CodingActionRunRequest
                 {
@@ -529,7 +582,9 @@ public static class CodingActionTools
                     SessionModel = model,
                     Arguments = input.Arguments,
                     DryRun = input.DryRun,
-                    BypassRepoApproval = input.DryRun,
+                    BypassRepoApproval = false,
+                    IsUserInitiated = false,
+                    Confirmed = false,
                 }, ct).ConfigureAwait(false);
 
                 var action = await store.GetAsync(input.ActionId, scope, repo, ct).ConfigureAwait(false);
@@ -537,6 +592,80 @@ public static class CodingActionTools
                     action is null ? [] : [ActionView.From(action, runner, includeBody: false)], Run: result);
             },
             keywords: ["run", "test", "execute", "dry-run", "action"]),
+
+        ToolDescriptor.Create<ActionsImportCrystalInput, ActionsToolResult>(
+            ImportCrystalToolId, OwnerAgentId,
+            "Import a portable crystal/0.1 JSON document as a deterministic Talavine Code Action (enforcing strict schema and Zero-Secret validation).",
+            ToolCostClass.Cheap, ToolSideEffect.WritesLocal,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                var scope = CodingActionParsing.TryParseScope(input.Scope, out var parsedScope)
+                    ? parsedScope
+                    : (string.IsNullOrWhiteSpace(repo) ? CodingActionScope.Global : CodingActionScope.Project);
+                if (scope == CodingActionScope.Project && string.IsNullOrWhiteSpace(repo))
+                    return ActionsToolResult.Fail("No repository is open; import with scope='global' or open a repository first.");
+
+                if (!CodingActionCrystalBridge.TryFromPortableCrystal(input.CrystalJson, scope, input.Id, out var def, out var err) || def is null)
+                    return ActionsToolResult.Fail(err ?? "Could not import crystal/0.1 document.");
+
+                if (input.Placements is { Count: > 0 })
+                {
+                    var parsedPlacements = new List<CodingActionPlacement>();
+                    var order = 0;
+                    foreach (var p in input.Placements)
+                    {
+                        if (!CodingActionParsing.TryParseSurface(p.Surface, out var surface))
+                            return ActionsToolResult.Fail($"Unknown placement surface '{p.Surface}'.");
+                        if (!CodingActionParsing.TryParseCondition(p.When, out var cond))
+                            return ActionsToolResult.Fail($"Unknown placement condition '{p.When}'.");
+                        parsedPlacements.Add(new CodingActionPlacement(surface, cond, p.Order ?? order++));
+                    }
+                    def = def with
+                    {
+                        Placements = parsedPlacements,
+                        AgentCallable = parsedPlacements.Any(p => p.Surface == CodingActionPlacementSurface.Agent),
+                    };
+                }
+
+                try
+                {
+                    var saved = await store.SaveAsync(def, repo, expectedRevision: null, ct, autoApproveProject: false).ConfigureAwait(false);
+                    var approvalNote = saved.NeedsRepoApproval
+                        ? " Approval is required before running this imported project Crystal."
+                        : "";
+                    return new ActionsToolResult(true,
+                        $"Imported crystal/0.1 action '{saved.Name}' (/{saved.Id}) in {saved.Scope.ToString().ToLowerInvariant()} scope.{approvalNote}",
+                        [ActionView.From(saved, runner, includeBody: false)]);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                {
+                    return ActionsToolResult.Fail(ex.Message);
+                }
+            },
+            keywords: ["crystal", "import", "action", "procedure", "crystal.json"]),
+
+        ToolDescriptor.Create<ActionsExportCrystalInput, ActionsToolResult>(
+            ExportCrystalToolId, OwnerAgentId,
+            "Export a deterministic Crystal or Commands Talavine Code Action as a portable, zero-secret crystal/0.1 JSON document.",
+            ToolCostClass.Trivial, ToolSideEffect.ReadOnly,
+            async (input, ct) =>
+            {
+                var repo = getRepositoryRoot();
+                CodingActionScope? scopeFilter = CodingActionParsing.TryParseScope(input.Scope, out var parsed) ? parsed : null;
+                var existing = await store.GetAsync(input.ActionId, scopeFilter, repo, ct).ConfigureAwait(false);
+                if (existing is null)
+                    return ActionsToolResult.Fail($"Action '{input.ActionId}' was not found.");
+
+                if (!CodingActionCrystalBridge.TryToPortableCrystal(existing.Definition, out _, out var json, out var err) || json is null)
+                    return ActionsToolResult.Fail(err ?? $"Action '{existing.Name}' cannot be exported as crystal/0.1.");
+
+                return new ActionsToolResult(true,
+                    $"Exported '{existing.Name}' as portable crystal/0.1 JSON.",
+                    [ActionView.From(existing, runner, includeBody: false)],
+                    CrystalJson: json);
+            },
+            keywords: ["crystal", "export", "portable", "action", "crystal.json"]),
     ];
 }
 
@@ -557,9 +686,9 @@ public static class CodingActionPrompts
 
     public const string Guidance = """
         Talavine Code Actions (deterministic everyday tools):
-        - Users can create, edit, pin, unpin, move, or remove Actions via `actions.list`, `actions.get`, `actions.save`, `actions.set_placements`, `actions.move_scope`, `actions.delete`, `actions.rollback`, and `actions.run`.
-        - SPEED RULE: Do NOT read Talavine Code's own source files, search the repo for Action classes, or create/build scratch `.csproj` harnesses to test an Action. Call `actions.save` or `actions.set_placements` directly in 1 step—`actions.save` already compile-checks and safety-checks C# via Roslyn in milliseconds. Keep C# scripts concise (~15-50 lines). Only run `actions.run` with `dryRun: true` if helpful; never build elaborate test repos unless asked.
-        - Prefer deterministic `commands` pipelines or `csharp` (.csx) scripts so runs cost 0 tokens. Use `await ctx.AskAiAsync(prompt, input)` ONLY for tiny judgment steps (like writing a 1-line commit message). Leave `llm` null unless the user named a specific model.
+        - Users can create, edit, pin, unpin, move, remove, import, or export Actions via `actions.list`, `actions.get`, `actions.save`, `actions.set_placements`, `actions.move_scope`, `actions.delete`, `actions.rollback`, `actions.run`, `actions.import_crystal`, and `actions.export_crystal`.
+        - SPEED RULE: Do NOT read Talavine Code's own source files, search the repo for Action classes, or create/build scratch `.csproj` harnesses to test an Action. Call `actions.save` or `actions.set_placements` directly in 1 step—`actions.save` already compile-checks C# via Roslyn and validates `crystal/0.1` JSON in milliseconds. Keep C# scripts concise (~15-50 lines). Only run `actions.run` with `dryRun: true` if helpful; never build elaborate test repos unless asked.
+        - Prefer deterministic `crystal` (`crystal/0.1`), `commands` pipelines, or `csharp` (.csx) scripts so runs cost 0 tokens. Use `actions.import_crystal` / `actions.export_crystal` for portable zero-secret `.crystal.json` workflows. Use `await ctx.AskAiAsync(prompt, input)` ONLY for tiny judgment steps (like writing a 1-line commit message). Leave `llm` null unless the user named a specific model.
         - Available C# `ctx` API (pre-imported: System, System.Collections.Generic, System.IO, System.Linq, System.Text, System.Text.Json, System.Text.RegularExpressions, System.Threading, System.Threading.Tasks, SwarmCore.Coding.Actions):
           - `ctx.RepoRoot`, `ctx.WorkingRoot`, `ctx.DryRun`, `ctx.Arg(name, defaultValue)`
           - `ctx.Progress(label)`, `ctx.Log(msg)`, `ctx.SetSummary(summary)`
@@ -603,9 +732,10 @@ public sealed class CodingActionToolRegistration(IServiceProvider services) : IH
                 ?? (!string.IsNullOrEmpty(sid) ? workspaces?.Get(sid)?.RepositoryRoot : null)
                 ?? coding?.Value.RepositoryRoot;
         }
-        (string?, string?) ResolveRoute() => routeResolver?.Resolve(ResolveSession()) ?? (null, null);
+        Task<(string?, string?)> ResolveRouteAsync(CancellationToken ct)
+            => routeResolver is not null ? routeResolver.ResolveAsync(ResolveSession(), ct) : Task.FromResult<(string?, string?)>((null, null));
 
-        foreach (var tool in CodingActionTools.Create(store, runner, scriptHost, ResolveRepo, ResolveWork, ResolveSession, ResolveRoute))
+        foreach (var tool in CodingActionTools.Create(store, runner, scriptHost, ResolveRepo, ResolveWork, ResolveSession, ResolveRouteAsync))
             catalog.Register(tool);
 
         return Task.CompletedTask;
@@ -618,6 +748,9 @@ public sealed class CodingActionToolRegistration(IServiceProvider services) : IH
 public interface ICodingActionSessionRouteResolver
 {
     (string? Lane, string? Model) Resolve(string? sessionId);
+
+    Task<(string? Lane, string? Model)> ResolveAsync(string? sessionId, CancellationToken ct = default)
+        => Task.FromResult(Resolve(sessionId));
 }
 
 public static class CodingActionServiceCollectionExtensions
@@ -626,13 +759,17 @@ public static class CodingActionServiceCollectionExtensions
     {
         services.TryAddSingleton<ICodingActionStore, InMemoryCodingActionStore>();
         services.TryAddSingleton<CodingActionScriptHost>();
+        services.TryAddSingleton<ICodingActionCrystalExecutor>(sp =>
+            new CodingCrystalActionExecutor(
+                procedureStoreProvider: () => sp.GetService<IAgentProcedureStore>()));
         services.TryAddSingleton(sp => new CodingActionRunner(
             sp.GetRequiredService<ICodingActionStore>(),
             sp.GetRequiredService<CodingActionScriptHost>(),
             () => sp.GetService<SwarmCore.Services.Abstractions.ICredentialStore>(),
             () => sp.GetService<ICodingActionLlmCallback>(),
             () => sp.GetService<ICodingActionBackgroundStarter>(),
-            () => sp.GetService<ICodingActionBuiltInHandler>()));
+            () => sp.GetService<ICodingActionBuiltInHandler>(),
+            () => sp.GetService<ICodingActionCrystalExecutor>()));
 
         services.TryAddSingleton(sp => new CodingActionAuthoringService(
             sp.GetRequiredService<ICodingActionStore>(),

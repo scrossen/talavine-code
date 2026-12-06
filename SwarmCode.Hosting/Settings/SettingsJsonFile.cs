@@ -79,8 +79,16 @@ internal static class SettingsJsonFile
         return read(ParseSnapshot(ReadSnapshot(path, leaseHeld: true)));
     }
 
+    internal static bool MutateIf(string path, Func<JsonObject, bool> edit, string? revision = null,
+        Action<string, string, string>? replaceExisting = null)
+        => MutateCore(path, edit, shouldCommit: static ok => ok, revision, replaceExisting);
+
     internal static T Mutate<T>(string path, Func<JsonObject, T> edit, string? revision = null,
         Action<string, string, string>? replaceExisting = null)
+        => MutateCore(path, edit, shouldCommit: null, revision, replaceExisting);
+
+    private static T MutateCore<T>(string path, Func<JsonObject, T> edit, Func<T, bool>? shouldCommit, string? revision,
+        Action<string, string, string>? replaceExisting)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var lease = Lease(path);
@@ -89,6 +97,7 @@ internal static class SettingsJsonFile
         if (revision is not null && Revision(baseline) != revision) throw new InvalidOperationException("Settings changed or were deleted. Read them again before saving.");
         var root = ParseSnapshot(baseline);
         var result = edit(root);
+        if (shouldCommit is not null && !shouldCommit(result)) return result;
         var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var backup = tmp + ".replace-backup";
         var retainTemporary = false;

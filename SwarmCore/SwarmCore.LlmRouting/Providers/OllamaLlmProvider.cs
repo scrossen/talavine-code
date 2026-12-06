@@ -68,6 +68,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     // CPU inference answers /api/show slowly, and a missed proof blocks the call.
     private static readonly TimeSpan RequestMetadataTimeout = TimeSpan.FromSeconds(10);
     private readonly ILlmRouteContextWindowObservations? _contextWindows;
+    private readonly IOllamaRuntimePreflight? _runtimePreflight;
 
     private const int MaxRetryAttempts = 2; // 3 total attempts
     private const string RuntimeUnreachableMessage =
@@ -111,7 +112,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         IOptions<OllamaProviderOptions> options,
         ILocalLlmRuntimeManager? localRuntimeManager = null,
         ILlmRouteContextWindowObservations? contextWindows = null,
-        IOllamaArtifactAdmission? artifactAdmission = null)
+        IOllamaArtifactAdmission? artifactAdmission = null,
+        IOllamaRuntimePreflight? runtimePreflight = null)
     {
         _logger = logger;
         _httpClientFactory = httpClientFactory;
@@ -119,6 +121,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         _localRuntimeManager = localRuntimeManager;
         _contextWindows = contextWindows;
         _artifactAdmission = artifactAdmission;
+        _runtimePreflight = runtimePreflight;
         _nodes = BuildNodeStates(_options);
 
         // Provider construction is a routine startup diagnostic. Information-level
@@ -297,6 +300,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         // with an untried wire-format repair is a different state transition,
         // so network retries must not consume that recovery opportunity.
         var cpuGrammarRecoveryAttempted = false;
+        var tokenRepeatRecoveryAttempt = 0;
         var contextWindowResized = false;
         var retryDelayNeeded = false;
         for (int attempt = 0; attempt <= MaxRetryAttempts;)
@@ -357,6 +361,13 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                     stopwatch.Restart();
                 }
 
+                var preflight = await RunPreflightAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
+                if (preflight.IsBlocked)
+                {
+                    stopwatch.Stop();
+                    return CreateErrorResponse(effectiveModel, preflight.BlockReason!, (int)stopwatch.ElapsedMilliseconds);
+                }
+
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
                 using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
 
@@ -373,7 +384,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 ApplyExecutionSettings(request, executionSettings);
                 var usingCpuGrammarRecovery = ApplyRememberedCpuGrammarRecovery(node, request, executionSettings)
                     || cpuGrammarRecoveryAttempted;
-                ApplyContextWindow(request);
+                ApplyContextWindow(request, preflight.SafeInitialContextWindowTokens);
 
                 var json = JsonSerializer.Serialize(request);
                 if (physicalBudget is not null && !physicalBudget.TryConsume())
@@ -387,11 +398,10 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         Content = new StringContent(json, Encoding.UTF8, "application/json")
                     };
 
-                    using var headersCts = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation);
-                    headersCts.CancelAfter(TimeSpan.FromSeconds(
-                        ResolveHeadersTimeoutSeconds(executionSettings)));
-                    using var response = await client.SendAsync(
-                        httpRequest, HttpCompletionOption.ResponseHeadersRead, headersCts.Token).ConfigureAwait(false);
+                    var headersTimeoutSeconds = ResolveHeadersTimeoutSeconds(
+                        executionSettings, json.Length, preflight.RecommendedHeadersTimeoutSeconds);
+                    using var response = await SendStreamingChatHeadersAsync(
+                        client, httpRequest, headersTimeoutSeconds, effectiveModel, requestCancellation).ConfigureAwait(false);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -413,9 +423,9 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                                 "Ollama model {Model} not found on {Node}; attempting automatic pull",
                                 effectiveModel, node.Name);
 
-                            var pulled = await EnsureModelAsync(
+                            var pulled = await TryAutoPullMissingModelAsync(
+                                node,
                                 effectiveModel,
-                                node.Name,
                                 requestCancellation).ConfigureAwait(false);
                             if (pulled)
                             {
@@ -458,6 +468,24 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             _cpuGrammarRecoveryUntil.TryRemove(CpuGrammarRecoveryKey(node, request, executionSettings), out _);
                             _logger.LogWarning(
                                 "Ollama grammar runtime error for {Model} on {Node}; CPU recovery failed or placement is explicit, stopping unchanged retries",
+                                effectiveModel, node.Name);
+                            return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
+                        }
+
+                        if (IsTokenRepeatLimitError(response.StatusCode, responseContent))
+                        {
+                            var recovered = PrepareTokenRepeatRecovery(request, executionSettings, ref tokenRepeatRecoveryAttempt);
+                            if (recovered is not null)
+                            {
+                                executionSettings = recovered;
+                                _logger.LogWarning(
+                                    "Ollama token repeat limit reached for {Model} on {Node}; retry {RetryAttempt}/{MaxRetries} with repeat/presence penalty",
+                                    effectiveModel, node.Name, tokenRepeatRecoveryAttempt, MaxTokenRepeatRecoveries);
+                                stopwatch.Start();
+                                continue;
+                            }
+                            _logger.LogWarning(
+                                "Ollama token repeat limit reached for {Model} on {Node}; recovery failed, stopping unchanged retries",
                                 effectiveModel, node.Name);
                             return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
                         }
@@ -553,7 +581,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         ReasoningContent = streamedThinking,
                         HiddenReasoningSuppressionRequested = request.Think == false,
                         Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized,
-                            structuredValueCompleted: structuredValueCompleted)
+                            structuredValueCompleted: structuredValueCompleted, tokenRepeatRecovery: tokenRepeatRecoveryAttempt > 0)
                     };
                 }
                 else
@@ -638,7 +666,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             WasSuccessful = true,
                             ReasoningContent = chatResponse?.Message?.Thinking,
                             HiddenReasoningSuppressionRequested = request.Think == false,
-                            Diagnostics = BuildResponseDiagnostics(responseText, chatResponse?.Message?.Thinking, chatResponse?.EvalCount, usingCpuGrammarRecovery, contextWindowResized)
+                            Diagnostics = BuildResponseDiagnostics(responseText, chatResponse?.Message?.Thinking, chatResponse?.EvalCount, usingCpuGrammarRecovery, contextWindowResized, tokenRepeatRecovery: tokenRepeatRecoveryAttempt > 0)
                         };
                     }
 
@@ -655,9 +683,9 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             "Ollama model {Model} not found on {Node}; attempting automatic pull",
                             effectiveModel, node.Name);
 
-                        var pulled = await EnsureModelAsync(
+                        var pulled = await TryAutoPullMissingModelAsync(
+                            node,
                             effectiveModel,
-                            node.Name,
                             requestCancellation).ConfigureAwait(false);
                         if (pulled)
                         {
@@ -704,6 +732,24 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
                     }
 
+                    if (IsTokenRepeatLimitError(response.StatusCode, responseContent))
+                    {
+                        var recovered = PrepareTokenRepeatRecovery(request, executionSettings, ref tokenRepeatRecoveryAttempt);
+                        if (recovered is not null)
+                        {
+                            executionSettings = recovered;
+                            _logger.LogWarning(
+                                "Ollama token repeat limit reached for {Model} on {Node}; retry {RetryAttempt}/{MaxRetries} with repeat/presence penalty",
+                                effectiveModel, node.Name, tokenRepeatRecoveryAttempt, MaxTokenRepeatRecoveries);
+                            stopwatch.Start();
+                            continue;
+                        }
+                        _logger.LogWarning(
+                            "Ollama token repeat limit reached for {Model} on {Node}; recovery failed, stopping unchanged retries",
+                            effectiveModel, node.Name);
+                        return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
+                    }
+
                     if (IsPermanentModelErrorResponse(response.StatusCode, responseContent))
                     {
                         node.MarkFailure(error);
@@ -732,7 +778,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 // outcomes. Do not retry them or poison node health.
                 throw;
             }
-            catch (Exception ex) when (IsTransientError(ex) && attempt < MaxRetryAttempts)
+            catch (Exception ex) when (IsTransientError(ex) && ex is not OllamaHeadersTimeoutException && attempt < MaxRetryAttempts)
             {
                 if (physicalBudget?.Exhausted == true)
                     return CreateErrorResponse(effectiveModel, ex.Message, (int)stopwatch.ElapsedMilliseconds);
@@ -833,6 +879,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         // with an untried wire-format repair is a different state transition,
         // so network retries must not consume that recovery opportunity.
         var cpuGrammarRecoveryAttempted = false;
+        var tokenRepeatRecoveryAttempt = 0;
         var contextWindowResized = false;
         var retryDelayNeeded = false;
         for (int attempt = 0; attempt <= MaxRetryAttempts;)
@@ -875,6 +922,13 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 // Vision generation gets the full generation timeout — the 30s-capped
                 // embedding timeout starved big local vision models (first-load + prompt
                 // eval on a 27B model easily exceeds 30s).
+                var preflight = await RunPreflightAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
+                if (preflight.IsBlocked)
+                {
+                    stopwatch.Stop();
+                    return CreateErrorResponse(effectiveModel, preflight.BlockReason!, (int)stopwatch.ElapsedMilliseconds);
+                }
+
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
                 using var client = CreateHttpClient(verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
 
@@ -896,7 +950,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 ApplyExecutionSettings(request, executionSettings);
                 var usingCpuGrammarRecovery = ApplyRememberedCpuGrammarRecovery(node, request, executionSettings)
                     || cpuGrammarRecoveryAttempted;
-                ApplyContextWindow(request);
+                ApplyContextWindow(request, preflight.SafeInitialContextWindowTokens);
                 var json = JsonSerializer.Serialize(request);
                 if (physicalBudget is not null && !physicalBudget.TryConsume())
                     return CreateErrorResponse(effectiveModel, "Physical inference request limit exhausted; no retry was submitted.", (int)stopwatch.ElapsedMilliseconds);
@@ -908,11 +962,10 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         Content = new StringContent(json, Encoding.UTF8, "application/json")
                     };
 
-                    using var headersCts = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation);
-                    headersCts.CancelAfter(TimeSpan.FromSeconds(
-                        ResolveHeadersTimeoutSeconds(executionSettings)));
-                    using var response = await client.SendAsync(
-                        httpRequest, HttpCompletionOption.ResponseHeadersRead, headersCts.Token).ConfigureAwait(false);
+                    var headersTimeoutSeconds = ResolveHeadersTimeoutSeconds(
+                        executionSettings, json.Length, preflight.RecommendedHeadersTimeoutSeconds);
+                    using var response = await SendStreamingChatHeadersAsync(
+                        client, httpRequest, headersTimeoutSeconds, effectiveModel, requestCancellation).ConfigureAwait(false);
 
                     if (!response.IsSuccessStatusCode)
                     {
@@ -934,9 +987,9 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                                 "Ollama vision model {Model} not found on {Node}; attempting automatic pull",
                                 effectiveModel, node.Name);
 
-                            var pulled = await EnsureModelAsync(
+                            var pulled = await TryAutoPullMissingModelAsync(
+                                node,
                                 effectiveModel,
-                                node.Name,
                                 requestCancellation).ConfigureAwait(false);
                             if (pulled)
                             {
@@ -979,6 +1032,24 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             _cpuGrammarRecoveryUntil.TryRemove(CpuGrammarRecoveryKey(node, request, executionSettings), out _);
                             _logger.LogWarning(
                                 "Ollama grammar runtime error for {Model} on {Node}; CPU recovery failed or placement is explicit, stopping unchanged retries",
+                                effectiveModel, node.Name);
+                            return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
+                        }
+
+                        if (IsTokenRepeatLimitError(response.StatusCode, responseContent))
+                        {
+                            var recovered = PrepareTokenRepeatRecovery(request, executionSettings, ref tokenRepeatRecoveryAttempt);
+                            if (recovered is not null)
+                            {
+                                executionSettings = recovered;
+                                _logger.LogWarning(
+                                    "Ollama token repeat limit reached for {Model} on {Node}; retry {RetryAttempt}/{MaxRetries} with repeat/presence penalty",
+                                    effectiveModel, node.Name, tokenRepeatRecoveryAttempt, MaxTokenRepeatRecoveries);
+                                stopwatch.Start();
+                                continue;
+                            }
+                            _logger.LogWarning(
+                                "Ollama token repeat limit reached for {Model} on {Node}; recovery failed, stopping unchanged retries",
                                 effectiveModel, node.Name);
                             return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
                         }
@@ -1047,7 +1118,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         ReasoningContent = streamedThinking,
                         HiddenReasoningSuppressionRequested = request.Think == false,
                         Diagnostics = BuildResponseDiagnostics(streamedContent, streamedThinking, eval, usingCpuGrammarRecovery, contextWindowResized,
-                            structuredValueCompleted: structuredValueCompleted)
+                            structuredValueCompleted: structuredValueCompleted, tokenRepeatRecovery: tokenRepeatRecoveryAttempt > 0)
                     };
                 }
                 else
@@ -1107,7 +1178,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             WasSuccessful = true,
                             ReasoningContent = chatResponse?.Message?.Thinking,
                             HiddenReasoningSuppressionRequested = request.Think == false,
-                            Diagnostics = BuildResponseDiagnostics(responseText, chatResponse?.Message?.Thinking, chatResponse?.EvalCount, usingCpuGrammarRecovery, contextWindowResized)
+                            Diagnostics = BuildResponseDiagnostics(responseText, chatResponse?.Message?.Thinking, chatResponse?.EvalCount, usingCpuGrammarRecovery, contextWindowResized, tokenRepeatRecovery: tokenRepeatRecoveryAttempt > 0)
                         };
                     }
 
@@ -1124,9 +1195,9 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                             "Ollama vision model {Model} not found on {Node}; attempting automatic pull",
                             effectiveModel, node.Name);
 
-                        var pulled = await EnsureModelAsync(
+                        var pulled = await TryAutoPullMissingModelAsync(
+                            node,
                             effectiveModel,
-                            node.Name,
                             requestCancellation).ConfigureAwait(false);
                         if (pulled)
                         {
@@ -1173,6 +1244,24 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
                     }
 
+                    if (IsTokenRepeatLimitError(response.StatusCode, responseContent))
+                    {
+                        var recovered = PrepareTokenRepeatRecovery(request, executionSettings, ref tokenRepeatRecoveryAttempt);
+                        if (recovered is not null)
+                        {
+                            executionSettings = recovered;
+                            _logger.LogWarning(
+                                "Ollama token repeat limit reached for {Model} on {Node}; retry {RetryAttempt}/{MaxRetries} with repeat/presence penalty",
+                                effectiveModel, node.Name, tokenRepeatRecoveryAttempt, MaxTokenRepeatRecoveries);
+                            stopwatch.Start();
+                            continue;
+                        }
+                        _logger.LogWarning(
+                            "Ollama token repeat limit reached for {Model} on {Node}; recovery failed, stopping unchanged retries",
+                            effectiveModel, node.Name);
+                        return CreateErrorResponse(effectiveModel, error, (int)stopwatch.ElapsedMilliseconds);
+                    }
+
                     if (IsPermanentModelErrorResponse(response.StatusCode, responseContent))
                     {
                         node.MarkFailure(error);
@@ -1198,7 +1287,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
             {
                 throw;
             }
-            catch (Exception ex) when (IsTransientError(ex) && attempt < MaxRetryAttempts)
+            catch (Exception ex) when (IsTransientError(ex) && ex is not OllamaHeadersTimeoutException && attempt < MaxRetryAttempts)
             {
                 if (physicalBudget?.Exhausted == true)
                     return CreateErrorResponse(effectiveModel, ex.Message, (int)stopwatch.ElapsedMilliseconds);
@@ -2011,9 +2100,21 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         CancellationToken cancellationToken = default)
     {
         var reachable = await HasReachableNodeAsync(cancellationToken).ConfigureAwait(false);
-        return reachable
-            ? (true, "Ollama is reachable")
-            : (false, RuntimeUnreachableMessage);
+        if (!reachable)
+            return (false, RuntimeUnreachableMessage);
+
+        if (_runtimePreflight is not null && !string.IsNullOrWhiteSpace(model) && _nodes.Count > 0)
+        {
+            var firstNode = _nodes[0];
+            if (IsLoopbackEndpoint(firstNode.Endpoint))
+            {
+                var preflight = await RunPreflightAsync(firstNode, model, cancellationToken).ConfigureAwait(false);
+                if (preflight.IsBlocked)
+                    return (false, preflight.BlockReason!);
+            }
+        }
+
+        return (true, "Ollama is reachable");
     }
 
     /// <summary>
@@ -2021,6 +2122,109 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     /// If headers don't arrive within this window the node is unresponsive.
     /// </summary>
     private const int DefaultHeadersTimeoutSeconds = 30;
+    private const int MaxScaledHeadersTimeoutSeconds = 180;
+    private const int HeadersTimeoutScalingThresholdChars = 16_000;
+    private const int HeadersTimeoutCharsPerExtraSecond = 1_200;
+
+    private sealed class OllamaHeadersTimeoutException(string message) : TimeoutException(message);
+
+    private async Task<OllamaRuntimePreflightAssessment> RunPreflightAsync(
+        OllamaNodeState node,
+        string model,
+        CancellationToken ct)
+    {
+        if (_runtimePreflight is null
+            || string.IsNullOrWhiteSpace(model)
+            || !IsLoopbackEndpoint(node.Endpoint))
+        {
+            return OllamaRuntimePreflightAssessment.Healthy;
+        }
+
+        try
+        {
+            var assessment = await _runtimePreflight
+                .AssessBeforeInferenceAsync(node.Endpoint, model, ct)
+                .ConfigureAwait(false);
+            foreach (var warning in assessment.Warnings)
+            {
+                _logger.LogWarning("Ollama runtime preflight warning for {Model} on {Node}: {Warning}",
+                    model, node.Name, warning);
+            }
+            return assessment;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Ollama runtime preflight inspection failed for {Model} on {Node}; proceeding without block",
+                model, node.Name);
+            return OllamaRuntimePreflightAssessment.Healthy;
+        }
+    }
+
+    private static async Task<HttpResponseMessage> SendStreamingChatHeadersAsync(
+        HttpClient client,
+        HttpRequestMessage httpRequest,
+        int headersTimeoutSeconds,
+        string model,
+        CancellationToken requestCancellation)
+    {
+        using var headersCts = CancellationTokenSource.CreateLinkedTokenSource(requestCancellation);
+        headersCts.CancelAfter(TimeSpan.FromSeconds(headersTimeoutSeconds));
+        try
+        {
+            return await client.SendAsync(
+                httpRequest, HttpCompletionOption.ResponseHeadersRead, headersCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!requestCancellation.IsCancellationRequested && headersCts.IsCancellationRequested)
+        {
+            throw new OllamaHeadersTimeoutException(
+                $"Ollama did not start responding for '{model}' within {headersTimeoutSeconds}s (the model may still be loading or memory-constrained).");
+        }
+    }
+
+    private async Task<bool> TryAutoPullMissingModelAsync(
+        OllamaNodeState node,
+        string effectiveModel,
+        CancellationToken ct)
+    {
+        if (_runtimePreflight is not null
+            && !string.IsNullOrWhiteSpace(effectiveModel)
+            && IsLoopbackEndpoint(node.Endpoint))
+        {
+            try
+            {
+                var decision = await _runtimePreflight
+                    .DecideMissingModelAutoPullAsync(node.Endpoint, effectiveModel, ct)
+                    .ConfigureAwait(false);
+                if (decision.Action == OllamaMissingModelAction.SkipAutoPullAndDeferToRouter)
+                {
+                    _logger.LogInformation(
+                        "Skipping automatic Ollama pull of missing model {Model} on {Node}: {Reason}",
+                        effectiveModel,
+                        node.Name,
+                        decision.Reason ?? "website model benchmarks prefer another model");
+                    return false;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "Missing-model preflight decision failed for {Model} on {Node}; falling back to requested auto-pull",
+                    effectiveModel,
+                    node.Name);
+            }
+        }
+
+        return await EnsureModelAsync(effectiveModel, node.Name, ct).ConfigureAwait(false);
+    }
 
     internal static bool IsLoopbackEndpoint(string? endpoint)
         => !string.IsNullOrWhiteSpace(endpoint)
@@ -2472,11 +2676,24 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         };
     }
 
-    private static int ResolveHeadersTimeoutSeconds(Dictionary<string, object>? executionSettings) =>
-        Math.Clamp(
-            TryGetInt(executionSettings, "ollama_headers_timeout_seconds") ?? DefaultHeadersTimeoutSeconds,
-            1,
-            3600);
+    internal static int ResolveHeadersTimeoutSeconds(
+        Dictionary<string, object>? executionSettings,
+        int payloadChars = 0,
+        int? recommendedSeconds = null)
+    {
+        if (TryGetInt(executionSettings, "ollama_headers_timeout_seconds") is { } explicitSeconds)
+            return Math.Clamp(explicitSeconds, 1, 3600);
+
+        // Large local prompts (e.g. 30k+ tokens on a 35B model) spend tens of
+        // seconds prefilling before Ollama flushes the first streaming header.
+        // Scale headroom above 16k chars so big prompts do not trip spurious 30s retries.
+        var extraSeconds = payloadChars > HeadersTimeoutScalingThresholdChars
+            ? (payloadChars - HeadersTimeoutScalingThresholdChars + HeadersTimeoutCharsPerExtraSecond - 1)
+              / HeadersTimeoutCharsPerExtraSecond
+            : 0;
+        var scaledSeconds = Math.Min(DefaultHeadersTimeoutSeconds + extraSeconds, MaxScaledHeadersTimeoutSeconds);
+        return Math.Clamp(Math.Max(scaledSeconds, recommendedSeconds.GetValueOrDefault()), 1, 3600);
+    }
 
     private TimeSpan ResolveEmbeddingTimeout(Dictionary<string, object>? executionSettings)
     {
@@ -2506,6 +2723,15 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
 
         if (executionSettings.TryGetValue("num_gpu", out var gpuLayers))
             request.Options["num_gpu"] = Convert.ToInt32(gpuLayers);
+
+        if (executionSettings.TryGetValue("repeat_penalty", out var repeatPenalty))
+            request.Options["repeat_penalty"] = Convert.ToDouble(repeatPenalty);
+
+        if (executionSettings.TryGetValue("repeat_last_n", out var repeatLastN))
+            request.Options["repeat_last_n"] = Convert.ToInt32(repeatLastN);
+
+        if (executionSettings.TryGetValue("presence_penalty", out var presencePenalty))
+            request.Options["presence_penalty"] = Convert.ToDouble(presencePenalty);
 
         if (executionSettings.TryGetValue("keep_alive", out var keepAlive))
             request.KeepAlive = keepAlive?.ToString();
@@ -2561,13 +2787,15 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
 
     private static List<string> BuildResponseDiagnostics(
         string? content, string? reasoningContent, int? outputTokens, bool cpuGrammarRecovery = false,
-        bool contextWindowResized = false, bool structuredValueCompleted = false)
+        bool contextWindowResized = false, bool structuredValueCompleted = false, bool tokenRepeatRecovery = false)
     {
         var diagnostics = new List<string>();
         if (structuredValueCompleted)
             diagnostics.Add("structured_json_value_completed_before_provider_end");
         if (cpuGrammarRecovery)
             diagnostics.Add("ollama_cpu_grammar_recovery");
+        if (tokenRepeatRecovery)
+            diagnostics.Add("ollama_token_repeat_recovery");
         if (contextWindowResized)
             diagnostics.Add("ollama_context_window_resized");
         if (!string.IsNullOrWhiteSpace(reasoningContent))
@@ -2592,6 +2820,60 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     private static bool IsGrammarRuntimeError(HttpStatusCode status, string content)
         => status == HttpStatusCode.InternalServerError
            && content.Contains("Unexpected empty grammar stack after accepting piece", StringComparison.OrdinalIgnoreCase);
+
+    private const int MaxTokenRepeatRecoveries = 2;
+
+    private static bool IsTokenRepeatLimitError(HttpStatusCode status, string content)
+        => status == HttpStatusCode.InternalServerError
+           && content.Contains("token repeat limit reached", StringComparison.OrdinalIgnoreCase);
+
+    private static Dictionary<string, object>? PrepareTokenRepeatRecovery(
+        OllamaChatRequest request, Dictionary<string, object>? settings, ref int recoveryAttempt)
+    {
+        if (recoveryAttempt >= MaxTokenRepeatRecoveries)
+            return null;
+
+        recoveryAttempt++;
+        var currentRepeatPenalty = TryReadDoubleOption(request.Options, "repeat_penalty", out var rp) ? rp : 1.0;
+        var currentPresencePenalty = TryReadDoubleOption(request.Options, "presence_penalty", out var pp) ? pp : 0.0;
+        var hasTemperature = TryReadDoubleOption(request.Options, "temperature", out var temp);
+
+        var recovered = settings is null
+            ? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, object>(settings, StringComparer.OrdinalIgnoreCase);
+        if (recoveryAttempt == 1)
+        {
+            recovered["repeat_penalty"] = Math.Max(currentRepeatPenalty + 0.1, 1.15);
+            recovered["presence_penalty"] = Math.Max(currentPresencePenalty + 0.5, 0.5);
+            if (!hasTemperature || temp <= 0.0)
+                recovered["temperature"] = 0.2;
+        }
+        else
+        {
+            recovered["repeat_penalty"] = Math.Max(currentRepeatPenalty + 0.07, 1.22);
+            recovered["presence_penalty"] = Math.Max(currentPresencePenalty + 0.3, 0.8);
+            recovered["temperature"] = !hasTemperature ? 0.35 : Math.Max(temp, 0.35);
+        }
+        return recovered;
+    }
+
+    private static bool TryReadDoubleOption(Dictionary<string, object> options, string key, out double value)
+    {
+        if (options.TryGetValue(key, out var raw) && raw is not null)
+        {
+            try
+            {
+                value = Convert.ToDouble(raw);
+                return true;
+            }
+            catch
+            {
+                // Ignore unconvertible option value and treat as absent.
+            }
+        }
+        value = 0.0;
+        return false;
+    }
 
     private static Dictionary<string, object>? PrepareCpuGrammarRecovery(
         OllamaChatRequest request, Dictionary<string, object>? settings)
@@ -2659,12 +2941,18 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     /// the runner's window comes back as a sized error rather than being cut
     /// down to whatever fits. A model whose window this adapter grew keeps it.
     /// </summary>
-    private void ApplyContextWindow(OllamaChatRequest request)
+    private void ApplyContextWindow(OllamaChatRequest request, int? safeInitialWindow = null)
     {
         request.Truncate = false;
         if (TryGetContextWindowGrant(request.Model, out var window))
         {
             request.Options["num_ctx"] = window;
+        }
+        else if (safeInitialWindow is int cap
+                 && cap > 0
+                 && !request.Options.ContainsKey("num_ctx"))
+        {
+            request.Options["num_ctx"] = cap;
         }
     }
 

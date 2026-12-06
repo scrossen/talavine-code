@@ -2,6 +2,7 @@
 @implements IDisposable
 @inject AppState State
 @using Microsoft.Extensions.DependencyInjection
+@using SwarmCore.Abstractions.Ecosystem
 @using SwarmCore.Coding.Peers
 
 <PageTitle>Peers - @DesktopHost.ApplicationTitle</PageTitle>
@@ -15,9 +16,15 @@
         <button type="button" class="sc-btn" @onclick="RefreshAsync">Refresh devices</button>
     </header>
     <section class="sc-card">
-        <h2 class="sc-card__title">Ask for a swarm</h2>
+        <div class="sc-row sc-row--between">
+            <h2 class="sc-card__title">Ask for a swarm</h2>
+            @if (_swarmSpanStatus is not null)
+            {
+                <span class="sc-chip @(_swarmSpanStatus.IsBridgeReady ? "sc-chip--ok" : "")" data-testid="peers-swarmspan-status">SwarmSpan: @_swarmSpanStatus.StatusLabel</span>
+            }
+        </div>
         <p class="sc-card__copy">For example: “Use my peers to build and test this project. Give Windows checks to a Windows peer and use a local model for the documentation.”</p>
-        <p class="sc-muted">Pair devices in SwarmSpan and enable its agent and MCP bridges. Talavine Code checks each device before assigning work. Results return to your session for review.</p>
+        <p class="sc-muted">@(_swarmSpanStatus?.StatusDetail ?? "Pair devices in SwarmSpan and enable its agent and MCP bridges. Talavine Code checks each device before assigning work. Results return to your session for review.")</p>
     </section>
     @if (_busy)
     {
@@ -68,6 +75,7 @@
 @code {
     private readonly CancellationTokenSource _lifetime = new();
     private IReadOnlyList<PeerCandidate> _peers = [];
+    private SwarmLocalCompanionStatus? _swarmSpanStatus;
     private bool _busy;
     private string? _error;
 
@@ -80,6 +88,7 @@
         _error = null;
         try
         {
+            _swarmSpanStatus = await Task.Run(() => SwarmProductFamily.ProbeLocalEcosystem().SwarmSpan, ct);
             var coordinator = State.Workspace?.Services.GetService<PeerCoordinator>();
             if (coordinator is null) { _error = "Open a repository to inspect peers. Peer tools can be enabled in Peers:Enabled."; return; }
             _peers = await Task.Run(() => coordinator.DiscoverAsync(new(), ct), ct);

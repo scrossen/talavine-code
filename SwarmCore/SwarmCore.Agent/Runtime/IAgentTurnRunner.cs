@@ -169,6 +169,12 @@ public sealed record AgentTurnRequest
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public ContextAttemptObservation? ContextObservation { get; init; }
+    /// <summary>When true, <see cref="SwarmCore.Agent.Routing.MultiLaneAgentTurnRunner"/> executes a single inner turn without lane orchestration.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool BypassLaneOrchestration { get; init; }
+    /// <summary>Optional per-request override for multi-lane refusal/failure hand-off. Null uses the host's configured policy.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool? AllowLaneHandOff { get; init; }
     /// <summary>Host-owned admission check after the conversation lock is acquired and before turn preparation.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public Func<CancellationToken, Task<string?>>? CheckTurnAdmissionAsync { get; init; }
@@ -464,6 +470,16 @@ public enum TurnImageAnalysisStatus
 public interface IAgentTurnWorkspaceResolver
 {
     ValueTask<string?> ResolveWorkspaceRootAsync(AgentTurnRequest request, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Optional host seam: keeps a durable objective or lease active across multi-lane hand-off
+/// attempts so background continuation services do not claim an objective while the runner
+/// transitions between lanes, and shares correlation metadata (such as an objective id) across attempts.
+/// </summary>
+public interface IAgentTurnLaneHold
+{
+    IDisposable? HoldForRequest(AgentTurnRequest request, IDictionary<string, string> sharedMetadata);
 }
 
 /// <summary>

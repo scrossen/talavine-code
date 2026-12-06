@@ -1,8 +1,30 @@
 using System.Net;
 using System.Net.Http;
 using Microsoft.Extensions.Logging;
+using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.LlmRouting.ToolUse;
+
+/// <summary>
+/// Turn-depth-aware HTTP retry policy. Cold turn-1 calls fail over quickly
+/// when no upstream prompt cache exists yet; warm follow-up turns retry more
+/// patiently in place to preserve active prompt caches.
+/// </summary>
+public sealed record ToolUseHttpRetryPolicy(
+    int MaxAttempts,
+    TimeSpan TotalWaitBudget,
+    TimeSpan MaxRetryAfter,
+    bool IsFollowUpTurn)
+{
+    public static ToolUseHttpRetryPolicy SingleShot { get; } =
+        new(1, TimeSpan.Zero, TimeSpan.Zero, IsFollowUpTurn: false);
+
+    public static ToolUseHttpRetryPolicy ColdTurn { get; } =
+        new(2, TimeSpan.FromSeconds(11), TimeSpan.FromSeconds(4), IsFollowUpTurn: false);
+
+    public static ToolUseHttpRetryPolicy WarmFollowUp { get; } =
+        new(4, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(15), IsFollowUpTurn: true);
+}
 
 /// <summary>
 /// Bounded retry for provider HTTP calls. Rate limits (429), request timeouts (408), and
@@ -21,6 +43,35 @@ public static class ToolUseHttpRetry
     public static readonly TimeSpan DefaultTotalWaitBudget = TimeSpan.FromSeconds(20);
 
     private static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Resolves prompt-cache-aware retry limits for <paramref name="request"/>.
+    /// Bounded physical transports and inert-text calls remain strictly single-attempt.
+    /// </summary>
+    public static ToolUseHttpRetryPolicy ResolvePolicy(
+        ChatToolUseRequest request,
+        int? configuredMaxAttempts = null)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (LlmRouter.HasBoundedPhysicalTransport || request.RequireInertTextTransport)
+            return ToolUseHttpRetryPolicy.SingleShot;
+
+        var isFollowUp = !string.IsNullOrWhiteSpace(request.PreviousResponseId)
+            || request.Messages.Any(m => m.Role is ChatRole.Assistant or ChatRole.Tool);
+        var basePolicy = isFollowUp
+            ? ToolUseHttpRetryPolicy.WarmFollowUp
+            : ToolUseHttpRetryPolicy.ColdTurn;
+
+        if (configuredMaxAttempts is { } configured)
+        {
+            var clampedAttempts = Math.Max(1, Math.Min(configured, basePolicy.MaxAttempts));
+            if (clampedAttempts == 1)
+                return ToolUseHttpRetryPolicy.SingleShot with { IsFollowUpTurn = isFollowUp };
+            return basePolicy with { MaxAttempts = clampedAttempts };
+        }
+
+        return basePolicy;
+    }
 
     public static bool IsRetryable(HttpStatusCode status)
         => status is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout
@@ -45,9 +96,10 @@ public static class ToolUseHttpRetry
         CancellationToken ct,
         int maxAttempts = DefaultMaxAttempts,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
-        TimeSpan? totalWaitBudget = null)
+        TimeSpan? totalWaitBudget = null,
+        TimeSpan? maxRetryAfter = null)
         => SendAsync(http, createRequest, completion, logger, providerName, ct,
-            new ToolUseHttpRetryBudget(Math.Max(1, maxAttempts)), delay, totalWaitBudget);
+            new ToolUseHttpRetryBudget(Math.Max(1, maxAttempts)), delay, totalWaitBudget, maxRetryAfter);
 
     // A caller with a distinct request repair (for example an affordable output
     // cap) shares this invocation-owned budget instead of starting a new retry loop.
@@ -60,7 +112,8 @@ public static class ToolUseHttpRetry
         CancellationToken ct,
         ToolUseHttpRetryBudget attempts,
         Func<TimeSpan, CancellationToken, Task>? delay = null,
-        TimeSpan? totalWaitBudget = null)
+        TimeSpan? totalWaitBudget = null,
+        TimeSpan? maxRetryAfter = null)
     {
         delay ??= Task.Delay;
         var budget = totalWaitBudget ?? DefaultTotalWaitBudget;
@@ -96,7 +149,15 @@ public static class ToolUseHttpRetry
                 return response;
             }
 
-            var pause = Backoff(attempts.BackoffAttempt, ReadRetryAfter(response));
+            var retryAfter = ReadRetryAfter(response);
+            if (maxRetryAfter is { } retryCap && retryAfter is { } ra && ra > retryCap)
+            {
+                // Provider asked us to wait longer than this turn's failover
+                // threshold; return immediately so the router can cool and fail over.
+                return response;
+            }
+
+            var pause = Backoff(attempts.BackoffAttempt, retryAfter);
             if (!Fits(attempts.Waited, pause, budget, out pause))
             {
                 // Waiting longer than the budget would stall the lane; hand the failing response back so the caller fails over.

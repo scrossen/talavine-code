@@ -38,10 +38,10 @@ public sealed class ContextInspectorTests
         var trigger = page.Find("button[aria-label='Provider, model and reasoning effort']");
         Assert.Null(trigger.GetAttribute("tabindex"));
         await trigger.ClickAsync(new MouseEventArgs());
-        var model = page.Find("input[aria-label='Model']");
+        var model = page.Find("input[aria-label='Search available AI models']");
         await model.InputAsync(new ChangeEventArgs { Value = "fixture-next" });
-        var selectModel = Assert.Single(page.FindAll(".model-picker__option"),
-            option => option.TextContent.Trim() == "Use model ID: fixture-next");
+        var selectModel = Assert.Single(page.FindAll(".chat-model-picker__row"),
+            option => option.TextContent.Contains("Use model ID: fixture-next", StringComparison.Ordinal));
         await selectModel.ClickAsync(new MouseEventArgs());
         page.WaitForAssertion(() =>
         {

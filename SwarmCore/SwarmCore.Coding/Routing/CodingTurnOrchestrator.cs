@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -30,7 +31,9 @@ public sealed partial class CodingTurnOrchestrator(
     ActiveCodingWorkspaces? activeWorkspaces = null,
     Prompting.CodingCredentialIntakeContext? credentialIntake = null,
     Permissions.ActiveCodingPermissions? activePermissions = null,
-    Context.CodingContextTurnOverrides? contextTurnOverrides = null) : ICodingTurnOrchestrator
+    Context.CodingContextTurnOverrides? contextTurnOverrides = null,
+    Context.CodingWorkingSetStore? workingSetStore = null,
+    Procedures.CrystalTraceObserver? crystalTraceObserver = null) : ICodingTurnOrchestrator
 {
     private static readonly HashSet<string> FileEditingToolIds = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -481,6 +484,8 @@ public sealed partial class CodingTurnOrchestrator(
             LlmFailureCategory? category = null;
             DeclineSignal? decline = null;
             var pendingDeclines = new Dictionary<(string Turn, string Call), ToolCallStarted>();
+            var pendingToolInputs = new Dictionary<(string Turn, string Call), JsonObject?>();
+            var observedCrystalCalls = crystalTraceObserver is not null ? new List<Procedures.CrystalObservedToolCall>() : null;
             var hostRecoveryRequired = false;
             var userDeniedTool = false;
             var toolPolicyRefused = false;
@@ -519,6 +524,10 @@ public sealed partial class CodingTurnOrchestrator(
                 var nativeReceiptClassifier = new Native.NativeHostToolReceiptClassifier(
                     scope.ServiceProvider.GetService<SwarmCore.Agent.Abstractions.ICapabilityCatalog>());
                 var nativeReceiptEffects = new Dictionary<string, SwarmCore.Agent.Catalog.ToolSideEffect?>(StringComparer.Ordinal);
+                var laneContextWindowTokens = await TryResolveLaneContextWindowAsync(scope.ServiceProvider, lane, attemptCt).ConfigureAwait(false);
+                using var laneWindowOverride = laneContextWindowTokens is > 0
+                    ? _contextOverrides.Enter(request.ConversationId, enabled: null, routeContextWindowTokens: laneContextWindowTokens)
+                    : null;
                 IAsyncEnumerable<TurnEvent> stream;
                 if (lane.IsNative)
                 {
@@ -536,7 +545,11 @@ public sealed partial class CodingTurnOrchestrator(
                     // index) are computed here and framed as reference data in the CLI prompt.
                     var hostContext = native is null || request.ReadOnlyInspection ? [] : await Native.NativeHostContext.BuildAsync(scope.ServiceProvider, codingOptions.Value,
                         new ContextInjectionRequest(request.ConversationId, request.AuthenticatedOriginalUserMessage ?? request.UserMessage, profileId,
-                            TurnId: null, WorkspaceRoot: root) { AuthenticatedOriginalUserMessage = request.AuthenticatedOriginalUserMessage },
+                            TurnId: null, WorkspaceRoot: root)
+                        {
+                            AuthenticatedOriginalUserMessage = request.AuthenticatedOriginalUserMessage,
+                            RouteContextWindowTokens = laneContextWindowTokens
+                        },
                         logger, attemptCt).ConfigureAwait(false);
                     stream = native is null
                         ? Single(new TurnErrored(orchestratorTurnId, $"No native runner is registered for provider {lane.Provider}; the lane is unavailable.")
@@ -684,10 +697,26 @@ public sealed partial class CodingTurnOrchestrator(
 
                         if (evt is WorkingContextCompactionCompleted compacted) request.ContextObservation?.Compacted(compacted);
                         switchHistory?.Observe(evt);
+                        if (evt is ToolCallStarted toolStarted)
+                            pendingToolInputs[(toolStarted.TurnId, toolStarted.ToolCallId)] = toolStarted.Input;
                         if (evt is ToolCallCompleted completed)
                         {
                             completedTools++;
                             userDeniedTool |= completed.PermissionDeniedByUser;
+                            pendingToolInputs.Remove((completed.TurnId, completed.ToolCallId), out var toolInput);
+                            if (completed.WasDispatched)
+                            {
+                                workingSetStore?.RecordToolOutcome(
+                                    request.ConversationId,
+                                    root,
+                                    completed.ToolName,
+                                    toolInput,
+                                    completed.Result,
+                                    completed.IsError,
+                                    Math.Max(coding.ContextEngine.MaxMarkdownFileBytes, coding.ContextEngine.MaxCodeFileBytes));
+                                if (observedCrystalCalls is not null && observedCrystalCalls.Count <= Procedures.CrystalTraceObserver.MaxStepsPerTrace)
+                                    TryAppendCrystalObservedCall(observedCrystalCalls, completed, toolInput);
+                            }
                         }
                         if (nativeCommitSnapshot is not null)
                             await nativeCommitSnapshot.ObserveAsync(evt, attemptCt).ConfigureAwait(false);
@@ -974,7 +1003,39 @@ public sealed partial class CodingTurnOrchestrator(
                     if (await RememberResponseAsync(scope.ServiceProvider, responseMemoryContext, observationId, lane.Provider,
                         observedModel, responseOutcome, "host-acceptance:" + acceptance.Status).ConfigureAwait(false) is { } warning)
                         yield return new CodingLaneNotice(orchestratorTurnId, lane.Name, warning);
-                    if (acceptance.Status != CodingAcceptanceStatus.Failed) yield break;
+                    if (acceptance.Status != CodingAcceptanceStatus.Failed)
+                    {
+                        if (crystalTraceObserver is not null && !userDeniedTool && observedCrystalCalls is { Count: > 0 and <= Procedures.CrystalTraceObserver.MaxStepsPerTrace })
+                        {
+                            // H1: Only admit mutating/exec turns when host acceptance PASSED; when acceptance is
+                            // Unverified, only admit pure read_only (evidence_preparation) turns.
+                            var hasNonReadOnly = observedCrystalCalls.Any(static c => c.EffectiveSideEffect != SwarmCore.Agent.Procedures.CrystalSideEffect.ReadOnly);
+                            var admittedByAcceptance = acceptance.Status == CodingAcceptanceStatus.Passed
+                                || (acceptance.Status == CodingAcceptanceStatus.Unverified && !hasNonReadOnly);
+                            if (admittedByAcceptance)
+                            {
+                                try
+                                {
+                                    var crystalScopeRoot = !string.IsNullOrWhiteSpace(workspace.TaskWorktree?.DestinationPath)
+                                        && Directory.Exists(workspace.TaskWorktree.DestinationPath)
+                                        ? workspace.TaskWorktree.DestinationPath
+                                        : root;
+                                    crystalTraceObserver.RecordTurn(
+                                        root,
+                                        request.AuthenticatedOriginalUserMessage ?? request.UserMessage,
+                                        reportedTokens ?? 0,
+                                        requestStarted.Elapsed.TotalMilliseconds,
+                                        observedCrystalCalls,
+                                        scopeRoot: crystalScopeRoot);
+                                }
+                                catch (Exception ex)
+                                {
+                                    logger.LogDebug(ex, "Passive CrystalTraceObserver recording skipped for turn {TurnId}", orchestratorTurnId);
+                                }
+                            }
+                        }
+                        yield break;
+                    }
                     if (userDeniedTool)
                     {
                         yield return new CodingLanesExhausted(orchestratorTurnId,
@@ -1255,4 +1316,73 @@ public sealed partial class CodingTurnOrchestrator(
     private static string NewId() => Guid.NewGuid().ToString("N");
 
     private static string Short(string? s) => string.IsNullOrWhiteSpace(s) ? "unknown error" : s.Length <= 200 ? s.Trim() : s[..200].Trim() + "...";
+
+    private static void TryAppendCrystalObservedCall(
+        List<Procedures.CrystalObservedToolCall> calls,
+        ToolCallCompleted completed,
+        JsonObject? toolInput)
+    {
+        try
+        {
+            var effectiveSideEffect = completed.SideEffect is { } se
+                ? SwarmCore.Agent.Procedures.CrystalWireNames.FromToolSideEffect(se)
+                : InferConservativeCrystalSideEffect(completed.ToolName);
+
+            var normalized = Procedures.CodingCrystalResultAdapter.NormalizeLiveToolOutput(
+                completed.ToolName,
+                completed.Result,
+                out var exitCode);
+            if (exitCode is null && effectiveSideEffect == SwarmCore.Agent.Procedures.CrystalSideEffect.Exec)
+                exitCode = completed.IsError ? 1 : 0;
+
+            var argsCopy = toolInput is not null ? toolInput.DeepClone().AsObject() : new JsonObject();
+            calls.Add(new Procedures.CrystalObservedToolCall(
+                ToolId: completed.ToolName,
+                EffectiveSideEffect: effectiveSideEffect,
+                Arguments: argsCopy,
+                NormalizedResult: normalized,
+                IsError: completed.IsError,
+                HostVerified: !completed.IsError && completed.WasDispatched && !completed.PermissionDeniedByUser,
+                ExitCode: exitCode,
+                OutputTail: SwarmCore.Agent.Procedures.CrystalResultNormalizer.ScrubTailSnippet(completed.Result)));
+        }
+        catch (Exception)
+        {
+            // Passive trace observation must never disrupt a coding turn.
+        }
+    }
+
+    private static async Task<int?> TryResolveLaneContextWindowAsync(
+        IServiceProvider services,
+        CodingLane lane,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(lane.Provider) || string.IsNullOrWhiteSpace(lane.Model))
+            return null;
+        var router = services.GetService<ILlmRouter>();
+        if (router is null) return null;
+        try
+        {
+            var window = await router.GetRouteContextWindowAsync(lane.Provider, lane.Model, ct).ConfigureAwait(false);
+            return window is > 0 ? window : null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static SwarmCore.Agent.Procedures.CrystalSideEffect InferConservativeCrystalSideEffect(string toolName)
+    {
+        if (toolName is "fs.read_file" or "fs.list_files" or "fs.list_dir" or "fs.search" or "code.search" or "git.status" or "git.diff" or "git.log"
+            or "context.search" or "crystals.query_md" or "crystals.list"
+            or "Read" or "Glob" or "Grep" or "read_file" or "list_dir" or "view_file")
+            return SwarmCore.Agent.Procedures.CrystalSideEffect.ReadOnly;
+        if (FileEditingToolIds.Contains(toolName))
+            return SwarmCore.Agent.Procedures.CrystalSideEffect.WritesLocal;
+        if (Procedures.CrystalStructuralDiffer.IsShellTool(toolName))
+            return SwarmCore.Agent.Procedures.CrystalSideEffect.Exec;
+        return SwarmCore.Agent.Procedures.CrystalSideEffect.Destructive;
+    }
 }

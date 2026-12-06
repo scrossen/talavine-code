@@ -47,6 +47,7 @@ public static class CodingContextRetrievalPolicy
     private static readonly HashSet<string> RepositoryScopeTerms = new(StringComparer.OrdinalIgnoreCase)
     {
         "repo", "repository", "codebase", "project", "workspace", "solution", "branch", "commit",
+        "commits", "git", "history",
         "skill", "skills", "memory", "doc", "docs", "test", "tests", "build", "release", "installer",
         "pipeline", "config", "configuration", "settings", "endpoint", "migration", "schema",
         "table", "database", "lane", "lanes", "pack", "tool", "tools", "harness", "injector",
@@ -105,5 +106,20 @@ public static class CodingContextRetrievalPolicy
         }
 
         return new CodingContextRetrievalDecision(true, "eligible");
+    }
+
+    private static readonly HashSet<string> ContinuationCommandWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "continue", "proceed", "ahead", "carry"
+    };
+
+    /// <summary>
+    /// True for short active continuation commands (e.g., <c>continue</c>, <c>go ahead</c>, <c>proceed</c>)
+    /// as opposed to pure acknowledgements (<c>thanks</c>, <c>ok</c>, <c>lgtm</c>).
+    /// </summary>
+    public static bool IsContinuationCommand(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        return WordPattern.Matches(query).Any(static m => ContinuationCommandWords.Contains(m.Value));
     }
 }

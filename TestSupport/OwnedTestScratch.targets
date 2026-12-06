@@ -1,0 +1,32 @@
+<Project>
+  <ItemGroup Condition="'$(IsTestProject)' == 'true'">
+    <_TalavineXunitPackage Include="@(PackageReference->WithMetadataValue('Identity', 'xunit'))" />
+    <_TalavineNunitPackage Include="@(PackageReference->WithMetadataValue('Identity', 'NUnit'))" />
+  </ItemGroup>
+  <ItemGroup Condition="'@(_TalavineXunitPackage)' != '' or '@(_TalavineNunitPackage)' != ''">
+    <_TalavineScratchSource Include="$(MSBuildThisFileDirectory)TestTempRoot.cs;$(MSBuildThisFileDirectory)../SwarmCore/Testing/OwnedTestScratch.cs" />
+    <Compile Remove="@(_TalavineScratchSource)" MatchOnMetadata="FullPath" MatchOnMetadataOptions="PathLike" />
+    <Compile Include="@(_TalavineScratchSource)" Link="TestSupport/%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup Condition="'@(_TalavineNunitPackage)' != ''">
+    <Compile Include="$(MSBuildThisFileDirectory)OwnedScratchNUnitFixture.cs" Link="TestSupport/OwnedScratchNUnitFixture.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'@(_TalavineXunitPackage)' != ''">
+    <_TalavineScratchFramework Include="$(MSBuildThisFileDirectory)../SwarmCore/Testing/OwnedScratchTestFramework.cs" />
+    <Compile Remove="@(_TalavineScratchFramework)" MatchOnMetadata="FullPath" MatchOnMetadataOptions="PathLike" />
+    <Compile Include="@(_TalavineScratchFramework)" Link="TestSupport/OwnedScratchTestFramework.cs" />
+    <AssemblyAttribute Remove="Xunit.TestFrameworkAttribute" />
+    <AssemblyAttribute Include="Xunit.TestFrameworkAttribute">
+      <_Parameter1>SwarmCore.Testing.OwnedScratchTestFramework</_Parameter1>
+      <_Parameter2>$(AssemblyName)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <Target Name="AttachScopedSqliteScratchCleanup" BeforeTargets="CoreCompile" Condition="'@(_TalavineXunitPackage)' != '' or '@(_TalavineNunitPackage)' != ''">
+    <ItemGroup>
+      <_TalavineScratchSqliteReference Include="@(ReferencePath)" Condition="'%(Filename)' == 'Microsoft.Data.Sqlite'" />
+      <_TalavineSqliteScratchSource Include="$(MSBuildThisFileDirectory)SqliteTestScratchCleanup.cs" />
+      <Compile Remove="@(_TalavineSqliteScratchSource)" MatchOnMetadata="FullPath" MatchOnMetadataOptions="PathLike" />
+      <Compile Include="@(_TalavineSqliteScratchSource)" Link="TestSupport/SqliteTestScratchCleanup.cs" Condition="'@(_TalavineScratchSqliteReference)' != ''" />
+    </ItemGroup>
+  </Target>
+</Project>

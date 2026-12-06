@@ -146,6 +146,7 @@ public sealed partial class CodexNativeLaneRunner(
                 IChildProcess? process = null;
                 Process? diagnosticsProcess = null;
                 ChildProcessLifetimeContainment? containment = null;
+                NativeProcessHeartbeatMonitor? heartbeat = null;
                 GoalDelivery? initialDelivery = null;
                 var initialMayHaveBeenSent = false;
                 var initialAccepted = false;
@@ -169,6 +170,7 @@ public sealed partial class CodexNativeLaneRunner(
                     diagnosticsProcess = process.AttachDiagnosticsProcess();
                     containment = diagnosticsProcess is null ? null : ChildProcessLifetimeContainment.Attach(diagnosticsProcess,
                         NativeLaneSupport.WorkloadKey(turn.RepositoryRoot, turn.ConversationId), logger);
+                    heartbeat = NativeProcessHeartbeatMonitor.Start(diagnosticsProcess, turnId, channel.Writer, pumpCt);
                     process.ErrorLineReceived += line =>
                     {
                         if (line is null) return;
@@ -189,6 +191,7 @@ public sealed partial class CodexNativeLaneRunner(
                         await using var connection = new CodexAppServerConnection(process.StandardOutput, process.StandardInput, pumpCt);
                         await CodexGoalAttention.RunAsync(connection, turn, turnId, prompt, resumeId, async evt =>
                         {
+                            heartbeat?.RecordActivity();
                             var before = capturedState.ThreadId;
                             var pending = Channel.CreateUnbounded<TurnEvent>();
                             HandleEvent(evt, turnId, pending.Writer, capturedTranscript, capturedState);
@@ -226,6 +229,7 @@ public sealed partial class CodexNativeLaneRunner(
                         try { evt = ParseEvent(line); }
                         catch (JsonException) { evt = null; }
                         if (evt is null) { logger.LogDebug("Codex emitted a non-JSON line: {Line}", NativeLaneSupport.Truncate(line, 200)); continue; }
+                        heartbeat?.RecordActivity();
                         if (!initialAccepted && initialDelivery is not null && (string?)evt["type"] is "turn.started" or "item.started" or "item.completed" or "turn.completed")
                         {
                             initialAccepted = true;
@@ -257,6 +261,7 @@ public sealed partial class CodexNativeLaneRunner(
                             initialMayHaveBeenSent ? GoalDeliveryState.Uncertain : GoalDeliveryState.Received,
                             initialMayHaveBeenSent ? "Native input admission was not acknowledged; inspect before retrying."
                                 : "The native process did not receive the inbox input; retained for a later turn.", CancellationToken.None).ConfigureAwait(false);
+                    heartbeat?.Dispose();
                     containment?.Dispose();
                     diagnosticsProcess?.Dispose();
                     process?.Dispose();
@@ -353,6 +358,7 @@ public sealed partial class CodexNativeLaneRunner(
         public string? Error;
         public LlmFailureCategory? FailureCategory;
         public bool TurnCompleted;
+        public bool TurnFailed;
         public readonly Dictionary<string, DateTime> Started = new(StringComparer.Ordinal);
     }
 
@@ -393,17 +399,29 @@ public sealed partial class CodexNativeLaneRunner(
                 if ((string?)evt["thread_id"] is { Length: > 0 } id) state.ThreadId = id;
                 break;
             case "turn.completed":
-                state.TurnCompleted = true;
+                if (!state.TurnFailed)
+                {
+                    state.TurnCompleted = true;
+                    // Non-fatal warnings (such as config deprecation notices or transient reconnects)
+                    // arrive as error items before turn.completed; a completed turn supersedes them.
+                    state.Error = null;
+                    state.FailureCategory = null;
+                }
                 if (evt["usage"] is JsonObject usage)
                     writer.TryWrite(NativeLaneSupport.Usage(turnId, ProviderId, state.Model, usage));
                 break;
             case "turn.failed":
+                state.TurnFailed = true;
+                state.TurnCompleted = false;
                 state.Error = (string?)evt["error"]?["message"] ?? "Codex reported that the turn failed.";
                 state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
                 break;
             case "error":
-                state.Error = (string?)evt["message"] ?? "Codex reported an error.";
-                state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
+                if (!state.TurnCompleted || state.TurnFailed)
+                {
+                    state.Error = (string?)evt["message"] ?? "Codex reported an error.";
+                    state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
+                }
                 break;
             case "item.started":
                 if (evt["item"] is JsonObject startedItem) HandleItemStarted(startedItem, turnId, writer, transcript, state);
@@ -441,8 +459,11 @@ public sealed partial class CodexNativeLaneRunner(
                 if (reasoning.Length > 0) writer.TryWrite(new ReasoningChunk(turnId, reasoning));
                 break;
             case "error":
-                state.Error = (string?)item["message"] ?? "Codex reported an error.";
-                state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
+                if (!state.TurnCompleted || state.TurnFailed)
+                {
+                    state.Error = (string?)item["message"] ?? "Codex reported an error.";
+                    state.FailureCategory = NativeLaneSupport.ClassifyCliFailure(state.Error);
+                }
                 break;
             default:
                 var (toolName, input) = DescribeTool(item);

@@ -23,6 +23,35 @@ public static class SubscriptionCliCatalog
     public const string GeminiCliModelPrefix = "gemini-cli";
     public const string GrokCliModelPrefix = "grok-cli";
 
+    /// <summary>Canonical list of all supported subscription CLI provider keys.</summary>
+    public static IReadOnlyList<string> AllProviders { get; } =
+    [
+        ClaudeCodeProvider,
+        CodexCliProvider,
+        GeminiCliProvider,
+        GrokCliProvider,
+    ];
+
+    /// <summary>Default model key for a subscription CLI provider, or null for non-CLI providers.</summary>
+    public static string? DefaultModelForProvider(string? providerName)
+    {
+        if (string.IsNullOrWhiteSpace(providerName)) return null;
+        var p = providerName.Trim();
+        return p.Equals(ClaudeCodeProvider, StringComparison.OrdinalIgnoreCase) ? ClaudeCodeModelPrefix + ":default"
+            : p.Equals(CodexCliProvider, StringComparison.OrdinalIgnoreCase) ? CodexCliModelPrefix + ":default"
+            : p.Equals(GeminiCliProvider, StringComparison.OrdinalIgnoreCase) ? GeminiCliModelPrefix + ":default"
+            : p.Equals(GrokCliProvider, StringComparison.OrdinalIgnoreCase) ? GrokCliModelPrefix + ":default"
+            : null;
+    }
+
+    /// <summary>Human-readable CLI label ("Claude Code CLI", "Codex CLI", "Gemini CLI", "Grok Build CLI").</summary>
+    public static string DisplayName(string providerName) =>
+        providerName.Equals(ClaudeCodeProvider, StringComparison.OrdinalIgnoreCase) ? "Claude Code CLI"
+        : providerName.Equals(CodexCliProvider, StringComparison.OrdinalIgnoreCase) ? "Codex CLI"
+        : providerName.Equals(GeminiCliProvider, StringComparison.OrdinalIgnoreCase) ? "Gemini CLI"
+        : providerName.Equals(GrokCliProvider, StringComparison.OrdinalIgnoreCase) ? "Grok Build CLI"
+        : providerName;
+
     /// <summary>
     /// True for subscription-CLI model ids: a family prefix with a variant tag
     /// ("claude-code:default", "gemini-cli:pro") or the bare family name.

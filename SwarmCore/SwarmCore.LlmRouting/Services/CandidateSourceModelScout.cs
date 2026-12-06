@@ -23,7 +23,8 @@ public sealed class CandidateSourceModelScout(
     ILlmRouteLoadTracker? routeLoadTracker = null,
     TimeSpan? candidateLoadTimeout = null,
     IModelScoutRoutingSnapshotStore? snapshotStore = null,
-    IProviderReadinessStore? readinessStore = null) : IModelScout
+    IProviderReadinessStore? readinessStore = null,
+    ILlmProviderCooldownTracker? cooldownTracker = null) : IModelScout
 {
     private const int MaxAuditedCandidates = 10;
     private const int MaxLastKnownGoodEntries = 64;
@@ -172,8 +173,12 @@ public sealed class CandidateSourceModelScout(
     {
         var subscriptionQuota = ModelScoutSubscriptionQuotaContext.FromTracker(subscriptionQuotaTracker);
         var routeLoad = routeLoadTracker?.Snapshot();
-        var decision = ModelScoutCandidateRanker.Rank(effectiveRequest, candidates, subscriptionQuota, routeLoad);
-        if (decision.Selected is null && effectiveRequest.RequireCurrentFunctionEvidence)
+        var liveCandidates = ApplyCooldownFilter(candidates);
+        var decision = ModelScoutCandidateRanker.Rank(effectiveRequest, liveCandidates, subscriptionQuota, routeLoad);
+        if (decision.Selected is null
+            && effectiveRequest.RequireCurrentFunctionEvidence
+            && !ModelScoutFunctionEvidence.NormalizeFunctionType(effectiveRequest.FunctionType)
+                .Equals(FunctionTypes.MessagePipeline, StringComparison.OrdinalIgnoreCase))
         {
             // Exact function proof is a promotion gate, not a circuit breaker:
             // re-rank the same inventory without the temporary proof
@@ -181,7 +186,7 @@ public sealed class CandidateSourceModelScout(
             // and disclose that the selection is provisional.
             var bestEffort = ModelScoutCandidateRanker.Rank(
                 CopyWithoutProofRequirement(effectiveRequest),
-                candidates,
+                liveCandidates,
                 subscriptionQuota,
                 routeLoad);
             if (bestEffort.Selected is not null)
@@ -216,16 +221,79 @@ public sealed class CandidateSourceModelScout(
         return decision;
     }
 
+    private IReadOnlyList<ModelScoutCandidate> ApplyCooldownFilter(IReadOnlyList<ModelScoutCandidate> candidates)
+    {
+        if (cooldownTracker is null || candidates.Count == 0)
+            return candidates;
+
+        List<ModelScoutCandidate>? adjusted = null;
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var c = candidates[i];
+            if (!c.IsAvailable || cooldownTracker.IsRouteOrProviderAvailable(c.Provider, c.Model))
+                continue;
+
+            adjusted ??= [.. candidates];
+            adjusted[i] = new ModelScoutCandidate
+            {
+                Provider = c.Provider,
+                Model = c.Model,
+                CapabilityScore = c.CapabilityScore,
+                CapabilityEvidenceKind = c.CapabilityEvidenceKind,
+                LatencySampleOutputTokens = c.LatencySampleOutputTokens,
+                EstimatedLatencyMs = c.EstimatedLatencyMs,
+                TokensPerSecond = c.TokensPerSecond,
+                EstimatedCostUsd = c.EstimatedCostUsd,
+                InputCostPer1K = c.InputCostPer1K,
+                OutputCostPer1K = c.OutputCostPer1K,
+                ReliabilityScore = c.ReliabilityScore,
+                ReliabilitySampleCount = c.ReliabilitySampleCount,
+                IsAvailable = false,
+                IsLocal = c.IsLocal,
+                IsActiveLocalModel = c.IsActiveLocalModel,
+                IsSubscription = c.IsSubscription,
+                SupportsVision = c.SupportsVision,
+                SupportsToolUse = c.SupportsToolUse,
+                SupportsStructuredOutput = c.SupportsStructuredOutput,
+                MaxContextTokens = c.MaxContextTokens,
+                MaxGrowableContextTokens = c.MaxGrowableContextTokens,
+                CapabilityEvidenceSource = c.CapabilityEvidenceSource,
+                EvidenceFunctionType = c.EvidenceFunctionType,
+                EvidenceSource = c.EvidenceSource,
+                EvidenceVersion = c.EvidenceVersion,
+                EvidenceTimestampUtc = c.EvidenceTimestampUtc,
+                EvidenceExpiresAtUtc = c.EvidenceExpiresAtUtc,
+                IsEvidenceCurrent = c.IsEvidenceCurrent,
+                RoutingPrior = c.RoutingPrior,
+                FunctionEvidence = c.FunctionEvidence,
+                ReasoningEffort = c.ReasoningEffort,
+                EffortVariants = c.EffortVariants,
+            };
+        }
+
+        return adjusted ?? candidates;
+    }
+
     private static string BuildLastKnownGoodKey(ModelScoutRecommendationRequest request)
-        => string.Join(
+    {
+        var allowed = request.AllowedProviders is { Count: > 0 }
+            ? string.Join(',', request.AllowedProviders
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => p.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(p => p, StringComparer.Ordinal))
+            : string.Empty;
+        return string.Join(
             '|',
             ModelScoutFunctionEvidence.NormalizeFunctionType(request.FunctionType),
             request.Provider?.Trim().ToLowerInvariant() ?? string.Empty,
             request.ExactModel?.Trim().ToLowerInvariant() ?? string.Empty,
+            allowed,
             request.PrivacyClass,
             request.RequiresVision,
             request.RequiresToolUse,
             request.RequiresStructuredOutput);
+    }
 
     private void RecordLastKnownGood(string key, IReadOnlyList<ModelScoutCandidate> candidates)
     {
@@ -309,6 +377,7 @@ public sealed class CandidateSourceModelScout(
             MinimumContextTokens = request.MinimumContextTokens,
             EstimatedInputTokens = request.EstimatedInputTokens,
             EstimatedOutputTokens = request.EstimatedOutputTokens,
+            RequestedReasoningEffort = request.RequestedReasoningEffort,
             MaximumEstimatedCostUsd = request.MaximumEstimatedCostUsd,
             LatencyTargetMs = request.LatencyTargetMs,
             MinimumCapabilityScore = request.MinimumCapabilityScore,
@@ -351,6 +420,7 @@ public sealed class CandidateSourceModelScout(
         MinimumContextTokens = source.MinimumContextTokens,
         EstimatedInputTokens = source.EstimatedInputTokens,
         EstimatedOutputTokens = source.EstimatedOutputTokens,
+        RequestedReasoningEffort = source.RequestedReasoningEffort,
         MaximumEstimatedCostUsd = source.MaximumEstimatedCostUsd,
         LatencyTargetMs = source.LatencyTargetMs,
         MinimumCapabilityScore = source.MinimumCapabilityScore,

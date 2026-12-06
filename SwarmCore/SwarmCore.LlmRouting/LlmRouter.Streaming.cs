@@ -45,6 +45,7 @@ public partial class LlmRouter
             }
         }
 
+        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
         try
         {
             _logger.LogInformation("🤖 LlmRouter: Streaming from {Provider}/{Model} for {FunctionType}",
@@ -94,6 +95,13 @@ public partial class LlmRouter
                         nonStreamingResponse.ErrorMessage ?? $"streaming_provider_failure:{reason}")
                         .ConfigureAwait(false);
                     primaryTerminalReceiptWritten = true;
+                    await RecordFailedResponseCooldownAsync(
+                        selectedModel.Provider,
+                        reason,
+                        nonStreamingResponse.ErrorMessage,
+                        nonStreamingResponse.HttpStatusCode,
+                        failureCategory,
+                        selectedModel.Model).ConfigureAwait(false);
                     _logger.LogWarning("Non-streaming response from {Provider}/{Model} was unsuccessful: {Error}. Trying fallback streaming/non-streaming.",
                         selectedModel.Provider, selectedModel.Model, nonStreamingResponse.ErrorMessage);
                     stopwatch = Stopwatch.StartNew();
@@ -130,6 +138,7 @@ public partial class LlmRouter
 
                 await TrackUsageAsync(functionType, selectedModel, prompt, nonStreamingResponse, stopwatch.ElapsedMilliseconds, options);
                 primaryTerminalReceiptWritten = true;
+                RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, primaryRecoveryLease);
                 await OnPrimaryChunkAsync(nonStreamingResponse.Content).ConfigureAwait(false);
                 
                 return new LlmRouterResponse
@@ -186,6 +195,13 @@ public partial class LlmRouter
                     options,
                     response.ErrorMessage ?? $"streaming_{reason}").ConfigureAwait(false);
                 primaryTerminalReceiptWritten = true;
+                await RecordFailedResponseCooldownAsync(
+                    selectedModel.Provider,
+                    reason,
+                    response.ErrorMessage,
+                    response.HttpStatusCode,
+                    failureCategory,
+                    selectedModel.Model).ConfigureAwait(false);
                 if (primaryChunkCallbackInvoked)
                 {
                     throw new PartialStreamingOutputException(
@@ -273,6 +289,7 @@ public partial class LlmRouter
             // Commit execution evidence before returning the streamed response.
             await TrackUsageAsync(functionType, selectedModel, prompt, response, stopwatch.ElapsedMilliseconds, options);
             primaryTerminalReceiptWritten = true;
+            RecordRouteCompletionSuccess(selectedModel.Provider, selectedModel.Model, primaryRecoveryLease);
 
             return new LlmRouterResponse
             {
@@ -339,7 +356,7 @@ public partial class LlmRouter
                     options,
                     ex.Message).ConfigureAwait(false);
             }
-            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+            await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             if (primaryChunkCallbackInvoked)
             {
                 throw new PartialStreamingOutputException(
@@ -475,11 +492,11 @@ public partial class LlmRouter
             // or timed out still records its provider cooldown.
             if (IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(selectedModel.Provider, ex, selectedModel.Model).ConfigureAwait(false);
             }
             throw;
         }
@@ -565,6 +582,7 @@ public partial class LlmRouter
             fallbackModel,
             selectedModel.Context,
             executionSettings);
+        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         LlmResponse? response;
         var fallbackUsesStreaming = provider.SupportsStreaming;
         var fallbackChunkDelivered = false;
@@ -635,6 +653,14 @@ public partial class LlmRouter
                 options,
                 ex.Message,
                 fallbackUsed: true).ConfigureAwait(false);
+            if (IsRateLimitError(ex))
+            {
+                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
+            }
+            else if (IsTimeoutOrTransientError(ex))
+            {
+                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
+            }
             throw new FallbackExecutionException(
                 $"Streaming fallback provider {fallbackProvider}/{fallbackModel} threw during execution.",
                 ex);
@@ -654,7 +680,7 @@ public partial class LlmRouter
                 fallbackProvider,
                 ClassifyFailureReasonWithCategory(response).Reason,
                 response.ErrorMessage,
-                response.HttpStatusCode, response.FailureCategory).ConfigureAwait(false);
+                response.HttpStatusCode, response.FailureCategory, fallbackModel).ConfigureAwait(false);
             throw new FallbackExecutionException(
                 $"Streaming fallback provider {fallbackProvider}/{fallbackModel} returned an unsuccessful response: {response.ErrorMessage ?? "unknown error"}");
         }
@@ -697,6 +723,7 @@ public partial class LlmRouter
                 response.Content = normalizedFallbackContent;
             }
             await TrackUsageAsync(functionType, fallbackSelection, prompt, response, stopwatch.ElapsedMilliseconds, options, fallbackUsed: true);
+            RecordRouteCompletionSuccess(fallbackProvider, fallbackModel, fallbackRecoveryLease);
         }
 
         if (!fallbackUsesStreaming)

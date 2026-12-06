@@ -87,7 +87,9 @@ public static class ServiceCollectionExtensions
         // The repeated-call guard is offered as a concrete service. Which IToolInvocationGuard the
         // engine runs is host policy (Talavine already runs FenceTaintToolGuard), so it is not bound here.
         services.TryAddSingleton<RepeatedToolCallGuard>();
-        services.TryAddSingleton<LaneHealthTracker>();
+        services.TryAddSingleton<SwarmCore.Agent.Routing.AgentLaneHealthTracker>();
+        services.TryAddSingleton<LaneHealthTracker>(sp =>
+            new LaneHealthTracker(sp.GetRequiredService<SwarmCore.Agent.Routing.AgentLaneHealthTracker>()));
         services.TryAddSingleton<ActiveCodingWorkspaces>();
         services.TryAddSingleton<IToolWorkspaceObserver>(CodingToolWorkspaceObserver.Shared);
         // A request's permission policy (CodingTurnRequest.Permissions) applies through this guard; a host lists it in its guard chain.
@@ -120,6 +122,14 @@ public static class ServiceCollectionExtensions
         // Shared ContextPackEngine integration for coding turns (live-refreshed markdown, skills, chats, workspace files).
         // Registered by name so hosts opt in via AdditionalInjectorNames and may toggle at runtime via ICodingContextEngineAvailability.
         services.TryAddSingleton<Context.CodingMarkdownCache>();
+        services.TryAddSingleton<Context.CodingSymbolGraphCache>();
+        services.TryAddSingleton<Context.CodingGitHistoryCache>();
+        services.TryAddSingleton<Context.CodingWorkingSetStore>();
+        services.TryAddSingleton<Procedures.CrystalTraceObserver>();
+        services.TryAddSingleton(sp => new SwarmCore.Agent.Procedures.CrystalRuntime(
+            sp.GetRequiredService<SwarmCore.Agent.Procedures.IAgentProcedureStore>()));
+        services.TryAddSingleton<Procedures.CodingCrystalService>();
+        services.TryAddSingleton<Context.CodingContextTelemetryStore>();
         services.TryAddSingleton<Context.CodingContextTurnOverrides>();
         services.TryAddSingleton<Context.ICodingContextEngineAvailability, Context.AlwaysEnabledCodingContextEngineAvailability>();
         services.TryAddSingleton<Context.ICodingContextPackEngine, Context.CodingContextPackEngine>();

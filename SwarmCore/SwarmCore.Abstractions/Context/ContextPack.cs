@@ -22,6 +22,13 @@ public sealed record ContextPack
     public int WireCharacters { get; init; }
 
     /// <summary>
+    /// Compact manifest of genuinely relevant items omitted only because the active headroom or
+    /// source ceiling was reached. Lets the model pull specific omitted files or sections on demand
+    /// rather than silently pretending they do not exist.
+    /// </summary>
+    public IReadOnlyList<ContextOverflowEntry> OverflowManifest { get; init; } = [];
+
+    /// <summary>
     /// True when a pack containing any evidence payload lacks a successful safety-audit
     /// certification. Every model-facing or external consumer must stop at
     /// this boundary rather than treating a failed or missing audit receipt as
@@ -32,6 +39,15 @@ public sealed record ContextPack
     public bool HasBlockingAuditFailure
         => (Items.Count > 0 || Sources.Count > 0) && Audit?.Passed != true;
 }
+
+/// <summary>Compact index pointer for a relevant candidate omitted due to physical headroom.</summary>
+public sealed record ContextOverflowEntry(
+    string Id,
+    string Kind,
+    string Title,
+    string? Path,
+    double Relevance,
+    int EstimatedTokens);
 
 public sealed record ContextItem
 {

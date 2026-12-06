@@ -1,3 +1,4 @@
+@implements IDisposable
 @inject IJSRuntime JS
 @using System.Globalization
 @using Microsoft.AspNetCore.Components.Web
@@ -5,15 +6,31 @@
 
 @if (Record is { } rec)
 {
+    var hidden = rec.LabelsHidden;
+    var leftSideName = hidden ? "Option A" : "Left";
+    var rightSideName = hidden ? "Option B" : "Right";
     <div class="sc-modal-backdrop" @onclick="CloseAsync" @onkeydown="OnKeyDownAsync" tabindex="-1">
         <div class="sc-modal sess-sbs-results" role="dialog" aria-modal="true" aria-labelledby="sbs-results-title" @onclick:stopPropagation="true">
             <header class="sess-sbs-results__header">
                 <div class="sess-sbs-results__title-group">
                     <span class="sess-split__mode-badge">@rec.ModeLabel</span>
+                    @if (hidden)
+                    {
+                        <span class="sess-split__badge sess-split__badge--blind">Blind mode · labels hidden</span>
+                    }
+                    @if (rec.WinnerSummaryLabel is { } winnerBanner)
+                    {
+                        <span class="sess-split__badge sess-split__badge--winner">@winnerBanner</span>
+                    }
+                    @if (rec.MarkdownFile is { } file) { <span class="sc-mono">@file</span> }
                     <h2 id="sbs-results-title">Side-by-side results &amp; statistics</h2>
                     <span class="sess-muted">@rec.StartedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)</span>
                 </div>
                 <div class="sess-sbs-results__actions">
+                    @if (hidden && OnRevealLabels.HasDelegate)
+                    {
+                        <button type="button" class="sess-btn" data-sbs-reveal @onclick="() => OnRevealLabels.InvokeAsync(rec)">Reveal labels</button>
+                    }
                     <button type="button" class="sess-btn" @onclick="CopyMarkdownAsync">@(_copied ? "Copied!" : "Copy Markdown")</button>
                     <button type="button" class="sess-btn sess-btn--primary" @onclick="CloseAsync">Close</button>
                 </div>
@@ -29,24 +46,27 @@
                     <thead>
                         <tr>
                             <th scope="col">Metric</th>
-                            <th scope="col">Left · @rec.Left.Label</th>
-                            <th scope="col">Right · @rec.Right.Label</th>
-                            <th scope="col">Delta (Left vs. Right)</th>
+                            <th scope="col">@(hidden ? leftSideName : $"Left · {rec.Left.Label}")</th>
+                            <th scope="col">@(hidden ? rightSideName : $"Right · {rec.Right.Label}")</th>
+                            <th scope="col">Delta (@leftSideName vs. @rightSideName)</th>
                         </tr>
                     </thead>
                     <tbody>
-                        <tr>
-                            <th scope="row">Route</th>
-                            <td class="sc-mono">@RouteLabel(rec.Left)</td>
-                            <td class="sc-mono">@RouteLabel(rec.Right)</td>
-                            <td class="sess-muted">—</td>
-                        </tr>
-                        <tr>
-                            <th scope="row">Context Engine</th>
-                            <td>@ContextEngineLabel(rec.Left.ContextEngineEnabled)</td>
-                            <td>@ContextEngineLabel(rec.Right.ContextEngineEnabled)</td>
-                            <td class="sess-muted">@ContextEngineDelta(rec.Left.ContextEngineEnabled, rec.Right.ContextEngineEnabled)</td>
-                        </tr>
+                        @if (!hidden)
+                        {
+                            <tr>
+                                <th scope="row">Route</th>
+                                <td class="sc-mono">@RouteLabel(rec.Left)</td>
+                                <td class="sc-mono">@RouteLabel(rec.Right)</td>
+                                <td class="sess-muted">—</td>
+                            </tr>
+                            <tr>
+                                <th scope="row">Context Engine</th>
+                                <td>@ContextEngineLabel(rec.Left.ContextEngineEnabled)</td>
+                                <td>@ContextEngineLabel(rec.Right.ContextEngineEnabled)</td>
+                                <td class="sess-muted">@ContextEngineDelta(rec.Left.ContextEngineEnabled, rec.Right.ContextEngineEnabled)</td>
+                            </tr>
+                        }
                         <tr>
                             <th scope="row">Status</th>
                             <td>@StatusText(rec.Left.Status)</td>
@@ -71,7 +91,16 @@
                             <td>@FormatTokens(rec.Right)</td>
                             <td>@FormatTokenDelta(rec.Left.TotalTokens, rec.Right.TotalTokens)</td>
                         </tr>
-                        @if (rec.Left.ContextSourceCount.HasValue || rec.Right.ContextSourceCount.HasValue)
+                        @if (rec.Mode == SideBySideComparisonMode.MarkdownCrystal)
+                        {
+                            <tr>
+                                <th scope="row">Input tokens</th>
+                                <td>@SideBySideComparisonRecord.ReportedInput(rec.Left)</td>
+                                <td>@SideBySideComparisonRecord.ReportedInput(rec.Right)</td>
+                                <td>@FormatTokenDelta(rec.Left.InputTokens, rec.Right.InputTokens)</td>
+                            </tr>
+                        }
+                        @if (!hidden && (rec.Left.ContextSourceCount.HasValue || rec.Right.ContextSourceCount.HasValue))
                         {
                             <tr>
                                 <th scope="row">Context sources</th>
@@ -91,25 +120,43 @@
             </section>
 
             <div class="sess-sbs-results__grid">
-                @RenderPane("Left", rec.Left)
-                @RenderPane("Right", rec.Right)
+                @RenderPane(leftSideName, rec.Left, hidden, isWinner: rec.SelectedWinner == SideBySideContinueChoice.Left)
+                @RenderPane(rightSideName, rec.Right, hidden, isWinner: rec.SelectedWinner == SideBySideContinueChoice.Right)
             </div>
 
-            @if (OnContinue.HasDelegate && rec.CanContinueAny)
+            @if ((OnImplement.HasDelegate || OnContinue.HasDelegate) && rec.CanContinueAny)
             {
                 <footer class="sess-sbs-results__footer" aria-label="Continue session from saved comparison">
-                    <span class="sess-muted">Continue this session:</span>
-                    <div class="sess-split__continue" role="group" aria-label="Continue options">
-                        <button type="button" class="sess-btn" data-sbs-continue="left"
-                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Left))"
-                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Left)">Continue with Left</button>
-                        <button type="button" class="sess-btn" data-sbs-continue="right"
-                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Right))"
-                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Right)">Continue with Right</button>
-                        <button type="button" class="sess-btn sess-btn--accent-soft" data-sbs-continue="combine"
-                                disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Combine))"
-                                @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Combine)">Combine best of both</button>
-                    </div>
+                    @if (OnImplement.HasDelegate)
+                    {
+                        <div class="sess-split__continue" role="group" aria-label="Pick winner and implement">
+                            <span class="sess-muted">Pick winner &amp; implement:</span>
+                            <button type="button" class="sess-btn sess-btn--primary" data-sbs-implement="left"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Left))"
+                                    @onclick="() => ImplementAsync(rec, SideBySideContinueChoice.Left)">Pick @leftSideName &amp; implement</button>
+                            <button type="button" class="sess-btn sess-btn--primary" data-sbs-implement="right"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Right))"
+                                    @onclick="() => ImplementAsync(rec, SideBySideContinueChoice.Right)">Pick @rightSideName &amp; implement</button>
+                            <button type="button" class="sess-btn sess-btn--accent-soft" data-sbs-implement="combine"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Combine))"
+                                    @onclick="() => ImplementAsync(rec, SideBySideContinueChoice.Combine)">Combine &amp; implement</button>
+                        </div>
+                    }
+                    @if (OnContinue.HasDelegate)
+                    {
+                        <div class="sess-split__continue" role="group" aria-label="Continue options">
+                            <span class="sess-muted">Or continue in chat:</span>
+                            <button type="button" class="sess-btn" data-sbs-continue="left"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Left))"
+                                    @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Left)">Continue with @leftSideName</button>
+                            <button type="button" class="sess-btn" data-sbs-continue="right"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Right))"
+                                    @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Right)">Continue with @rightSideName</button>
+                            <button type="button" class="sess-btn" data-sbs-continue="combine"
+                                    disabled="@(!CanContinue || !rec.CanContinue(SideBySideContinueChoice.Combine))"
+                                    @onclick="() => ContinueAsync(rec, SideBySideContinueChoice.Combine)">Combine best of both</button>
+                        </div>
+                    }
                 </footer>
             }
         </div>
@@ -120,19 +167,32 @@
     [Parameter] public SideBySideComparisonRecord? Record { get; set; }
     [Parameter] public bool CanContinue { get; set; } = true;
     [Parameter] public EventCallback<(SideBySideComparisonRecord Record, SideBySideContinueChoice Choice)> OnContinue { get; set; }
+    [Parameter] public EventCallback<(SideBySideComparisonRecord Record, SideBySideContinueChoice Choice)> OnImplement { get; set; }
+    [Parameter] public EventCallback<SideBySideComparisonRecord> OnRevealLabels { get; set; }
     [Parameter] public EventCallback OnClose { get; set; }
 
     private bool _copied;
+    private bool _copyFailed;
+    private bool _disposed;
 
     private async Task ContinueAsync(SideBySideComparisonRecord record, SideBySideContinueChoice choice)
     {
         _copied = false;
+        _copyFailed = false;
         await OnContinue.InvokeAsync((record, choice));
+    }
+
+    private async Task ImplementAsync(SideBySideComparisonRecord record, SideBySideContinueChoice choice)
+    {
+        _copied = false;
+        _copyFailed = false;
+        await OnImplement.InvokeAsync((record, choice));
     }
 
     private async Task CloseAsync()
     {
         _copied = false;
+        _copyFailed = false;
         await OnClose.InvokeAsync();
     }
 
@@ -144,31 +204,51 @@
 
     private async Task CopyMarkdownAsync()
     {
-        if (Record is null) return;
+        var record = Record;
+        if (record is null) return;
+        bool copied;
         try
         {
-            await JS.InvokeVoidAsync("navigator.clipboard.writeText", Record.ToMarkdownReport());
-            _copied = true;
-            StateHasChanged();
-            await Task.Delay(1800);
-            _copied = false;
+            copied = await JS.InvokeAsync<bool>("chatComponents.copyText", record.ToMarkdownReport());
         }
-        catch { }
+        catch (JSException) { copied = false; }
+        if (_disposed || !ReferenceEquals(record, Record)) return;
+        _copied = copied;
+        _copyFailed = !copied;
+        StateHasChanged();
+        if (copied)
+        {
+            await Task.Delay(1800);
+            if (!_disposed && ReferenceEquals(record, Record))
+            {
+                _copied = false;
+                StateHasChanged();
+            }
+        }
     }
 
-    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant()">
+    public void Dispose() => _disposed = true;
+
+    private RenderFragment RenderPane(string sideLabel, SideBySidePaneSnapshot pane, bool hidden, bool isWinner) => @<article class="sess-split__pane sess-split__pane--@pane.Status.ToString().ToLowerInvariant() @(isWinner ? "sess-split__pane--winner" : "")">
         <header class="sess-split__pane-header">
             <div class="sess-split__pane-heading">
-                <strong class="sess-split__pane-label">@pane.Label</strong>
+                <strong class="sess-split__pane-label">@(hidden ? sideLabel : pane.Label)</strong>
                 <div class="sess-split__pane-badges">
-                    <span class="sess-split__badge">@sideLabel</span>
-                    @if (pane.ContextEngineEnabled is true)
+                    @if (isWinner)
                     {
-                        <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
+                        <span class="sess-split__badge sess-split__badge--winner">Winner</span>
                     }
-                    else if (pane.ContextEngineEnabled is false)
+                    @if (!hidden)
                     {
-                        <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
+                        <span class="sess-split__badge">@sideLabel</span>
+                        @if (pane.ContextEngineEnabled is true)
+                        {
+                            <span class="sess-split__badge sess-split__badge--ce-on">Context Engine: ON</span>
+                        }
+                        else if (pane.ContextEngineEnabled is false)
+                        {
+                            <span class="sess-split__badge sess-split__badge--ce-off">Context Engine: OFF</span>
+                        }
                     }
                     <span class="sess-split__badge sess-split__badge--status">@StatusText(pane.Status)</span>
                 </div>

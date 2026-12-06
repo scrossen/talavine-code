@@ -534,6 +534,51 @@ public static class LlmErrorPolicy
                 SurfaceToUser: false),
         };
 
+    /// <summary>
+    /// Determines whether a failure should cool down only the specific
+    /// <c>(Provider, Model)</c> route or the entire provider/credential.
+    /// </summary>
+    public static LlmCooldownScope ResolveCooldownScope(
+        LlmFailureCategory category,
+        int? httpStatusCode,
+        bool isSubscriptionCli,
+        string? model,
+        string? errorMessage = null)
+    {
+        var policy = Resolve(category, isSubscriptionCli, errorMessage);
+        if (!policy.PenalizeProvider || policy.ProviderCooldown is null)
+            return LlmCooldownScope.None;
+
+        if (isSubscriptionCli || string.IsNullOrWhiteSpace(model))
+            return LlmCooldownScope.Provider;
+
+        if (category == LlmFailureCategory.QuotaExhausted)
+            return LlmCooldownScope.Provider;
+
+        if (category == LlmFailureCategory.AuthInvalid)
+        {
+            // A 403 specifically rejecting access to a single model does not
+            // invalidate the account's API key for other models.
+            if (httpStatusCode == 403 && !string.IsNullOrWhiteSpace(errorMessage))
+            {
+                var lower = errorMessage.ToLowerInvariant();
+                if (ContainsAny(lower,
+                        "does not have access to model",
+                        "model_not_allowed",
+                        "not allowed to use",
+                        "access to the model",
+                        "model access"))
+                {
+                    return LlmCooldownScope.Route;
+                }
+            }
+
+            return LlmCooldownScope.Provider;
+        }
+
+        return LlmCooldownScope.Route;
+    }
+
     private static TimeSpan Max(TimeSpan baseline, TimeSpan? candidate)
         => candidate is { } value && value > baseline ? value : baseline;
 

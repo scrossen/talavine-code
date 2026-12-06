@@ -16,7 +16,7 @@
         </div>
     </div>
 }
-else if (_loading || App.IsOpeningWorkspace)
+else if (_loading || App.IsOpeningWorkspace || _openingProject)
 {
     <div class="sess-empty-page"><Spinner /></div>
 }
@@ -93,12 +93,15 @@ else
     var routeSwitchTurnId = routePickerRunner.ActiveRouteSwitchTurnId;
     var routePreferenceBusy = _routePreferenceSaves.Contains(SessionId);
     var useGoalState = _runner.IsGoalJob || _runner.HasUnfinishedGoal;
-    var activity = SessionActivityView.Create(_runner.IsRunning, _runner.JobState, _runner.Goal, _runner.Entries, _localRuntimeStatus, _runner.Phase, useGoalState, plan: _runner.Plan, jobStartedUtc: _runner.JobStartedUtc, focus: _runner.LiveFocus);
+    var activity = SessionActivityView.Create(_runner.IsRunning, _runner.JobState, _runner.Goal, _runner.Entries, _localRuntimeStatus, _runner.Phase, useGoalState, plan: _runner.Plan, jobStartedUtc: _runner.JobStartedUtc, focus: _runner.LiveFocus, heartbeat: _runner.LiveHeartbeat, heartbeatAtUtc: _runner.LiveHeartbeatAtUtc, lastProgressEventUtc: _runner.LastProgressEventUtc);
     <div class="sess-page @(_showChanges ? "sess-page--changes" : "")" tabindex="-1" @onkeydown="OnPageKeyDown">
         <div class="sess-main">
             <SessionHeader Title="@_session.Title"
                            RepositoryName="@App.ProjectName(_session.RepositoryRoot)"
                            RepositoryPath="@(App.Paths.IsChatWorkspace(_session.RepositoryRoot) ? null : _workingRoot)"
+                           HasProject="@(!App.Paths.IsChatWorkspace(_session.RepositoryRoot))"
+                           OpenProjectDisabled="@(_openingProject || App.IsOpeningWorkspace)"
+                           OnOpenProject="@(CanOpenProjectFromSession ? EventCallback.Factory.Create(this, OpenProjectFromSessionAsync) : default)"
                            Lane="@(_runner.ActiveLane ?? _lane)"
                            Model="@(_runner.LiveModelDisplay ?? _model)"
                            ArtifactsOpen="_showArtifacts"
@@ -213,6 +216,7 @@ else
                                      DefaultContextEngineEnabled="@EffectiveContextEngineEnabled"
                                      CanContinue="@(CanDeliverTo(_runner) && !_runner.IsRunning && !ComparisonInProgress)"
                                      OnContinue="ContinueFromActiveSideBySideAsync"
+                                     OnImplement="ImplementFromActiveSideBySideAsync"
                                      OnClose="CloseSideBySide" />
                 }
                 else
@@ -223,7 +227,10 @@ else
                     }
                     @if (entries.Count == 0 && _notes.Count == 0)
                     {
-                        <SessionWelcome HasProject="App.HasProject" OnChoose="UseExampleAsync" />
+                        <SessionWelcome HasProject="App.HasProject"
+                                        OpenProjectDisabled="@(_openingProject || App.IsOpeningWorkspace || _runner.IsRunning)"
+                                        OnOpenProject="@(CanOpenProjectFromSession ? EventCallback.Factory.Create(this, OpenProjectFromSessionAsync) : default)"
+                                        OnChoose="UseExampleAsync" />
                     }
                     @{
                         _recoveryNoticeId = FindRecoveryNotice(entries, _runner.IsRunning);
@@ -262,7 +269,9 @@ else
                 <div class="sess-footer-activity">
                 @{
                     var afterResultActions = AfterResultActions.ToArray();
-                    var showJobStatusBar = _runner.JobState != "Idle" || (_runner.Entries.Count > 0 && afterResultActions.Length > 0);
+                    var showJobStatusBar = _runner.JobState != "Idle"
+                        || (_runner.Entries.Count > 0 && afterResultActions.Length > 0)
+                        || (HasProceduresTrigger && !_runner.IsRunning);
                 }
                 @if (showJobStatusBar)
                 {
@@ -304,7 +313,40 @@ else
                         {
                             <button type="button" class="sess-btn" title="Open the live app preview" @onclick="TogglePreviewFromHostAsync">Preview</button>
                         }
+                        @if (HasProceduresTrigger && !_runner.IsRunning)
+                        {
+                            var procCount = _savedProcedures.Count + _savedCrystals.Count + _crystalProposals.Count;
+                            <button type="button" class="sess-btn @(_showProcedures ? "sess-btn--active" : "")"
+                                    title="Run, crystallize, or save verified 0-token learned procedures"
+                                    @onclick="ToggleProceduresPanelAsync">Procedures@(procCount > 0 ? $" ({procCount})" : "")</button>
+                        }
                     </div>
+                }
+                @if (_showProcedures)
+                {
+                    <LearnedProcedurePanel Procedures="_savedProcedures"
+                                           Crystals="_savedCrystals"
+                                           Proposals="_crystalProposals"
+                                           LastResult="_lastProcedureResult"
+                                           CanSaveCandidate="_hasSaveableProcedureCandidate"
+                                           Busy="_procedureBusy"
+                                           ActiveProcedureSlug="@_activeProcedureSlug"
+                                           ErrorMessage="@_procedureError"
+                                           OnSave="SaveCurrentWorkingSetProcedureAsync"
+                                           OnReplay="ReplayProcedureFromPanelAsync"
+                                           OnRollback="RollbackProcedureAsync"
+                                           OnResolveUncertainty="ResolveProcedureUncertaintyAsync"
+                                           OnRepairWithAi="RepairProcedureWithAiAsync"
+                                           OnAcceptProposal="AcceptProposalAsync"
+                                           OnDismissProposal="DismissProposal"
+                                           OnReplayCrystal="ReplayCrystalFromPanelAsync"
+                                           OnVerifyImportedCrystal="VerifyImportedCrystalAsync"
+                                           OnRollbackCrystal="RollbackCrystalAsync"
+                                           OnUnlockCrystal="UnlockCrystalAsync"
+                                           OnExportCrystal="ExportCrystalFromPanelAsync"
+                                           OnPinCrystalAsAction="PinCrystalAsActionAsync"
+                                           OnStop="StopProcedureExecution"
+                                           OnClose="CloseProceduresPanel" />
                 }
                 @if (_sessionActionRun is not null)
                 {
@@ -361,6 +403,12 @@ else
                             Selection="contextChoice" SelectionChanged="selection => ChooseContext(contextSource, contextGeneration, contextChoice, selection)"
                             ButtonClass="sess-meta-btn" />
                     }
+                    <ContextEngineTelemetryBar @key="(typeof(ContextEngineTelemetryBar), SessionId)"
+                        ConversationId="@SessionId"
+                        TelemetryStore="@ActiveContextTelemetryStore"
+                        ContextEngineEnabled="@EffectiveContextEngineEnabled"
+                        ButtonClass="sess-meta-btn"
+                        OnOpenFile="OpenArtifact" />
                     <CodingRouteStatus @key="(typeof(CodingRouteStatus), SessionId)" Status="taskRoutes"
                         ManualStart="@(_session?.Selection?.UserSelected == true)" OnChooseModel="OpenRuntimeModelChoicesAsync"
                         TaskSession="DisplayedTaskSession" SessionCatalog="App.Sessions" BeginDestinationSave="BeginDestinationSave"
@@ -397,55 +445,57 @@ else
                         <ComposerModelPicker @ref="_runtimeModelPicker" Model="@routePickerModel"
                             ModelChanged="model => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SaveModelAsync(routePickerLaneName, model, routePreferenceRevision))"
                             Lane="routePickerLane" Workspace="@App.Workspace" Disabled="@(_modelsLoading || _favoriteBusy || DestinationDeliveryBlocked)"
-                            CatalogEfforts="_catalogEfforts" AssistanceSummary="@_session?.Assistance.Summary" OnOpening="LoadModelFavoritesAsync">
+                            CatalogEfforts="_catalogEfforts" AssistanceSummary="@_session?.Assistance.Summary" OnOpening="OnModelControlOpeningAsync">
                         <ChildContent>
-                        <label class="sess-lane-label" for="session-lane">Provider</label>
-                        <select id="session-lane" class="sess-lane-select" aria-label="Provider for next message" value="@_lane" disabled="@routePreferenceBusy"
-                                @onchange="e => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => OnLaneChanged(e, routePreferenceRevision))">
-                            @foreach (var lane in CodingLaneSelections.ForPicker(Lanes, _lane))
-                            {
-                                <option value="@lane.Name" selected="@(lane.Name == _lane)">@lane.SelectionLabel</option>
-                            }
-                        </select>
-                        <ModelPicker OpenAbove="true" @key="_lane" Value="@routePickerModel"
-                            ValueChanged="model => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SaveModelAsync(routePickerLaneName, model, routePreferenceRevision))"
-                            Models="ModelChoices" Disabled="@(_modelsLoading || routePreferenceBusy)" />
-                        <button type="button" class="sess-btn" disabled="@_modelsLoading" @onclick="RefreshModelsAsync" aria-label="Refresh models">Refresh models</button>
-                        @if (routeSwitchTurnId is { } turnId && routePickerLane is { } switchLane)
-                        {
-                            <span class="sess-muted">Model choices set the next message.</span>
-                            <button type="button" class="sess-btn" title="@($"Request {switchLane.Provider} / {routePickerModel} for this run")"
-                                    disabled="@(!CanRequestRouteSwitch(routePickerRunner, routePickerGeneration, turnId, switchLane, routePickerModel))"
-                                    @onclick="() => SwitchCurrentRouteAsync(routePickerRunner, routePickerGeneration, turnId, switchLane, routePickerModel)">Switch current run</button>
-                        }
-                        @if (_session?.Selection?.UserSelected == true)
-                        {
-                            <span class="sess-muted" title="@($"Messages start with your choice. If it refuses, handoff follows your settings. Use /auto to let {DesktopHost.ApplicationTitle} choose the starting model.")">Starts with your choice</span>
-                        }
-                        @if (_modelSource is not null) { <span class="sess-muted">@_modelSource</span> }
-                        @if (_modelsLoading) { <span class="sess-muted" role="status">Loading models…</span> }
-                        @if (_modelError is not null) { <span class="sess-muted" title="@_modelError">Model list unavailable; custom IDs still work.</span> }
-                        <button type="button" class="sess-btn @(_runner.PlanMode ? "sess-btn--active" : "")" aria-pressed="@(_runner.PlanMode ? "true" : "false")"
-                                title="Investigate read-only and propose a plan before changing anything" @onclick="TogglePlanMode">Plan first</button>
-                        @if (_runner.IsRunning || _runner.HasUnfinishedGoal)
-                        {
-                            <select class="sess-lane-select" aria-label="Follow-up delivery" @bind="_sendMode">
-                                <option value="queue">@(_runner.HasUnfinishedGoal ? "Send to agent inbox" : "Queue after current work")</option>
-                                <option value="steer">Interrupt and steer now</option>
-                            </select>
-                        }
-                        @if (UsesGoalInbox)
-                        {
-                            <select class="sess-lane-select" aria-label="Goal message kind" @bind="_goalMessageKind">
-                                @foreach (var kind in Enum.GetValues<SwarmCore.Agent.Communication.GoalMessageKind>()) { <option value="@kind">@kind</option> }
-                            </select>
-                        }
+                            <ChatModelPickerSurface Items="SessionModelPickerItems"
+                                                    UnavailableProviders="SessionUnavailableProviders"
+                                                    SelectedKey="@($"{routePickerLaneName}|{SwarmCore.Abstractions.LlmRouting.ModelReasoningSelection.Split(routePickerModel).Model}")"
+                                                    PinnedKeys="SessionPinnedKeys"
+                                                    ErrorMessage="@(_favoriteError ?? _modelError)"
+                                                    IsLoading="@_modelsLoading"
+                                                    Disabled="@(routePreferenceBusy || _favoriteBusy || DestinationDeliveryBlocked)"
+                                                    ShowHeader="false"
+                                                    AllowCustomModelId="true"
+                                                    CustomModelProviderLabel="@(routePickerLane?.SelectionLabel ?? routePickerLaneName)"
+                                                    UnavailableConnectionsHref="/settings?open=providers"
+                                                    UnavailableConnectionsLabel="Manage providers"
+                                                    OnSelect="key => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SelectSessionPickerModelAsync(key, routePreferenceRevision))"
+                                                    OnSelectCustomModelId="model => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SelectSessionCustomModelAsync(model, routePreferenceRevision))"
+                                                    OnTogglePin="ToggleSessionModelPinAsync"
+                                                    OnRefresh="RefreshAllSessionModelsAsync" />
                         </ChildContent>
-                        <FavoriteControls>
-                            <ChatModelFavorites Current="CurrentModelFavorite" Favorites="_modelFavorites" OnChange="ChangeModelFavoriteAsync"
-                                OnSelect="favorite => ChangeStartingRouteAsync(routePickerRunner, routePickerGeneration, () => SelectModelFavoriteAsync(favorite, routePreferenceRevision))"
-                                IsAvailable="FavoriteAvailable" Disabled="@(_modelsLoading || _favoriteBusy || routePreferenceBusy)" Error="@_favoriteError" />
-                        </FavoriteControls>
+                        <FooterControls>
+                            <div class="composer-model__fields">
+                                @if (routeSwitchTurnId is { } turnId && routePickerLane is { } switchLane)
+                                {
+                                    <span class="sess-muted">Model choices set the next message.</span>
+                                    <button type="button" class="sess-btn" title="@($"Request {switchLane.Provider} / {routePickerModel} for this run")"
+                                            disabled="@(!CanRequestRouteSwitch(routePickerRunner, routePickerGeneration, turnId, switchLane, routePickerModel))"
+                                            @onclick="() => SwitchCurrentRouteAsync(routePickerRunner, routePickerGeneration, turnId, switchLane, routePickerModel)">Switch current run</button>
+                                }
+                                @if (_session?.Selection?.UserSelected == true)
+                                {
+                                    <span class="sess-muted" title="@($"Messages start with your choice. If it refuses, handoff follows your settings. Use /auto to let {DesktopHost.ApplicationTitle} choose the starting model.")">Starts with your choice</span>
+                                }
+                                @if (_modelSource is not null) { <span class="sess-muted">@_modelSource</span> }
+                                @if (_modelsLoading) { <span class="sess-muted" role="status">Loading models…</span> }
+                                <button type="button" class="sess-btn @(_runner.PlanMode ? "sess-btn--active" : "")" aria-pressed="@(_runner.PlanMode ? "true" : "false")"
+                                        title="Investigate read-only and propose a plan before changing anything" @onclick="TogglePlanMode">Plan first</button>
+                                @if (_runner.IsRunning || _runner.HasUnfinishedGoal)
+                                {
+                                    <select class="sess-lane-select" aria-label="Follow-up delivery" @bind="_sendMode">
+                                        <option value="queue">@(_runner.HasUnfinishedGoal ? "Send to agent inbox" : "Queue after current work")</option>
+                                        <option value="steer">Interrupt and steer now</option>
+                                    </select>
+                                }
+                                @if (UsesGoalInbox)
+                                {
+                                    <select class="sess-lane-select" aria-label="Goal message kind" @bind="_goalMessageKind">
+                                        @foreach (var kind in Enum.GetValues<SwarmCore.Agent.Communication.GoalMessageKind>()) { <option value="@kind">@kind</option> }
+                                    </select>
+                                }
+                            </div>
+                        </FooterControls>
                         <AssistanceControls>
                             <ChatAssistanceControl @key="SessionId" Revision="@(_session?.AssistanceRevision ?? 0)" OnEditing="BeginAssistanceEdit" Value="@(_session?.Assistance ?? new())" ValueChanged="SaveAssistanceAsync" Choices="AssistanceChoices" ReviewChoices="ReviewAssistanceChoices" OnOpening="LoadAssistanceChoicesAsync" Disabled="_runner.IsRunning" />
                         </AssistanceControls>
@@ -460,11 +510,13 @@ else
         @{ var comparisonRunner = _runner; }
         <ModelCompareDialog @key="SessionId" @ref="_compare" Lanes="Lanes" OnStart="start => RunComparisonAsync(comparisonRunner, start)"
             StartBlockedReason="@(DestinationDeliveryBlocked ? "Wait for the inference setting to be confirmed." : ComparisonInProgress ? "Wait for the current model comparison to finish." : null)" />
-        <SideBySideDialog @key="(typeof(SideBySideDialog), SessionId)" @ref="_sideBySideDialog" Lanes="Lanes" CurrentLane="@_lane" CurrentModel="@_model" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" OnStartComparison="StartSideBySide" />
+        <SideBySideDialog @key="(typeof(SideBySideDialog), SessionId)" @ref="_sideBySideDialog" Lanes="Lanes" CurrentLane="@_lane" CurrentModel="@_model" DefaultContextEngineEnabled="@EffectiveContextEngineEnabled" WinSummary="_sideBySideWinSummary" OnStartComparison="StartSideBySide" />
         <SideBySideResultsDialog @key="(typeof(SideBySideResultsDialog), SessionId)"
                                  Record="_sideBySideResults"
                                  CanContinue="@(CanDeliverTo(_runner) && !_runner.IsRunning && !ComparisonInProgress)"
                                  OnContinue="ContinueFromSavedSideBySideAsync"
+                                 OnImplement="ImplementFromSavedSideBySideAsync"
+                                 OnRevealLabels="RevealSavedSideBySideLabels"
                                  OnClose="CloseSideBySideResults" />
 
         @if (_showChanges)
@@ -790,7 +842,17 @@ else
                 var cmp = comparison.Comparison;
                 <article class="sess-sbs-card" @key="comparison.Id" aria-label="Side-by-side comparison result">
                     <div class="sess-sbs-card__header">
-                        <span class="sess-split__mode-badge">@cmp.ModeLabel</span>
+                        <div class="sess-sbs-card__badges">
+                            <span class="sess-split__mode-badge">@cmp.ModeLabel</span>
+                            @if (cmp.LabelsHidden)
+                            {
+                                <span class="sess-split__badge sess-split__badge--blind">Blind · labels hidden</span>
+                            }
+                            @if (cmp.WinnerSummaryLabel is { } winnerLabel)
+                            {
+                                <span class="sess-split__badge sess-split__badge--winner">@winnerLabel</span>
+                            }
+                        </div>
                         <span class="sess-muted" title="@AppNavigation.FullTime(comparison.AtUtc)">@AppNavigation.ClockTime(comparison.AtUtc)</span>
                     </div>
                     <p class="sess-sbs-card__prompt">@cmp.Prompt</p>

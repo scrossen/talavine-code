@@ -21,9 +21,17 @@
                 }
                 <strong class="sc-action-run__name">@r.ActionName</strong>
                 <span class="sc-chip">@r.Scope.ToString()</span>
+                @if (r.Kind == CodingActionKind.Crystal)
+                {
+                    <span class="sc-chip">crystal/0.1</span>
+                }
                 <span class="sc-chip @(r.LlmCalls == 0 ? "sc-chip--ok" : "sc-chip--accent")">
                     @(r.LlmCalls == 0 ? "0 tokens" : $"{r.LlmCalls} AI {(r.LlmCalls == 1 ? "call" : "calls")}")
                 </span>
+                @if (!string.IsNullOrWhiteSpace(r.FailureCode))
+                {
+                    <span class="sc-chip">@r.FailureCode</span>
+                }
                 <span class="sc-action-run__state">
                     @(r.IsActive ? (r.StepLabel ?? "Running…") : (r.Summary ?? r.Status.ToString()))
                 </span>
@@ -53,7 +61,14 @@
             <p class="sc-action-run__error">@r.Error</p>
         }
 
-        @if (r.Status == CodingActionRunStatus.NeedsApproval && !string.IsNullOrEmpty(r.ApprovalSha256))
+        @if (r.Status == CodingActionRunStatus.NeedsApproval && r.NeedsConfirmation)
+        {
+            <div class="sc-action-run__prompt" data-action-confirm-prompt>
+                <span class="sc-muted">This Crystal action requires your confirmation before running.</span>
+                <button type="button" class="sess-btn sess-btn--primary" data-action-confirm-run @onclick="() => OnApproveAndRun.InvokeAsync(r)">Confirm &amp; run</button>
+            </div>
+        }
+        else if (r.Status == CodingActionRunStatus.NeedsApproval && !string.IsNullOrEmpty(r.ApprovalSha256))
         {
             <div class="sc-action-run__prompt">
                 <span class="sc-muted">This project action lives in the repository and has not been approved yet.</span>

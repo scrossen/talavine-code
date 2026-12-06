@@ -1,6 +1,7 @@
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.Coding.Actions;
+using SwarmCore.Coding.Crystals;
 using SwarmCore.Coding.Extensions;
 using SwarmCore.Coding.Planning;
 using SwarmCore.Coding.Tools;
@@ -44,8 +45,11 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
             return AgentToolRoutingResult.Unchanged(candidates, "all profile tools initially available");
 
         var includeActions = MentionsActions(request.UserMessage);
+        var mentionsMarkdown = request.UserMessage?.Contains(".md", StringComparison.OrdinalIgnoreCase) == true
+            || request.UserMessage?.Contains(".markdown", StringComparison.OrdinalIgnoreCase) == true;
         var selected = candidates
-            .Where(t => InitialIds.Contains(t.ToolId) || (includeActions && ActionIds.Contains(t.ToolId)))
+            .Where(t => InitialIds.Contains(t.ToolId) || (includeActions && ActionIds.Contains(t.ToolId))
+                || (mentionsMarkdown && t.ToolId == MarkdownCrystalTools.QueryMdToolId))
             .OrderBy(t => t.ToolId, StringComparer.Ordinal)
             .ToArray();
         return new AgentToolRoutingResult

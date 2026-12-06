@@ -119,6 +119,7 @@ public partial class LlmRouter
             fallbackModel,
             selectedModel.Context,
             executionSettings);
+        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         await AppendExecutionStartedAuditAsync(
             functionType,
             attemptedFallback,
@@ -161,11 +162,11 @@ public partial class LlmRouter
                 fallbackUsed: true).ConfigureAwait(false);
             if (IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
             }
             throw new FallbackExecutionException(
                 $"Fallback provider {fallbackProvider}/{fallbackModel} threw during execution.",
@@ -323,11 +324,11 @@ public partial class LlmRouter
                                 fallbackUsed: true).ConfigureAwait(false);
                             if (IsRateLimitError(ex))
                             {
-                                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex).ConfigureAwait(false);
+                                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex, healedModel).ConfigureAwait(false);
                             }
                             else if (IsTimeoutOrTransientError(ex))
                             {
-                                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex).ConfigureAwait(false);
+                                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex, healedModel).ConfigureAwait(false);
                             }
                             throw new FallbackExecutionException(
                                 $"Self-healed fallback provider {fallbackProvider}/{healedModel} threw during execution.",
@@ -393,7 +394,7 @@ public partial class LlmRouter
                     fallbackProvider,
                     fallbackReason,
                     response.ErrorMessage,
-                    response.HttpStatusCode, response.FailureCategory);
+                    response.HttpStatusCode, response.FailureCategory, fallbackModel);
 
                 // Automatic multi-provider cascade: when Model Scout selected the
                 // route (not user/profile-pinned) and another healthy provider is
@@ -518,6 +519,7 @@ public partial class LlmRouter
             IsFallback: true));
 
         await TrackUsageAsync(functionType, fallbackSelection, prompt, response, stopwatch.ElapsedMilliseconds, options, fallbackUsed: true);
+        RecordRouteCompletionSuccess(fallbackProvider, fallbackModel, fallbackRecoveryLease);
 
         return response.Content;
         }
@@ -701,7 +703,8 @@ public partial class LlmRouter
         // best-effort at the storage layer; if it failed (or no tracker exists),
         // do not expose a retry signal that could repeat an uncertain paid call.
         var exhaustedProvider = attemptedFallback?.Provider ?? selectedModel.Provider;
-        if (_cooldownTracker is null || _cooldownTracker.IsAvailable(exhaustedProvider))
+        var exhaustedModel = attemptedFallback?.Model ?? selectedModel.Model;
+        if (_cooldownTracker is null || IsRouteAvailableInCooldown(exhaustedProvider, exhaustedModel))
         {
             return false;
         }
@@ -881,6 +884,7 @@ public partial class LlmRouter
             selectedModel.Context,
             executionSettings,
             LocalLlmWorkloadKind.Vision);
+        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         await AppendExecutionStartedAuditAsync(
             functionType,
             attemptedFallback,
@@ -921,11 +925,11 @@ public partial class LlmRouter
                 fallbackUsed: true).ConfigureAwait(false);
             if (IsRateLimitError(ex))
             {
-                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex).ConfigureAwait(false);
+                await RecordCooldownIfRateLimitAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
             }
             else if (IsTimeoutOrTransientError(ex))
             {
-                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex).ConfigureAwait(false);
+                await RecordCooldownIfTimeoutOrTransientAsync(fallbackProvider, ex, fallbackModel).ConfigureAwait(false);
             }
             throw new FallbackExecutionException(
                 $"Vision fallback provider {fallbackProvider}/{fallbackModel} threw during execution.",
@@ -1142,7 +1146,7 @@ public partial class LlmRouter
                     fallbackProvider,
                     ClassifyFailureReasonWithCategory(response).Reason,
                     response.ErrorMessage,
-                    response.HttpStatusCode, response.FailureCategory);
+                    response.HttpStatusCode, response.FailureCategory, fallbackModel);
 
                 throw new FallbackExecutionException(
                     $"Vision fallback provider {fallbackProvider}/{fallbackModel} returned an unsuccessful response: {response.ErrorMessage ?? "unknown error"}");
@@ -1215,6 +1219,7 @@ public partial class LlmRouter
             options,
             fallbackUsed: true,
             requiresVision: true);
+        RecordRouteCompletionSuccess(fallbackProvider, fallbackModel, fallbackRecoveryLease);
 
         return response.Content;
         }
@@ -2420,7 +2425,29 @@ public partial class LlmRouter
     /// before routing reports temporary exhaustion. Subsequent decisions skip
     /// this provider until the cooldown elapses. Safe when no tracker is wired up.
     /// </summary>
-    private Task RecordCooldownIfRateLimitAsync(string? providerName, Exception ex)
+    private bool IsRouteAvailableInCooldown(string providerName, string? model = null)
+        => _cooldownTracker is null
+           || (!string.IsNullOrWhiteSpace(model) && _cooldownTracker is ILlmRouteCooldownTracker routeTracker
+               ? routeTracker.IsRouteAvailable(providerName, model)
+               : _cooldownTracker.IsAvailable(providerName));
+
+    private ILlmCooldownRecoveryLease? TryAcquireCooldownRecoveryLease(string providerName, string? model)
+    {
+        if (_cooldownTracker is ILlmRouteCooldownTracker routeTracker
+            && routeTracker.TryAcquireRecoveryTrial(providerName, model, out var lease))
+        {
+            return lease;
+        }
+        return null;
+    }
+
+    private void RecordRouteCompletionSuccess(string providerName, string? model, ILlmCooldownRecoveryLease? lease)
+    {
+        lease?.ReportSuccess();
+        (_cooldownTracker as ILlmRouteCooldownTracker)?.RecordRouteSuccess(providerName, model);
+    }
+
+    private Task RecordCooldownIfRateLimitAsync(string? providerName, Exception ex, string? model = null)
     {
         if (_cooldownTracker is null) return Task.CompletedTask;
         if (string.IsNullOrWhiteSpace(providerName)) return Task.CompletedTask;
@@ -2440,7 +2467,7 @@ public partial class LlmRouter
             providerName,
             "rate_limit",
             ex.Message,
-            Services.LlmErrorPolicy.TryGetHttpStatusCode(ex), category);
+            Services.LlmErrorPolicy.TryGetHttpStatusCode(ex), category, model);
     }
 
     /// <summary>
@@ -2449,7 +2476,7 @@ public partial class LlmRouter
     /// request may already have reached a metered provider, so an immediate retry of
     /// the same physical route could create duplicate paid work.
     /// </summary>
-    private Task RecordCooldownIfTimeoutOrTransientAsync(string? providerName, Exception ex)
+    private Task RecordCooldownIfTimeoutOrTransientAsync(string? providerName, Exception ex, string? model = null)
     {
         if (string.IsNullOrWhiteSpace(providerName)) return Task.CompletedTask;
         if (!IsTimeoutOrTransientError(ex)) return Task.CompletedTask;
@@ -2486,7 +2513,7 @@ public partial class LlmRouter
                     .Resolve(category, isSubscriptionCli: false, ex.Message)
                     .LegacyReason,
                 ex.Message,
-                httpStatusCode, category);
+                httpStatusCode, category, model);
         }
 
         var retryAfter = Configuration.SubscriptionCliProviders.IsSubscriptionCliProvider(providerName)
@@ -2506,7 +2533,9 @@ public partial class LlmRouter
             providerName,
             retryAfter,
             ex.Message,
-            LlmFailureCategory.Timeout);
+            LlmFailureCategory.Timeout,
+            model,
+            httpStatusCode);
     }
 
     // Internal (not private) so architecture tests can prove the typed
@@ -2517,7 +2546,8 @@ public partial class LlmRouter
         string reason,
         string? errorMessage,
         int? httpStatusCode = null,
-        LlmFailureCategory? failureCategory = null)
+        LlmFailureCategory? failureCategory = null,
+        string? model = null)
     {
         if (string.IsNullOrWhiteSpace(providerName)) return;
 
@@ -2565,7 +2595,9 @@ public partial class LlmRouter
                 // The typed category rides along with the string reason so
                 // downstream consumers (health latch, probe clearing, UI chips)
                 // never have to re-derive it by keyword-sniffing the reason.
-                policy.Category)
+                policy.Category,
+                model,
+                httpStatusCode)
             .ConfigureAwait(false);
     }
 
@@ -2575,7 +2607,9 @@ public partial class LlmRouter
         string providerName,
         TimeSpan retryAfter,
         string? reason,
-        LlmFailureCategory? category = null)
+        LlmFailureCategory? category = null,
+        string? model = null,
+        int? httpStatusCode = null)
     {
         if (_cooldownTracker is null) return;
 
@@ -2587,9 +2621,29 @@ public partial class LlmRouter
         var trimmedReason = RoutingDiagnosticSanitizer.Sanitize(reason, 200);
         try
         {
-            await _cooldownTracker
-                .MarkExhaustedAsync(providerName, retryAfter, trimmedReason, category)
-                .ConfigureAwait(false);
+            if (_cooldownTracker is ILlmRouteCooldownTracker routeTracker)
+            {
+                var isSubscriptionCli = Configuration.SubscriptionCliProviders
+                    .IsSubscriptionCliProvider(providerName);
+                var scope = category is { } resolvedCategory
+                    ? Services.LlmErrorPolicy.ResolveCooldownScope(
+                        resolvedCategory, httpStatusCode, isSubscriptionCli, model, trimmedReason)
+                    : (string.IsNullOrWhiteSpace(model) || isSubscriptionCli
+                        ? LlmCooldownScope.Provider
+                        : LlmCooldownScope.Route);
+                if (scope != LlmCooldownScope.None)
+                {
+                    await routeTracker
+                        .MarkRouteExhaustedAsync(providerName, model, retryAfter, trimmedReason, category, scope)
+                        .ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                await _cooldownTracker
+                    .MarkExhaustedAsync(providerName, retryAfter, trimmedReason, category)
+                    .ConfigureAwait(false);
+            }
             // A subscription usage limit ends when the provider refills the
             // window. Tell the quota estimate when that is, so the refilled
             // subscription is not still ranked as drained after the cooldown.
@@ -2992,6 +3046,7 @@ public partial class LlmRouter
                 MinimumContextTokens = options?.MinimumContextTokens,
                 EstimatedInputTokens = EstimatePromptTokens(prompt),
                 EstimatedOutputTokens = ResolveEstimatedOutputTokens(options),
+                RequestedReasoningEffort = ResolveRequestedReasoningEffort(options),
                 MaximumEstimatedCostUsd = automaticFallbackCostLimit,
                 LatencyTargetMs = context.LatencyBudgetMs,
                 MinimumCapabilityScore = selectedModel.MinimumCapabilityScore,

@@ -2,6 +2,13 @@
     <div class="sess-hello">
         <h2 class="sess-hello__title">@(HasProject ? "What should we work on?" : "What can I help with?")</h2>
         <p class="sess-hello__copy">@(HasProject ? "Describe a change or ask about this project." : "Ask anything, or open a project folder to work on code.") Type <code>/</code> for commands. You can also change any setting by asking.</p>
+        @if (!HasProject && OnOpenProject.HasDelegate)
+        {
+            <div class="sess-hello__actions">
+                <button type="button" class="sess-btn sess-btn--primary" disabled="@OpenProjectDisabled" @onclick="() => OnOpenProject.InvokeAsync()">Open project…</button>
+                <a class="sess-btn" href="/new-project">New project…</a>
+            </div>
+        }
         <div class="sess-hello__examples">
             @foreach (var command in QuickCommands)
             {
@@ -30,6 +37,8 @@
 
 @code {
     [Parameter] public bool HasProject { get; set; }
+    [Parameter] public bool OpenProjectDisabled { get; set; }
+    [Parameter] public EventCallback OnOpenProject { get; set; }
     [Parameter] public EventCallback<string> OnChoose { get; set; }
 
     private static string CommandName(string label) => label.Split(' ', 2)[0];

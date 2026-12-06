@@ -70,10 +70,13 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider, IInertTextTrans
         http.DefaultRequestHeaders.Add("x-api-key", apiKey);
         http.DefaultRequestHeaders.Add("anthropic-version", AnthropicApiVersion);
 
+        var retryPolicy = ToolUseHttpRetry.ResolvePolicy(request);
         using var response = await ToolUseHttpRetry.SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, _messagesUrl) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
             request.RequireInertTextTransport ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead,
-            _logger, "Anthropic", ct, request.RequireInertTextTransport ? 1 : ToolUseHttpRetry.DefaultMaxAttempts);
+            _logger, "Anthropic", ct, retryPolicy.MaxAttempts,
+            totalWaitBudget: retryPolicy.TotalWaitBudget,
+            maxRetryAfter: retryPolicy.MaxRetryAfter);
         var body = request.RequireInertTextTransport ? await InertTextProtocol.ReadBodyAsync(response, ct) : await response.Content.ReadAsStringAsync(ct);
 
         if (!response.IsSuccessStatusCode)
@@ -112,9 +115,13 @@ public sealed class AnthropicToolUseProvider : IToolUseProvider, IInertTextTrans
         http.DefaultRequestHeaders.Add("x-api-key", apiKey);
         http.DefaultRequestHeaders.Add("anthropic-version", AnthropicApiVersion);
 
+        var retryPolicy = ToolUseHttpRetry.ResolvePolicy(request);
         using var response = await ToolUseHttpRetry.SendAsync(http,
             () => new HttpRequestMessage(HttpMethod.Post, _messagesUrl) { Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json") },
-            HttpCompletionOption.ResponseHeadersRead, _logger, "Anthropic", ct);
+            HttpCompletionOption.ResponseHeadersRead, _logger, "Anthropic", ct,
+            retryPolicy.MaxAttempts,
+            totalWaitBudget: retryPolicy.TotalWaitBudget,
+            maxRetryAfter: retryPolicy.MaxRetryAfter);
 
         if (!response.IsSuccessStatusCode)
         {

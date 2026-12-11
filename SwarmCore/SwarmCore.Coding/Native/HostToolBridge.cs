@@ -76,7 +76,11 @@ public static class HostToolBridgeCatalog
         var selected = new Dictionary<string, ToolDescriptor>(StringComparer.Ordinal);
         foreach (var tool in tools)
         {
-            if (NativeEquivalentToolIds.Contains(tool.ToolId) || tool.ToolId.StartsWith("mcp.", StringComparison.OrdinalIgnoreCase)) continue;
+            if (NativeEquivalentToolIds.Contains(tool.ToolId)
+                || string.Equals(tool.ToolId, ToolOutputSpillTools.InspectToolId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(tool.ToolId, ModelCompactionTools.CheckpointToolId, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(tool.ToolId, Tools.SpecialistModelTool.ToolId, StringComparison.OrdinalIgnoreCase)
+                || tool.ToolId.StartsWith("mcp.", StringComparison.OrdinalIgnoreCase)) continue;
             if (profile == HostToolProfile.Plan && !IsReadOnly(tool)) continue;
             selected.TryAdd(McpName(tool.ToolId), tool);
         }

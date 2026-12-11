@@ -18,6 +18,7 @@ public class DeepSeekLlmProvider : OpenAILlmProvider
     private readonly DeepSeekProviderOptions _deepSeekOptions;
     private readonly OpenAICompatibleExecutionContract _deepSeekContract = new(OpenAICompatibleContractFlavor.DeepSeek);
 
+    internal override OpenAICompatibleExecutionContract TextCompletionContract => _deepSeekContract;
     public override string ProviderName => "DeepSeek";
     public override LlmProviderExecutionContractDescriptor ExecutionContract => _deepSeekContract.Descriptor;
     public override LlmProviderExecutionTranslation TranslateExecution(string model, LlmGenerationParameters parameters,

@@ -22,6 +22,7 @@ public partial class OpenRouterLlmProvider : OpenAILlmProvider, ILlmImageGenerat
         new(OpenAICompatibleContractFlavor.OpenRouter);
     private readonly OpenRouterProviderOptions _openRouterOptions;
 
+    internal override OpenAICompatibleExecutionContract TextCompletionContract => _executionContract;
     public override string ProviderName => "OpenRouter";
 
     public override async Task<LlmModelCatalog> GetModelCatalogAsync(CancellationToken cancellationToken = default)

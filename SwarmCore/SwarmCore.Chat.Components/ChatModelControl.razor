@@ -8,6 +8,10 @@
         <span class="composer-model__dot @DotModifier" aria-hidden="true"></span>
         <span class="composer-model__provider">@FriendlyProvider</span><span aria-hidden="true">·</span>
         <span class="composer-model__name">@DisplayModel</span>
+        @if (string.Equals(RouteCategory, "unavailable", StringComparison.OrdinalIgnoreCase))
+        {
+            <span class="composer-model__status" title="Selected AI connection is turned off">Off</span>
+        }
         @if (!string.IsNullOrWhiteSpace(EffortLabel))
         {
             <span class="composer-model__effort">@EffortLabel</span>
@@ -61,6 +65,7 @@
         "subscription" => "composer-model__dot--sub",
         "local" => "composer-model__dot--local",
         "auto" => "composer-model__dot--auto",
+        "unavailable" => "composer-model__dot--warn",
         _ => "composer-model__dot--cloud"
     };
     protected override Task OnAfterRenderAsync(bool firstRender)
@@ -94,6 +99,13 @@
         if (_initialization is { } initialization) await initialization;
         if (_disposed || _module is not { } module) return;
         try { await module.InvokeVoidAsync("open", _root); }
+        catch (JSDisconnectedException) { }
+    }
+    public async Task CloseAsync()
+    {
+        if (_initialization is { } initialization) await initialization;
+        if (_disposed || _module is not { } module) return;
+        try { await module.InvokeVoidAsync("close", _root); }
         catch (JSDisconnectedException) { }
     }
     public async ValueTask DisposeAsync()

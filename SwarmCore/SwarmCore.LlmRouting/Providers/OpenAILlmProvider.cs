@@ -17,7 +17,7 @@ namespace SwarmCore.LlmRouting.Providers;
 /// Can be used with any application that provides ILlmApiKeyProvider.
 /// Self-heals from model deprecation by blacklisting failed models and retrying with the next available.
 /// </summary>
-public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract, ILlmModelCatalogProvider
+public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract, ILlmModelCatalogProvider, IBoundedTextExecutionContract
 {
     private static readonly DirectApiProviderPack Pack =
         ProviderPackCatalog.GetRequired("OpenAI").DirectApi!;
@@ -31,6 +31,15 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
     // Models confirmed deprecated/unavailable at runtime — excluded from selection permanently until restart.
     // The provider is a singleton shared by concurrent requests.
     private readonly ConcurrentDictionary<string, byte> _deprecatedModels = new(StringComparer.OrdinalIgnoreCase);
+
+    // Only the non-streaming chat-completions text sender below meters this contract.
+    internal virtual OpenAICompatibleExecutionContract TextCompletionContract => _executionContract;
+
+    LlmProviderExecutionTranslation? IBoundedTextExecutionContract.TranslateBoundedText(string model,
+        LlmGenerationParameters parameters, LlmRequestControl control, IReadOnlyDictionary<string, object> experimental) =>
+        !OpenAIResponsesContract.IsSelected(ProviderName, model) && GetExecutionContract(model) == TextCompletionContract.Descriptor
+            ? TextCompletionContract.Translate(model, parameters, control, experimental, metersPhysicalSends: true)
+            : null;
 
     public override string ProviderName => "OpenAI";
     public virtual LlmProviderExecutionContractDescriptor ExecutionContract => _executionContract.Descriptor;
@@ -214,6 +223,7 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
 
             // Self-repair: if the model is deprecated/not found, retry with next available model.
             if (!OpenAIResponsesContract.IsSelected(ProviderName, effectiveModel)
+                && LlmReservedExecutionSettings.GetPhysicalRequestBudget(executionSettings)?.Exhausted != true
                 && !result.WasSuccessful && IsModelDeprecationError(result.ErrorMessage))
             {
                 Logger.LogWarning(
@@ -256,13 +266,18 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
     private async Task<LlmResponse> CallChatCompletionAsync(
         string prompt, string model, Dictionary<string, object>? executionSettings, Stopwatch stopwatch)
     {
+        var budget = LlmReservedExecutionSettings.GetPhysicalRequestBudget(executionSettings);
         if (OpenAIResponsesContract.IsSelected(ProviderName, model))
+        {
+            if (budget is not null)
+                return CreateErrorResponse(model, "This text transport cannot meter a Responses request.", (int)stopwatch.ElapsedMilliseconds);
             return await CallResponsesAsync(prompt, model, executionSettings, stopwatch).ConfigureAwait(false);
+        }
         var requestCancellation =
             LlmReservedExecutionSettings.GetRequestCancellationToken(executionSettings);
         var apiKey = await GetApiKeyAsync();
 
-        using var client = HttpClientFactory.CreateClient();
+        using var client = HttpClientFactory.CreateClient(budget is null ? string.Empty : LlmRouter.TaskBudgetHttpClient);
         ApplyDefaultRequestHeaders(client, apiKey);
 
         // OpenAI auto-caches any input prefix >= 1024 tokens that repeats
@@ -288,7 +303,9 @@ public class OpenAILlmProvider : LlmProviderBase, ILlmProviderExecutionContract,
         var json = JsonSerializer.Serialize(request);
         var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-        var response = await client.PostAsync(
+        if (budget is not null && !budget.TryConsume())
+            return CreateErrorResponse(model, "The physical request limit was reached before sending.", (int)stopwatch.ElapsedMilliseconds);
+        using var response = await client.PostAsync(
             $"{BaseUrl}/chat/completions",
             content,
             requestCancellation);

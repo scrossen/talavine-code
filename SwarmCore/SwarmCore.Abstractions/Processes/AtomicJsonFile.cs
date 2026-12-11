@@ -16,6 +16,13 @@ public static class AtomicJsonFile
         T value,
         JsonSerializerOptions? options = null,
         int maximumAttempts = 8)
+        => WriteCore(path, value, options, maximumAttempts, flushToDisk: false);
+
+    internal static void WriteDurable<T>(string path, T value, JsonSerializerOptions options)
+        => WriteCore(path, value, options, maximumAttempts: 8, flushToDisk: true);
+
+    private static void WriteCore<T>(string path, T value, JsonSerializerOptions? options,
+        int maximumAttempts, bool flushToDisk)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         maximumAttempts = Math.Clamp(maximumAttempts, 1, 32);
@@ -24,7 +31,11 @@ public static class AtomicJsonFile
         var tempPath = fullPath + $".tmp-{Guid.NewGuid():N}";
         try
         {
-            File.WriteAllText(tempPath, JsonSerializer.Serialize(value, options));
+            using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, value, options);
+                if (flushToDisk) stream.Flush(flushToDisk: true);
+            }
             using var access = AcquireAccess(fullPath);
             for (var attempt = 1; ; attempt++)
             {

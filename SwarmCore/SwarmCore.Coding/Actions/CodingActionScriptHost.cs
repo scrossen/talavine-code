@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.Processes;
 using SwarmCore.Coding.Tools;
+using SwarmCore.Missions;
 using SwarmCore.Scripting;
 using SwarmCore.Services.Abstractions;
 
@@ -34,6 +35,7 @@ public sealed class CodingActionContext
     private readonly Func<string, IReadOnlyList<string>, string?, string?, bool, Task<CodingActionBackgroundStartResult>> _runBackground;
     private readonly Func<string, string?, int?, Task<string>> _askAi;
     private readonly Func<string, Task<string?>> _readSecret;
+    private readonly Func<CodingActionAgentRequest, CancellationToken, Task<CodingActionAgentResult>>? _runAgent;
     private readonly Action<string> _log;
     private readonly Action<string> _progress;
     private readonly Action<string> _setSummary;
@@ -51,7 +53,8 @@ public sealed class CodingActionContext
         Func<string, Task<string?>> readSecret,
         Action<string> log,
         Action<string> progress,
-        Action<string> setSummary)
+        Action<string> setSummary,
+        Func<CodingActionAgentRequest, CancellationToken, Task<CodingActionAgentResult>>? runAgent = null)
     {
         RepoRoot = repoRoot ?? workingRoot;
         WorkingRoot = workingRoot;
@@ -63,6 +66,7 @@ public sealed class CodingActionContext
         _runBackground = runBackground;
         _askAi = askAi;
         _readSecret = readSecret;
+        _runAgent = runAgent;
         _log = log;
         _progress = progress;
         _setSummary = setSummary;
@@ -123,16 +127,191 @@ public sealed class CodingActionContext
     /// <summary>Reads a declared vault secret by name and registers its value for automatic redaction from all output.</summary>
     public Task<string?> SecretAsync(string secretName) => _readSecret(secretName);
 
+    /// <summary>
+    /// Spawns a fresh, narrow coding sub-agent through the host's <see cref="ICodingActionAgentCallback"/>
+    /// and waits for it to settle. Inherits session authority and budget limits.
+    /// </summary>
+    public Task<CodingActionAgentResult> RunAgentAsync(
+        string task,
+        string? agentRole = null,
+        string? lane = null,
+        string? model = null,
+        bool worktree = false,
+        int timeoutSeconds = 300,
+        string? title = null)
+    {
+        if (string.IsNullOrWhiteSpace(task))
+            throw new ArgumentException("Agent task description is required.", nameof(task));
+        if (DryRun)
+        {
+            var preview = task.Length <= 80 ? task : task[..80] + "...";
+            Log($"[dry-run agent] role={agentRole ?? "default"} worktree={worktree}: {preview}");
+            return Task.FromResult(new CodingActionAgentResult(
+                true, "dry-run", "idle", "[dry-run agent output]", null, null, null, 0, 0));
+        }
+        if (_runAgent is null)
+            throw new InvalidOperationException("Sub-agent execution is not available in this host.");
+
+        var request = new CodingActionAgentRequest(
+            task,
+            Title: title,
+            AgentRole: agentRole,
+            Lane: lane,
+            Model: model,
+            Isolation: worktree ? "worktree" : null,
+            TimeoutSeconds: timeoutSeconds,
+            SessionId: SessionId,
+            WorkingRoot: WorkingRoot);
+        return _runAgent(request, CancellationToken);
+    }
+
+    /// <summary>Runs a named stage block with start/completion logging and elapsed duration tracking.</summary>
+    public async Task<T> StageAsync<T>(string name, Func<Task<T>> work)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Stage name is required.", nameof(name));
+        ArgumentNullException.ThrowIfNull(work);
+        CancellationToken.ThrowIfCancellationRequested();
+
+        Progress($"Stage: {name}");
+        Log($"[stage:{name}] starting");
+        var sw = Stopwatch.StartNew();
+        var result = await work().ConfigureAwait(false);
+        sw.Stop();
+        Log($"[stage:{name}] finished in {sw.ElapsedMilliseconds}ms");
+        return result;
+    }
+
+    /// <summary>
+    /// Executes ordered stages sequentially with bounded backtracking when a downstream verification
+    /// or review stage returns <see cref="ActionStageDecision.BacktrackTo"/>.
+    /// </summary>
+    public async Task<ActionPipelineResult> RunStagesAsync(IReadOnlyList<ActionPipelineStage> stages, int maxBacktracks = 3)
+    {
+        ArgumentNullException.ThrowIfNull(stages);
+        if (stages.Count == 0)
+            throw new ArgumentException("At least one pipeline stage is required.", nameof(stages));
+
+        var backtrackCap = Math.Clamp(maxBacktracks, 0, 10);
+        var indexByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < stages.Count; i++)
+        {
+            var stageName = stages[i].Name;
+            if (string.IsNullOrWhiteSpace(stageName))
+                throw new ArgumentException($"Stage at index {i} must have a non-empty name.", nameof(stages));
+            if (!indexByName.TryAdd(stageName.Trim(), i))
+                throw new ArgumentException($"Duplicate pipeline stage name '{stageName}'.", nameof(stages));
+        }
+
+        var artifacts = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var history = new List<ActionStageExecutionRecord>();
+        var attempts = new Dictionary<int, int>();
+        string? pendingFeedback = null;
+        var backtracksUsed = 0;
+        var index = 0;
+
+        while (index < stages.Count)
+        {
+            CancellationToken.ThrowIfCancellationRequested();
+            var stage = stages[index];
+            var attempt = attempts.GetValueOrDefault(index) + 1;
+            attempts[index] = attempt;
+
+            Progress($"Stage {index + 1}/{stages.Count}: {stage.Name} (attempt {attempt})");
+            Log($"[pipeline] stage '{stage.Name}' attempt {attempt}" + (pendingFeedback is null ? "" : $" (feedback: {pendingFeedback})"));
+
+            var stageCtx = new ActionStageContext(stage.Name, attempt, pendingFeedback, artifacts);
+            pendingFeedback = null;
+
+            var sw = Stopwatch.StartNew();
+            var decision = await stage.ExecuteAsync(stageCtx).ConfigureAwait(false);
+            sw.Stop();
+
+            history.Add(new ActionStageExecutionRecord(
+                stage.Name,
+                attempt,
+                decision.Outcome,
+                decision.TargetStage,
+                decision.Reason,
+                sw.Elapsed));
+
+            switch (decision.Outcome)
+            {
+                case ActionStageOutcome.Continue:
+                    index++;
+                    break;
+
+                case ActionStageOutcome.Fail:
+                    var failReason = string.IsNullOrWhiteSpace(decision.Reason)
+                        ? $"Stage '{stage.Name}' failed."
+                        : decision.Reason;
+                    return new ActionPipelineResult(false, backtracksUsed, failReason, history, artifacts);
+
+                case ActionStageOutcome.Backtrack:
+                    var targetName = decision.TargetStage?.Trim();
+                    if (string.IsNullOrWhiteSpace(targetName) || !indexByName.TryGetValue(targetName, out var targetIndex))
+                        return new ActionPipelineResult(false, backtracksUsed, $"Invalid backtrack target stage '{decision.TargetStage}'.", history, artifacts);
+                    if (targetIndex > index)
+                        return new ActionPipelineResult(false, backtracksUsed, $"Stage '{stage.Name}' cannot backtrack forward to '{targetName}'.", history, artifacts);
+                    if (backtracksUsed >= backtrackCap)
+                        return new ActionPipelineResult(false, backtracksUsed, $"Exceeded max backtracks ({backtrackCap}) at stage '{stage.Name}'.", history, artifacts);
+
+                    backtracksUsed++;
+                    pendingFeedback = decision.Reason;
+                    Log($"[pipeline] backtracking from '{stage.Name}' to '{stages[targetIndex].Name}' ({backtracksUsed}/{backtrackCap})");
+                    index = targetIndex;
+                    break;
+            }
+        }
+
+        return new ActionPipelineResult(true, backtracksUsed, null, history, artifacts);
+    }
+
     public string ResolvePath(string relativeOrAbsolutePath)
-        => Path.IsPathRooted(relativeOrAbsolutePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativeOrAbsolutePath))
+            throw new ArgumentException("Path cannot be empty.", nameof(relativeOrAbsolutePath));
+
+        var candidate = Path.IsPathRooted(relativeOrAbsolutePath)
             ? Path.GetFullPath(relativeOrAbsolutePath)
             : Path.GetFullPath(Path.Combine(WorkingRoot, relativeOrAbsolutePath));
+
+        var canonicalTarget = Path.TrimEndingDirectorySeparator(
+            SandboxPathResolver.CanonicalPath(SandboxPathResolver.ResolvePhysicalPath(candidate)));
+
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+        bool IsInside(string root)
+        {
+            if (string.IsNullOrWhiteSpace(root)) return false;
+            var canonicalRoot = Path.TrimEndingDirectorySeparator(
+                SandboxPathResolver.CanonicalPath(SandboxPathResolver.ResolvePhysicalPath(Path.GetFullPath(root))));
+            var prefix = canonicalRoot + Path.DirectorySeparatorChar;
+            return string.Equals(canonicalTarget, canonicalRoot, comparison)
+                || canonicalTarget.StartsWith(prefix, comparison);
+        }
+
+        if (!IsInside(WorkingRoot) && !IsInside(RepoRoot))
+        {
+            throw new UnauthorizedAccessException(
+                $"Path '{relativeOrAbsolutePath}' escapes the action working and repository roots.");
+        }
+
+        return canonicalTarget;
+    }
 
     public bool FileExists(string path) => File.Exists(ResolvePath(path));
     public string ReadFile(string path) => File.ReadAllText(ResolvePath(path));
     public void WriteFile(string path, string content)
     {
         var full = ResolvePath(path);
+        if (DryRun)
+        {
+            Log($"[dry-run] Would write {path} ({content?.Length ?? 0} chars)");
+            return;
+        }
         var dir = Path.GetDirectoryName(full);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         File.WriteAllText(full, content);
@@ -174,7 +353,7 @@ public sealed class CodingActionGitHelper(CodingActionContext ctx)
     public async Task<string> StatusShortAsync()
     {
         var res = await TryRunAsync("status", "--short").ConfigureAwait(false);
-        return res.Succeeded ? res.Stdout.Trim() : "";
+        return res.Succeeded ? res.Stdout.TrimEnd('\r', '\n') : "";
     }
 
     public async Task<bool> HasChangesAsync()
@@ -184,7 +363,7 @@ public sealed class CodingActionGitHelper(CodingActionContext ctx)
     {
         var status = await StatusShortAsync().ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(status)) return [];
-        return status.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        return status.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.Length > 3 ? line[3..].Trim() : line.Trim())
             .Where(path => path.Length > 0)
             .ToArray();
@@ -237,9 +416,50 @@ internal static class CodingActionShell
 
     private static string QuoteArg(string arg)
     {
+        if (arg.Contains('\0'))
+            throw new ArgumentException("Command argument cannot contain NUL characters.", nameof(arg));
         if (arg.Length == 0) return "\"\"";
-        if (!arg.Any(c => char.IsWhiteSpace(c) || c is '"' or '\'')) return arg;
-        return "\"" + arg.Replace("\"", "\\\"") + "\"";
+
+        if (!OperatingSystem.IsWindows())
+        {
+            if (arg.All(static c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or '/' or ':' or '=' or '+' or '@'))
+                return arg;
+            return "'" + arg.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+        }
+
+        if (arg.All(static c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or '/' or '\\' or ':' or '=' or '+' or '@'))
+            return arg;
+
+        // Windows CommandLineToArgvW-compatible double quoting.
+        var sb = new StringBuilder(arg.Length + 4);
+        sb.Append('"');
+        var backslashes = 0;
+        foreach (var ch in arg)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(ch);
+            }
+        }
+        if (backslashes > 0)
+            sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
     }
 }
 
@@ -250,15 +470,13 @@ public sealed class CodingActionScriptHost
 {
     private static readonly string[] BlockedSymbols =
     [
+        .. CSharpDangerousApis.BlockedSymbolPrefixes,
+        .. CSharpDangerousApis.WriteAndNetworkSymbolPrefixes,
         .. CSharpDangerousApis.ReflectionInvocationSymbolPrefixes,
-        "System.Reflection.Assembly.Load",
-        "System.Reflection.Assembly.LoadFrom",
-        "System.Reflection.Assembly.LoadFile",
-        "System.Reflection.Assembly.UnsafeLoadFrom",
-        "System.Runtime.Loader.AssemblyLoadContext",
-        "System.Reflection.Emit.",
         "System.Environment.Exit",
         "System.Environment.FailFast",
+        "SwarmCore.Coding.Tools.GitProcess",
+        "SwarmCore.Abstractions.Processes.ChildProcessLauncher",
     ];
 
     private static readonly SemanticSafetyOptions SafetyOptions = new()
@@ -320,6 +538,7 @@ public sealed class CodingActionScriptHost
         if (!ok) return new RoslynScriptResult(false, null, validationError);
 
         var globals = new CodingActionScriptGlobals { ctx = context };
-        return await _host.RunAsync(script, globals, timeout, ct).ConfigureAwait(false);
+        var cancellable = CSharpLoopCancellation.Inject(script, "ctx.CancellationToken.ThrowIfCancellationRequested();");
+        return await _host.RunAsync(cancellable, globals, timeout, ct).ConfigureAwait(false);
     }
 }

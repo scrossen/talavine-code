@@ -63,9 +63,12 @@ public static class ModelScoutCandidateRanker
         decimal? Projected(ModelScoutCandidate candidate, ModelScoutEffortVariantEvidence? variant)
             => ProjectedLatencyMs(candidate, variant, request.EstimatedOutputTokens);
 
+        var hasAvailableActiveLocalCandidate = materialized.Any(c =>
+            c.IsLocal && c.IsActiveLocalModel == true && c.IsAvailable);
+
         var eligibleForNormalization = materialized
             .Select(c => (Candidate: c, Variant: ModelScoutEffortPolicy.ResolveVariant(request, c)))
-            .Where(pair => BasicRejectionReason(request, pair.Candidate, pair.Variant, capabilityFloor, demand) is null)
+            .Where(pair => BasicRejectionReason(request, pair.Candidate, pair.Variant, capabilityFloor, demand, hasAvailableActiveLocalCandidate) is null)
             .ToList();
         var costs = eligibleForNormalization
             .Select(pair => EffectiveCost(request, pair.Candidate, pair.Variant))
@@ -81,7 +84,7 @@ public static class ModelScoutCandidateRanker
         var ranked = materialized.Select(candidate =>
         {
             var variant = ModelScoutEffortPolicy.ResolveVariant(request, candidate);
-            var rejection = BasicRejectionReason(request, candidate, variant, capabilityFloor, demand);
+            var rejection = BasicRejectionReason(request, candidate, variant, capabilityFloor, demand, hasAvailableActiveLocalCandidate);
             var routingPrior = CompleteRoutingPrior(candidate);
             var capability = candidate.FunctionPerformance is { } performance && performance.Matches(request, candidate)
                 ? performance.Score
@@ -143,6 +146,7 @@ public static class ModelScoutCandidateRanker
         // Compare measured projections, never provider names or guessed speed.
         .ThenBy(c => purpose != LlmTaskPurpose.Unspecified && demand.IsUserWaiting
             && projectedLatencies.Count > 0 && Projected(c.Candidate, ModelScoutEffortPolicy.ResolveVariant(request, c.Candidate)) > projectedLatencies.Min() * 2 ? 1 : 0)
+        .ThenBy(c => WarmCacheOrder(request, demand, c.Candidate))
         .ThenBy(c => ModelScoutTaskPurposePolicy.QualityOrder(purpose, c.Candidate))
         .ThenBy(c => purpose != LlmTaskPurpose.Unspecified
             ? ModelScoutCostPolicy.RoutineOrder(c.Candidate.Provider, c.Candidate.Model,
@@ -325,6 +329,24 @@ public static class ModelScoutCandidateRanker
         return 1;
     }
 
+    private static int WarmCacheOrder(
+        ModelScoutRecommendationRequest request,
+        LlmResolvedTaskDemand demand,
+        ModelScoutCandidate candidate)
+        => IsWarmCacheOrderingActive(request, demand)
+            ? (ModelScoutEffortPolicy.MatchesWarmRoute(request.WarmRoute, candidate) ? 0 : 1)
+            : 0;
+
+    private static bool IsWarmCacheOrderingActive(
+        ModelScoutRecommendationRequest request,
+        LlmResolvedTaskDemand demand)
+        => demand.IsUserWaiting
+           && request.WarmRoute is not null
+           && request.Weights is null
+           && string.IsNullOrWhiteSpace(request.ExactModel)
+           && string.IsNullOrWhiteSpace(request.Provider)
+           && request.ModelRequest is null;
+
     /// <summary>
     /// Among remote routes of one quality group: the saved connection
     /// preference (subscription-first by default), with a subscription whose
@@ -407,6 +429,10 @@ public static class ModelScoutCandidateRanker
                 ? $"effort '{variant.Effort}' variant (estimated)"
                 : $"effort '{variant.Effort}' variant");
 
+        if (IsWarmCacheOrderingActive(request, demand)
+            && ModelScoutEffortPolicy.MatchesWarmRoute(request.WarmRoute, candidate))
+            notes.Add("warm prompt cache (sticky route)");
+
         return notes.Count == 0 ? null : string.Join("; ", notes);
     }
 
@@ -439,9 +465,18 @@ public static class ModelScoutCandidateRanker
         ModelScoutCandidate candidate,
         ModelScoutEffortVariantEvidence? variant,
         decimal capabilityFloor,
-        LlmResolvedTaskDemand demand)
+        LlmResolvedTaskDemand demand,
+        bool hasAvailableActiveLocalCandidate)
     {
         if (!candidate.IsAvailable) return "provider/model is not currently available";
+        if (candidate.IsLocal
+            && candidate.IsActiveLocalModel == false
+            && !(!string.IsNullOrWhiteSpace(request.ExactModel)
+                 && candidate.Model.Equals(request.ExactModel, StringComparison.OrdinalIgnoreCase))
+            && !(request.PrivacyClass == LlmPrivacyClass.LocalOnly && !hasAvailableActiveLocalCandidate))
+        {
+            return "secondary local model is blocked by the single-local-model policy; change the active local model on the provider instead";
+        }
         if (ModelScoutEffortPolicy.RejectionReason(request, candidate, variant) is { } effortIssue)
             return effortIssue;
         if (ModelScoutModelRequests.Rejection(request.ModelRequest, candidate.Provider, candidate.Model,

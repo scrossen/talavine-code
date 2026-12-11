@@ -320,6 +320,18 @@ public sealed record AgentTurnRequest
     public CurrentViewSnapshot? CurrentView { get; init; }
 
     /// <summary>
+    /// Optional active ontology object reference for state-aware tool filtering
+    /// and live-row rule verification during this turn.
+    /// </summary>
+    public SwarmCore.Abstractions.Ontology.ObjectRef? ActiveObjectRef { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.Abstractions.Ontology.IObjectViewProvider? ObjectViewProvider { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.Abstractions.Ontology.IObjectRuleEvaluator? ObjectRuleEvaluator { get; init; }
+
+    /// <summary>
     /// Host-declared routing demand for this turn, derived by the surface that
     /// started it from its own metadata (for example, an evidence workspace
     /// declares high-stakes work). Never derived from model output or from

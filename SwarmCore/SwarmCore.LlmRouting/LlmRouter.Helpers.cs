@@ -110,16 +110,42 @@ public partial class LlmRouter
             IsFallback: true,
             FallbackReason: reason));
 
+        var (fallbackAdmitted, fallbackRecoveryLease) = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
+        using var fallbackRecoveryLeaseGuard = fallbackRecoveryLease;
+        if (!fallbackAdmitted)
+        {
+            var cascaded = await TryCascadeAutomaticFallbackAsync(
+                functionType,
+                prompt,
+                selectedModel,
+                fallbackProvider,
+                fallbackModel,
+                stopwatch,
+                options,
+                requestId,
+                fallbackReason: "rate_limit",
+                fallbackCategory: LlmFailureCategory.RateLimit,
+                primaryCategory,
+                excludedProviders,
+                remainingAutomaticCascadeHops).ConfigureAwait(false);
+            if (cascaded is not null)
+            {
+                return cascaded;
+            }
+
+            throw new FallbackExecutionException(
+                $"Fallback route {fallbackProvider}/{fallbackModel} is in cooldown or another caller holds its half-open recovery trial.");
+        }
+
         // Synthesize a selection that carries the original context onto the fallback route,
         // so context-aware defaults (reasoning_effort for gpt-5 etc.) still apply on fallback.
         var fallbackProbe = attemptedFallback;
-        var executionSettings = BuildExecutionSettings(options, fallbackProbe);
+        var executionSettings = BuildExecutionSettings(options, fallbackProbe, nonStreamingText: true);
         using var fallbackSlot = await AcquireLocalSlotAsync(
             fallbackProvider,
             fallbackModel,
             selectedModel.Context,
             executionSettings);
-        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         await AppendExecutionStartedAuditAsync(
             functionType,
             attemptedFallback,
@@ -279,7 +305,7 @@ public partial class LlmRouter
                             CapabilityEvidenceSource = failedFallback.CapabilityEvidenceSource,
                         }, promoteConfiguredFallback: true);
                         attemptedFallback = healedSelection;
-                        var healedSettings = BuildExecutionSettings(options, healedSelection);
+                        var healedSettings = BuildExecutionSettings(options, healedSelection, nonStreamingText: true);
                         await AppendFallbackSelectionAuditAsync(
                             functionType,
                             prompt,
@@ -400,58 +426,23 @@ public partial class LlmRouter
                 // route (not user/profile-pinned) and another healthy provider is
                 // available beyond this failed fallback, roll directly onto it
                 // instead of failing the turn prematurely.
-                var canCascadeAutomatically = remainingAutomaticCascadeHops > 0
-                    && selectedModel.IsDefault
-                    && !selectedModel.IsUserPinned
-                    && !HasExactValidatedAdmission(selectedModel, options)
-                    && options?.OverrideProvenance is not (LlmOverrideProvenance.User or LlmOverrideProvenance.Profile)
-                    && await IsAutomaticModelScoutSelectionEnabledAsync().ConfigureAwait(false);
-                if (canCascadeAutomatically)
+                var cascaded = await TryCascadeAutomaticFallbackAsync(
+                    functionType,
+                    prompt,
+                    selectedModel,
+                    fallbackProvider,
+                    fallbackModel,
+                    stopwatch,
+                    options,
+                    requestId,
+                    fallbackReason,
+                    fallbackCategory,
+                    primaryCategory,
+                    excludedProviders,
+                    remainingAutomaticCascadeHops).ConfigureAwait(false);
+                if (cascaded is not null)
                 {
-                    var nextExcluded = new HashSet<string>(
-                        excludedProviders ?? [],
-                        StringComparer.OrdinalIgnoreCase)
-                    {
-                        ResolveRegisteredProviderName(selectedModel.Provider),
-                        ResolveRegisteredProviderName(fallbackProvider),
-                    };
-                    var cascadeSelection = CarryRoutePolicy(selectedModel, new LlmModelSelection
-                    {
-                        Provider = fallbackProvider,
-                        Model = fallbackModel,
-                        IsDefault = true,
-                        Reason = $"Automatic failover cascade after {fallbackReason}",
-                        Context = selectedModel.Context,
-                        AuditCorrelationId = selectedModel.AuditCorrelationId,
-                    });
-                    var nextCandidate = await TryResolveProvenModelScoutFallbackAsync(
-                        functionType,
-                        cascadeSelection,
-                        prompt,
-                        requiresVision: false,
-                        options,
-                        nextExcluded).ConfigureAwait(false);
-                    if (nextCandidate is not null)
-                    {
-                        _logger.LogWarning(
-                            "Fallback {FailedFallback}/{FailedModel} failed ({Reason}); cascading automatically to {NextProvider}/{NextModel}",
-                            fallbackProvider,
-                            fallbackModel,
-                            fallbackReason,
-                            nextCandidate.Value.Provider,
-                            nextCandidate.Value.Model);
-                        return await HandleFallbackAsync(
-                            functionType,
-                            prompt,
-                            cascadeSelection,
-                            stopwatch,
-                            options,
-                            fallbackReason,
-                            requestId,
-                            fallbackCategory ?? primaryCategory,
-                            nextExcluded,
-                            remainingAutomaticCascadeHops - 1).ConfigureAwait(false);
-                    }
+                    return cascaded;
                 }
 
                 throw new FallbackExecutionException(
@@ -876,6 +867,14 @@ public partial class LlmRouter
             IsFallback: true,
             FallbackReason: reason));
 
+        var (fallbackAdmitted, fallbackRecoveryLease) = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
+        using var fallbackRecoveryLeaseGuard = fallbackRecoveryLease;
+        if (!fallbackAdmitted)
+        {
+            throw new FallbackExecutionException(
+                $"Vision fallback route {fallbackProvider}/{fallbackModel} is in cooldown or another caller holds its half-open recovery trial.");
+        }
+
         var visionFallbackSelection = attemptedFallback;
         var executionSettings = BuildExecutionSettings(options, visionFallbackSelection);
         using var fallbackSlot = await AcquireLocalSlotAsync(
@@ -884,7 +883,6 @@ public partial class LlmRouter
             selectedModel.Context,
             executionSettings,
             LocalLlmWorkloadKind.Vision);
-        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         await AppendExecutionStartedAuditAsync(
             functionType,
             attemptedFallback,
@@ -1351,6 +1349,23 @@ public partial class LlmRouter
             var accountedOutputTokens = response.OutputTokens > 0
                 ? response.OutputTokens
                 : estimatedOutputTokens;
+            if (ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var sessionKey))
+            {
+                if (succeeded)
+                {
+                    _warmRoutes.RecordSuccess(
+                        functionType,
+                        sessionKey,
+                        model.Provider,
+                        model.Model,
+                        accountedInputTokens,
+                        response.CacheReadInputTokens);
+                }
+                else
+                {
+                    _warmRoutes.Invalidate(functionType, sessionKey, model.Provider, model.Model);
+                }
+            }
 
             decimal cost;
             if (response.ProviderReportedCostUsd is >= 0m)
@@ -1575,6 +1590,10 @@ public partial class LlmRouter
                 PromptText = prompt
             };
             RecordTypedJsonPhysicalCall(succeeded: false, model);
+            if (ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var sessionKey))
+            {
+                _warmRoutes.Invalidate(functionType, sessionKey, model.Provider, model.Model);
+            }
 
             await AppendExecutionAuditAsync(
                 functionType,
@@ -2012,13 +2031,16 @@ public partial class LlmRouter
                                     || options?.OverrideProvenance is
                                         LlmOverrideProvenance.User or
                                         LlmOverrideProvenance.Profile;
-            if (!explicitAuthority && fallback.ModelScoutDecisionReceipt is null)
+            var laneRouterAuthority = primary.SelectedByLaneRouter || fallback.SelectedByLaneRouter;
+            if (!explicitAuthority && !laneRouterAuthority && fallback.ModelScoutDecisionReceipt is null)
             {
                 throw new InvalidOperationException(
                     "An automatic runtime fallback has no Model Scout decision receipt.");
             }
             if (explicitAuthority)
                 ModelScoutExecutionAdmission.AdmitExactConstraint(functionType, fallback, "exact-user");
+            else if (laneRouterAuthority)
+                ModelScoutExecutionAdmission.AdmitExactConstraint(functionType, fallback, "manual");
 
             var policy = _routingPolicyStore is null
                 ? RoutingPolicy.Default
@@ -2214,7 +2236,7 @@ public partial class LlmRouter
     private sealed class FallbackExecutionException(string message, Exception? innerException = null)
         : InvalidOperationException(message, innerException);
 
-    private Dictionary<string, object> BuildExecutionSettings(LlmRouterOptions? options, LlmModelSelection? selection = null)
+    private Dictionary<string, object> BuildExecutionSettings(LlmRouterOptions? options, LlmModelSelection? selection = null, bool nonStreamingText = false)
     {
         var provider = selection is null ? null : _providerRegistry.GetProvider(selection.Provider);
         var experimental = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
@@ -2233,7 +2255,7 @@ public partial class LlmRouter
             selection?.Model ?? string.Empty,
             options,
             selection,
-            experimental);
+            experimental, nonStreamingText);
         var functionType = selection?.ModelScoutDecisionReceipt?.FunctionType
             ?? selection?.ModelScoutConstraintAdmission?.FunctionType
             ?? selection?.ValidatedAdmissionReceipt?.FunctionType;
@@ -2431,14 +2453,102 @@ public partial class LlmRouter
                ? routeTracker.IsRouteAvailable(providerName, model)
                : _cooldownTracker.IsAvailable(providerName));
 
-    private ILlmCooldownRecoveryLease? TryAcquireCooldownRecoveryLease(string providerName, string? model)
+    private async Task<string?> TryCascadeAutomaticFallbackAsync(
+        string functionType,
+        string prompt,
+        LlmModelSelection selectedModel,
+        string fallbackProvider,
+        string fallbackModel,
+        Stopwatch stopwatch,
+        LlmRouterOptions? options,
+        string requestId,
+        string fallbackReason,
+        LlmFailureCategory? fallbackCategory,
+        LlmFailureCategory? primaryCategory,
+        HashSet<string>? excludedProviders,
+        int remainingAutomaticCascadeHops)
     {
-        if (_cooldownTracker is ILlmRouteCooldownTracker routeTracker
-            && routeTracker.TryAcquireRecoveryTrial(providerName, model, out var lease))
+        var canCascadeAutomatically = remainingAutomaticCascadeHops > 0
+            && selectedModel.IsDefault
+            && !selectedModel.IsUserPinned
+            && !selectedModel.SelectedByLaneRouter
+            && !HasExactValidatedAdmission(selectedModel, options)
+            && options?.OverrideProvenance is not (LlmOverrideProvenance.User or LlmOverrideProvenance.Profile)
+            && await IsAutomaticModelScoutSelectionEnabledAsync().ConfigureAwait(false);
+        if (!canCascadeAutomatically)
         {
-            return lease;
+            return null;
         }
-        return null;
+
+        var nextExcluded = new HashSet<string>(
+            excludedProviders ?? [],
+            StringComparer.OrdinalIgnoreCase)
+        {
+            ResolveRegisteredProviderName(selectedModel.Provider),
+            ResolveRegisteredProviderName(fallbackProvider),
+        };
+        var cascadeSelection = CarryRoutePolicy(selectedModel, new LlmModelSelection
+        {
+            Provider = fallbackProvider,
+            Model = fallbackModel,
+            IsDefault = true,
+            Reason = $"Automatic failover cascade after {fallbackReason}",
+            Context = selectedModel.Context,
+            AuditCorrelationId = selectedModel.AuditCorrelationId,
+        });
+        var nextCandidate = await TryResolveProvenModelScoutFallbackAsync(
+            functionType,
+            cascadeSelection,
+            prompt,
+            requiresVision: false,
+            options,
+            nextExcluded).ConfigureAwait(false);
+        if (nextCandidate is null)
+        {
+            return null;
+        }
+
+        _logger.LogWarning(
+            "Fallback {FailedFallback}/{FailedModel} failed ({Reason}); cascading automatically to {NextProvider}/{NextModel}",
+            fallbackProvider,
+            fallbackModel,
+            fallbackReason,
+            nextCandidate.Value.Provider,
+            nextCandidate.Value.Model);
+        return await HandleFallbackAsync(
+            functionType,
+            prompt,
+            cascadeSelection,
+            stopwatch,
+            options,
+            fallbackReason,
+            requestId,
+            fallbackCategory ?? primaryCategory,
+            nextExcluded,
+            remainingAutomaticCascadeHops - 1).ConfigureAwait(false);
+    }
+
+    private (bool Admitted, ILlmCooldownRecoveryLease? Lease) TryAcquireCooldownRecoveryLease(
+        LlmModelSelection selection,
+        LlmRouterOptions? options)
+    {
+        var bypassCooldownGate = selection.IsUserPinned
+            || options?.OverrideProvenance is LlmOverrideProvenance.User or LlmOverrideProvenance.Profile
+            || HasExactValidatedAdmission(selection, options);
+        return TryAcquireCooldownRecoveryLease(selection.Provider, selection.Model, bypassCooldownGate);
+    }
+
+    private (bool Admitted, ILlmCooldownRecoveryLease? Lease) TryAcquireCooldownRecoveryLease(
+        string providerName,
+        string? model,
+        bool bypassCooldownGate = false)
+    {
+        if (_cooldownTracker is ILlmRouteCooldownTracker routeTracker)
+        {
+            var admitted = routeTracker.TryAcquireRecoveryTrial(providerName, model, out var lease);
+            return (admitted || bypassCooldownGate, lease);
+        }
+        return (true, null);
     }
 
     private void RecordRouteCompletionSuccess(string providerName, string? model, ILlmCooldownRecoveryLease? lease)
@@ -2748,6 +2858,59 @@ public partial class LlmRouter
                 reason,
                 exactAdmissionMessage).ConfigureAwait(false);
             throw new InvalidOperationException(exactAdmissionMessage);
+        }
+
+        if (selectedModel.SelectedByLaneRouter)
+        {
+            if (selectedModel.IsUserPinned
+                || options?.DisableFallback == true
+                || string.IsNullOrWhiteSpace(selectedModel.FallbackProvider)
+                || string.IsNullOrWhiteSpace(selectedModel.FallbackModel))
+            {
+                var noLaneFallbackMessage =
+                    $"No fallback route configured for {selectedModel.Provider}/{selectedModel.Model} on {functionType} (reason={reason}).";
+                await ReportOperationalFailureAsync(
+                    functionType,
+                    selectedModel,
+                    requiresVision,
+                    reason,
+                    noLaneFallbackMessage).ConfigureAwait(false);
+                throw new LlmNoUsableRouteException(noLaneFallbackMessage);
+            }
+
+            var laneFallbackProvider = ResolveRegisteredProviderName(selectedModel.FallbackProvider);
+            var laneFallbackModel = selectedModel.FallbackModel!;
+            if (excludedProviders is not null && excludedProviders.Contains(laneFallbackProvider))
+            {
+                var excludedMessage =
+                    $"Automatic fallback route {laneFallbackProvider}/{laneFallbackModel} was already attempted for {functionType} (reason={reason}).";
+                await ReportOperationalFailureAsync(
+                    functionType,
+                    selectedModel,
+                    requiresVision,
+                    reason,
+                    excludedMessage).ConfigureAwait(false);
+                throw new LlmNoUsableRouteException(excludedMessage);
+            }
+
+            if (await ViolatesLocalOnlyPrivacyAsync(
+                    laneFallbackProvider,
+                    laneFallbackModel,
+                    selectedModel.Context,
+                    options).ConfigureAwait(false))
+            {
+                var privacyMessage =
+                    $"Configured fallback route {laneFallbackProvider}/{laneFallbackModel} is forbidden for {functionType}: LocalOnly privacy does not permit a cloud fallback.";
+                await ReportOperationalFailureAsync(
+                    functionType,
+                    selectedModel,
+                    requiresVision,
+                    reason,
+                    privacyMessage).ConfigureAwait(false);
+                throw new InvalidOperationException(privacyMessage);
+            }
+
+            return (laneFallbackProvider, laneFallbackModel);
         }
 
         var hasConfiguredFallback = !string.IsNullOrWhiteSpace(selectedModel.FallbackProvider)

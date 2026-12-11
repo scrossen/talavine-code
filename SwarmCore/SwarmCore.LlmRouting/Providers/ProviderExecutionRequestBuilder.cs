@@ -2,6 +2,12 @@ using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.LlmRouting.Providers;
 
+internal interface IBoundedTextExecutionContract
+{
+    LlmProviderExecutionTranslation? TranslateBoundedText(string model, LlmGenerationParameters parameters,
+        LlmRequestControl control, IReadOnlyDictionary<string, object> experimental);
+}
+
 /// <summary>
 /// Implemented by a provider without a typed execution contract that still owns
 /// how a portable reasoning request maps onto its legacy settings, so the
@@ -27,7 +33,7 @@ internal static class ProviderExecutionRequestBuilder
         string model,
         LlmRouterOptions? options,
         LlmModelSelection? selection,
-        IReadOnlyDictionary<string, object>? additionalExperimental = null)
+        IReadOnlyDictionary<string, object>? additionalExperimental = null, bool nonStreamingText = false)
     {
         var merged = Merge(selection?.ExecutionSettings, options?.ExecutionSettings, additionalExperimental);
         var legacy = InferLegacyParameters(merged);
@@ -98,7 +104,10 @@ internal static class ProviderExecutionRequestBuilder
         RemoveSemanticAliases(merged);
         if (provider is ILlmProviderExecutionContract contract)
         {
-            var translation = contract.TranslateExecution(model, parameters, control, merged);
+            var boundedText = nonStreamingText && control.PhysicalRequestBudget is not null
+                ? (provider as IBoundedTextExecutionContract)?.TranslateBoundedText(model, parameters, control, merged)
+                : null;
+            var translation = boundedText ?? contract.TranslateExecution(model, parameters, control, merged);
             var translated = new Dictionary<string, object>(
                 translation.WireSettings,
                 StringComparer.OrdinalIgnoreCase);

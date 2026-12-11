@@ -92,6 +92,7 @@ public sealed class HarnessCompositionTests
         services.AddSingleton(Unimplemented<SwarmCore.Abstractions.LlmRouting.ILlmRouter>());
         services.AddSingleton(Unimplemented<SwarmCore.Abstractions.LlmRouting.ILlmProviderRegistry>());
         services.AddSingleton(Unimplemented<SwarmCore.Agent.Continual.IMissionStore>());
+        services.AddSingleton<SwarmCore.Agent.Procedures.IAgentProcedureStore, SwarmCore.Agent.Procedures.InMemoryAgentProcedureStore>();
         services.AddSingleton(Unimplemented<SwarmCore.Agent.Continual.IContinualObjectiveTextSanitizer>());
         services.AddSingleton(new MissionBrowserOptions());
         // TryAdd on purpose: for seams the harness never registers, a host's TryAdd wins in either order.

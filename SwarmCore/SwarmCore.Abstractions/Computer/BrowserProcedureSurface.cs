@@ -30,7 +30,7 @@ public sealed record BrowserProcedureTarget
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<BrowserProcedureActionKind>))]
-public enum BrowserProcedureActionKind { FillUsername, FillPassword, Click, Wait, NavigateStart }
+public enum BrowserProcedureActionKind { FillUsername, FillPassword, FillVerificationCode, Click, Wait, NavigateStart }
 
 public sealed record BrowserProcedureStep
 {

@@ -347,12 +347,13 @@ public sealed record CrystalExpectations
 
 public sealed record CrystalStep
 {
+    public const int DefaultTimeoutSeconds = 120;
     public required string Id { get; init; }
     public required string ToolId { get; init; }
     public required CrystalSideEffect SideEffect { get; init; }
     public required JsonObject Arguments { get; init; }
     public IReadOnlyList<CrystalBinding>? Bindings { get; init; }
-    public int TimeoutSeconds { get; init; } = 120;
+    public int TimeoutSeconds { get; init; } = DefaultTimeoutSeconds;
     public CrystalExpectations? Expectations { get; init; }
 }
 

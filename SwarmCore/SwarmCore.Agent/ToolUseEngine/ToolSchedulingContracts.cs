@@ -70,6 +70,11 @@ public interface IToolJournalProtector
 {
     string Protect(string value);
     string Unprotect(string value);
+    bool TryUnprotect(string value, out string? plaintext)
+    {
+        plaintext = Unprotect(value);
+        return !string.IsNullOrEmpty(plaintext);
+    }
 }
 
 public interface IToolSchedulerFactory

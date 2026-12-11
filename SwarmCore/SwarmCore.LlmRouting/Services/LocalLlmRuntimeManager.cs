@@ -142,8 +142,9 @@ public sealed class LocalLlmRuntimeManager : ILocalLlmRuntimeManager
         var row = entry.Read();
         if (row is null) return false;
         var snapshot = _queueJournal.Read();
-        return LocalLlmFairScheduler.Select(snapshot.Items, _queueJournal.ReadServiceHistory(),
-            DateTimeOffset.UtcNow, StarvationAge)?.Id == row.Id;
+        var history = _queueJournal.ReadServiceHistory();
+        return LocalLlmFairScheduler.Select(snapshot.Items, history.LastServed,
+            DateTimeOffset.UtcNow, StarvationAge, history.EmbeddingBatch)?.Id == row.Id;
     }
 
     private async Task<IDisposable> AcquireFairSlotAsync(LocalLlmRuntimeRequest request,

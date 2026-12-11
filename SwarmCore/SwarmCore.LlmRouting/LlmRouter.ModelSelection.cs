@@ -100,15 +100,18 @@ public partial class LlmRouter
                 effectiveRequiresVision,
                 trace).ConfigureAwait(false);
             ValidateModelRequestRoute(functionType, options, selection.Provider, selection.Model);
-            if (!IsScoutResearchRequest(options))
+            if (!IsScoutResearchRequest(options) && !selection.SelectedByLaneRouter)
                 selection = await EnsureHardRequirementsOrFallbackAsync(
                 functionType,
                 prompt,
                 selection,
                 effectiveRequiresVision,
                 options).ConfigureAwait(false);
-            selection = await AdmitScoutSelectionAsync(
-                functionType, prompt, selection, options, effectiveRequiresVision).ConfigureAwait(false);
+            if (!selection.SelectedByLaneRouter)
+                selection = await AdmitScoutSelectionAsync(
+                    functionType, prompt, selection, options, effectiveRequiresVision).ConfigureAwait(false);
+            else
+                selection.AllowPreferenceMaterialization = false;
             selection.ExecutionAdmissionPrompt = prompt;
             ValidateModelRequestRoute(functionType, options, selection.Provider, selection.Model);
             // A Model Scout decision already has a durable recommendation receipt.
@@ -164,6 +167,15 @@ public partial class LlmRouter
             options?.PrivacyClass ?? LlmPrivacyClass.Unspecified,
             options?.Urgency ?? LlmUrgency.Unspecified,
             options?.Workload ?? LlmWorkloadKind.Unspecified);
+
+        if (CanUseLaneRouter(functionType, options))
+        {
+            return await SelectViaLaneRouterAsync(
+                functionType,
+                context,
+                requiresVision,
+                options).ConfigureAwait(false);
+        }
 
         // Check for explicit overrides first
         if (!string.IsNullOrEmpty(options?.OverrideProvider) && !string.IsNullOrEmpty(options?.OverrideModel))
@@ -1133,6 +1145,7 @@ public partial class LlmRouter
                 RequireCurrentFunctionEvidence = strictCurrentFunctionEvidence,
                 MaintainCurrentFunctionEvidenceRecovery = true,
                 MaintainServingInventory = true,
+                WarmRoute = ResolveWarmRoute(functionType, options),
             };
             var decision = await RecommendForRoutingAsync(
                 request, cancellationToken, retryStalledCandidateEvidence).ConfigureAwait(false);
@@ -1664,6 +1677,7 @@ public partial class LlmRouter
                 RequireCurrentFunctionEvidence = strictCurrentFunctionEvidence,
                 MaintainCurrentFunctionEvidenceRecovery = true,
                 MaintainServingInventory = true,
+                WarmRoute = ResolveWarmRoute(functionType, options),
             }, cancellationToken).ConfigureAwait(false);
 
             if (string.IsNullOrWhiteSpace(decision.AuditCorrelationId))
@@ -1909,6 +1923,7 @@ public partial class LlmRouter
         target.BlockWeakerPolicyFallback = source.BlockWeakerPolicyFallback;
         target.RequireCurrentFunctionEvidence = source.RequireCurrentFunctionEvidence;
         target.AllowPreferenceMaterialization = source.AllowPreferenceMaterialization;
+        target.SelectedByLaneRouter = source.SelectedByLaneRouter;
         target.ExecutionAdmissionPrompt ??= source.ExecutionAdmissionPrompt;
         target.FallbackModelScoutDecisionReceipt = source.FallbackModelScoutDecisionReceipt;
         if (promoteConfiguredFallback)

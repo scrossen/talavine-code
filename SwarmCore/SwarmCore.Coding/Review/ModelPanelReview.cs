@@ -109,7 +109,36 @@ public sealed record ModelPanelReviewResult(
     bool Success, string? Message, string Question,
     IReadOnlyList<ModelPanelAnswer> Answers, IReadOnlyList<ModelPanelJudgment> Judgments,
     string? Winner, IReadOnlyDictionary<string, int> Scores, IReadOnlyDictionary<string, int> FirstPlaceVotes, string Summary,
-    ModelPanelDebate? Debate = null);
+    ModelPanelDebate? Debate = null)
+{
+    public string Decision => !Success || Winner is null ? "no-selection" : Debate?.DecidedBy switch
+    {
+        "judge" => "judge",
+        "only answer" => "only-answer",
+        "consensus" => "consensus",
+        "support" => "fallback",
+        _ when Answers.Count(a => a.Usable) == 1 => "only-answer",
+        _ when Judgments.Any(j => j.Error is null && j.Ranking.Count > 0) && VoteTies(Winner, Scores, FirstPlaceVotes).Count == 0 => "vote",
+        _ => "fallback"
+    };
+
+    public string Headline => Decision switch
+    {
+        "judge" => $"Judge {Debate?.Judge} picked {Winner}.",
+        "only-answer" => $"Only {Winner} returned a usable answer.",
+        "fallback" when Debate is null && Judgments.Any(j => j.Error is null && j.Ranking.Count > 0)
+            => $"Fallback selected {Winner} by lane order after a tied vote.",
+        "fallback" => $"Fallback selected {Winner}. No valid judge ranking was available.",
+        "consensus" => $"The models agreed on {Winner}.",
+        "vote" => $"Panel vote selected {Winner}.",
+        _ => "No answer was selected."
+    };
+
+    internal static List<string> VoteTies(string? winner, IReadOnlyDictionary<string, int> scores, IReadOnlyDictionary<string, int> firsts)
+        => winner is null ? [] : scores.Where(s => !string.Equals(s.Key, winner, StringComparison.OrdinalIgnoreCase)
+            && s.Value == scores.GetValueOrDefault(winner) && firsts.GetValueOrDefault(s.Key) == firsts.GetValueOrDefault(winner))
+            .Select(s => s.Key).ToList();
+}
 
 /// <summary>One plain completion on an exact lane route. The default goes through the host's router with the route pinned.</summary>
 public interface IModelPanelCompletion
@@ -436,9 +465,9 @@ public sealed partial class ModelPanelReviewService(
         var watch = Stopwatch.StartNew();
         try
         {
-            var text = (await CompleteAsync(lane, prompt, o.MaxAnswerTokens, o, ct).ConfigureAwait(false)).Trim();
+            var text = await CompleteAsync(lane, prompt, o.MaxAnswerTokens, o, ct).ConfigureAwait(false);
             var refused = RefusalDetector.IsRefusal(text);
-            return new ModelPanelAnswer(lane.Name, lane.Route, text, refused, text.Length == 0 ? "empty answer" : null, Math.Round(watch.Elapsed.TotalSeconds, 1));
+            return new ModelPanelAnswer(lane.Name, lane.Route, text, refused, string.IsNullOrWhiteSpace(text) ? "empty answer" : null, Math.Round(watch.Elapsed.TotalSeconds, 1));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -648,13 +677,12 @@ public static partial class ModelPanelReviewPrompts
         var sb = new StringBuilder();
         var usable = answers.Count(a => a.Usable);
         sb.AppendLine($"Model panel review: {answers.Count} model{(answers.Count == 1 ? "" : "s")} asked, {usable} answered, {judgments.Count(j => j.Error is null)} judged.");
+        var tied = ModelPanelReviewResult.VoteTies(winner, scores, firsts);
         if (note is not null) sb.AppendLine(note);
-        if (winner is not null)
+        if (winner is not null && usable > 1 && judgments.Any(j => j.Error is null))
         {
             var route = lanes.TryGetValue(winner, out var lane) ? lane.Route : winner;
-            sb.Append($"Winner: {winner} ({route}){(scores.Count > 1 ? $" with {scores.GetValueOrDefault(winner)} points, {firsts.GetValueOrDefault(winner)} first-place vote{(firsts.GetValueOrDefault(winner) == 1 ? "" : "s")}" : "")}.");
-            var tied = scores.Where(s => !string.Equals(s.Key, winner, StringComparison.OrdinalIgnoreCase)
-                && s.Value == scores.GetValueOrDefault(winner) && firsts.GetValueOrDefault(s.Key) == firsts.GetValueOrDefault(winner)).Select(s => s.Key).ToList();
+            sb.Append(tied.Count == 0 ? "Winner: " : "Fallback: ").Append($"{winner} ({route}){(scores.Count > 1 ? $" with {scores.GetValueOrDefault(winner)} points, {firsts.GetValueOrDefault(winner)} first-place vote{(firsts.GetValueOrDefault(winner) == 1 ? "" : "s")}" : "")}.");
             if (tied.Count > 0) sb.Append($" Tied with {string.Join(", ", tied)} on points and first-place votes; listed first by lane order, so treat them as equals.");
             sb.AppendLine();
         }
@@ -677,17 +705,18 @@ public static partial class ModelPanelReviewPrompts
                     sb.AppendLine($"  - {a.Lane}: + {a.Strengths} / - {a.Weaknesses}");
             }
         }
-        AppendAnswers(sb, answers, winner, maxAnswerCharacters);
+        AppendAnswers(sb, answers, winner, maxAnswerCharacters, usable == 1 ? "only usable answer" :
+            tied.Count == 0 && judgments.Any(j => j.Error is null) ? "panel vote" : "fallback");
         return sb.ToString().TrimEnd();
     }
 
-    private static void AppendAnswers(StringBuilder sb, IReadOnlyList<ModelPanelAnswer> answers, string? winner, int maxAnswerCharacters)
+    private static void AppendAnswers(StringBuilder sb, IReadOnlyList<ModelPanelAnswer> answers, string? winner, int maxAnswerCharacters, string selection)
     {
         sb.AppendLine();
         sb.AppendLine("Answers:");
         foreach (var a in answers)
         {
-            var status = a.Lane == winner ? " (winner)" : a.Refused ? " (declined)" : a.Error is not null ? $" (failed: {a.Error})" : "";
+            var status = a.Lane == winner ? $" ({selection})" : a.Refused ? " (declined)" : a.Error is not null ? $" (failed: {a.Error})" : "";
             sb.AppendLine();
             sb.AppendLine($"### {a.Lane} ({a.Route}, {a.Seconds}s){status}");
             if (!string.IsNullOrWhiteSpace(a.Text))
@@ -798,7 +827,11 @@ public static partial class ModelPanelReviewPrompts
             foreach (var a in j.Assessments)
                 sb.AppendLine($"  - {a.Lane}: + {a.Strengths} / - {a.Weaknesses}");
         }
-        AppendAnswers(sb, answers, winner, maxAnswerCharacters);
+        AppendAnswers(sb, answers, winner, maxAnswerCharacters, debate.DecidedBy switch
+        {
+            "judge" => "judge's pick", "only answer" => "only usable answer",
+            "consensus" => "consensus", _ => "fallback"
+        });
         return sb.ToString().TrimEnd();
     }
 }

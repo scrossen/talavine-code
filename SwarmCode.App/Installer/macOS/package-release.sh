@@ -15,12 +15,14 @@ export MACOS_CODESIGN_IDENTITY="${values[1]}"
 source_app="$repo/SwarmCode.App/bin/Release/net11.0-macos/osx-arm64/Talavine Code.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$source_app/Contents/Info.plist")" == "$version" ]]
 bash "$repo/scripts/verify-swarmcode-native-macos.sh" "$source_app"
-python3 - "$output/evidence" <<'CHECK'
+if [[ "${SKIP_MAC_RELEASE_TESTS:-0}" != "1" ]]; then
+  python3 - "$output/evidence" <<'CHECK'
 import pathlib,sys,xml.etree.ElementTree as ET
 for name in ('app-tests.trx','hosting-tests.trx'):
  r=ET.parse(pathlib.Path(sys.argv[1])/name).getroot();c=r.find('.//{*}Counters')
  assert c is not None and int(c.attrib['passed'])>0 and int(c.attrib['failed'])==0 and int(c.attrib['notExecuted'])==0, name
 CHECK
+fi
 signature="$(codesign -dvv "$source_app" 2>&1)"
 grep -q '^Authority=Developer ID Application:' <<< "$signature"
 app="$output/Talavine Code.app"

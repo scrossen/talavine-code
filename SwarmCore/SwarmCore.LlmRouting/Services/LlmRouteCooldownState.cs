@@ -264,7 +264,9 @@ public sealed class LlmRouteCooldownState
             List<(string Provider, string Model)>? toRemove = null;
             foreach (var kv in _routeEntries)
             {
-                if (!retained.Contains(kv.Key) && kv.Value.TrialOwner is null)
+                if (!retained.Contains(kv.Key)
+                    && !kv.Value.PendingHalfOpen
+                    && kv.Value.TrialOwner is null)
                 {
                     toRemove ??= [];
                     toRemove.Add(kv.Key);
@@ -284,7 +286,7 @@ public sealed class LlmRouteCooldownState
     public bool TryAcquireRecoveryTrial(
         string providerName,
         string? model,
-        Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?>? onFailure,
+        Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?, int>? onFailure,
         Action<string, string?, LlmCooldownScope>? onSuccess,
         out ILlmCooldownRecoveryLease? lease)
     {
@@ -304,36 +306,37 @@ public sealed class LlmRouteCooldownState
 
                 if (providerEntry.TrialOwner is not null)
                     return false;
-
-                if (providerEntry.PendingHalfOpen)
-                {
-                    var owner = new object();
-                    providerEntry.TrialOwner = owner;
-                    lease = new RecoveryLease(
-                        this, trimmedProvider, trimmedModel, LlmCooldownScope.Provider,
-                        owner, onFailure, onSuccess);
-                    return true;
-                }
             }
 
+            ScopeEntry? routeEntry = null;
             if (trimmedModel is not null
-                && _routeEntries.TryGetValue((trimmedProvider, trimmedModel), out var routeEntry))
+                && _routeEntries.TryGetValue((trimmedProvider, trimmedModel), out routeEntry))
             {
                 if (routeEntry.UntilUtc > now)
                     return false;
 
                 if (routeEntry.TrialOwner is not null)
                     return false;
+            }
 
-                if (routeEntry.PendingHalfOpen)
-                {
-                    var owner = new object();
-                    routeEntry.TrialOwner = owner;
-                    lease = new RecoveryLease(
-                        this, trimmedProvider, trimmedModel, LlmCooldownScope.Route,
-                        owner, onFailure, onSuccess);
-                    return true;
-                }
+            if (providerEntry is { PendingHalfOpen: true })
+            {
+                var owner = new object();
+                providerEntry.TrialOwner = owner;
+                lease = new RecoveryLease(
+                    this, trimmedProvider, trimmedModel, LlmCooldownScope.Provider,
+                    owner, onFailure, onSuccess);
+                return true;
+            }
+
+            if (routeEntry is { PendingHalfOpen: true })
+            {
+                var owner = new object();
+                routeEntry.TrialOwner = owner;
+                lease = new RecoveryLease(
+                    this, trimmedProvider, trimmedModel, LlmCooldownScope.Route,
+                    owner, onFailure, onSuccess);
+                return true;
             }
 
             return true;
@@ -341,11 +344,15 @@ public sealed class LlmRouteCooldownState
     }
 
     public void RecordSuccess(string providerName, string? model)
+        => RecordSuccessWithResult(providerName, model);
+
+    public bool RecordSuccessWithResult(string providerName, string? model)
     {
-        if (string.IsNullOrWhiteSpace(providerName)) return;
+        if (string.IsNullOrWhiteSpace(providerName)) return false;
         var now = _utcNow();
         var trimmedProvider = providerName.Trim();
         var trimmedModel = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
+        var removed = false;
 
         lock (_gate)
         {
@@ -353,6 +360,7 @@ public sealed class LlmRouteCooldownState
                 && providerEntry.UntilUtc <= now)
             {
                 _providerEntries.Remove(trimmedProvider);
+                removed = true;
             }
 
             if (trimmedModel is not null
@@ -360,7 +368,20 @@ public sealed class LlmRouteCooldownState
                 && routeEntry.UntilUtc <= now)
             {
                 _routeEntries.Remove((trimmedProvider, trimmedModel));
+                removed = true;
             }
+        }
+
+        return removed;
+    }
+
+    public void ClearRoute(string providerName, string model)
+    {
+        if (string.IsNullOrWhiteSpace(providerName) || string.IsNullOrWhiteSpace(model)) return;
+        var key = (providerName.Trim(), model.Trim());
+        lock (_gate)
+        {
+            _routeEntries.Remove(key);
         }
     }
 
@@ -515,7 +536,8 @@ public sealed class LlmRouteCooldownState
         LlmCooldownScope scope,
         object owner,
         LlmFailureCategory? category,
-        TimeSpan? retryAfter)
+        TimeSpan? retryAfter,
+        out int consecutiveFailures)
     {
         var now = _utcNow();
         lock (_gate)
@@ -531,7 +553,10 @@ public sealed class LlmRouteCooldownState
             }
 
             if (entry is null || !ReferenceEquals(entry.TrialOwner, owner))
+            {
+                consecutiveFailures = 0;
                 return Clamp(retryAfter ?? _minCooldown);
+            }
 
             entry.TrialOwner = null;
             var requested = retryAfter ?? _minCooldown;
@@ -540,6 +565,7 @@ public sealed class LlmRouteCooldownState
             entry.RecordedAtUtc = now;
             entry.Category = category ?? entry.Category;
             entry.PendingHalfOpen = true;
+            consecutiveFailures = entry.ConsecutiveRefusalSteps;
             return duration;
         }
     }
@@ -640,7 +666,7 @@ public sealed class LlmRouteCooldownState
         private readonly LlmRouteCooldownState _state;
         private readonly LlmCooldownScope _scope;
         private readonly object _owner;
-        private readonly Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?>? _onFailure;
+        private readonly Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?, int>? _onFailure;
         private readonly Action<string, string?, LlmCooldownScope>? _onSuccess;
         private int _completed;
 
@@ -650,7 +676,7 @@ public sealed class LlmRouteCooldownState
             string? model,
             LlmCooldownScope scope,
             object owner,
-            Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?>? onFailure,
+            Action<string, string?, LlmCooldownScope, LlmFailureCategory?, TimeSpan?, int>? onFailure,
             Action<string, string?, LlmCooldownScope>? onSuccess)
         {
             _state = state;
@@ -675,8 +701,9 @@ public sealed class LlmRouteCooldownState
         public void ReportFailure(LlmFailureCategory? category, TimeSpan? retryAfter = null)
         {
             if (Interlocked.Exchange(ref _completed, 1) != 0) return;
-            var duration = _state.CompleteLeaseFailure(ProviderName, Model, _scope, _owner, category, retryAfter);
-            _onFailure?.Invoke(ProviderName, Model, _scope, category, duration);
+            var duration = _state.CompleteLeaseFailure(
+                ProviderName, Model, _scope, _owner, category, retryAfter, out var consecutiveFailures);
+            _onFailure?.Invoke(ProviderName, Model, _scope, category, duration, consecutiveFailures);
         }
 
         public void Dispose()

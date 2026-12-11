@@ -60,7 +60,8 @@ public static class SwarmCodeGoals
             mailbox: provider.GetRequiredService<IGoalMailbox>(),
             outcomeInspectors: provider.GetServices<ICodingGoalOutcomeInspector>(), blockers: provider.GetService<ICodingGoalBlockerObserver>(),
             hostLifetime: provider.GetService<ICodingGoalHostLifetime>(),
-            runtimeHandoff: provider.GetService<ICodingGoalRuntimeHandoff>()));
+            runtimeHandoff: provider.GetService<ICodingGoalRuntimeHandoff>(),
+            outcomeRecorder: provider.GetService<SwarmCore.Coding.Outcomes.ITraceOutcomeRecorder>()));
         return services;
     }
 }

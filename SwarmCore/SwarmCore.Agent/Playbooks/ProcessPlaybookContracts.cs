@@ -117,7 +117,7 @@ public sealed record PlaybookSecretHandoff(
     string SecretLabel,
     string VaultSetupPath,
     string Instructions,
-    string WhyNeverInChat = "Passwords and API keys are saved directly in your encrypted workspace vault—never paste them into chat.");
+    string WhyNeverInChat = "Talavine chats with credential capture save recognized passwords and API keys to your vault automatically. Use the setup form to connect a credential to this CRM workspace.");
 
 /// <summary>
 /// Ready-to-copy records, embed snippets, or webhook URLs produced by a playbook step.
@@ -317,7 +317,7 @@ public static partial class PlaybookPolicies
                 || lowerKey.Contains("bearer", StringComparison.Ordinal)
                 || lowerKey.Contains("token", StringComparison.Ordinal))
             {
-                throw new ArgumentException($"Field '{trimmedKey}' is a secret credential. Enter passwords and API keys directly in the encrypted workspace vault link rather than passing them through chat or playbook answers.");
+                throw new ArgumentException($"Field '{trimmedKey}' takes a credential. Use the workspace setup link to connect it through the vault.");
             }
 
             if (!string.IsNullOrWhiteSpace(value)
@@ -325,7 +325,7 @@ public static partial class PlaybookPolicies
                     || CredentialPatterns.ContainsSourceCredentialLiteral(value)
                     || value.Contains("whsec_", StringComparison.OrdinalIgnoreCase)))
             {
-                throw new ArgumentException($"The value for '{trimmedKey}' looks like an API key or secret token. Never pass credentials in chat—use the vault setup link instead.");
+                throw new ArgumentException($"The value for '{trimmedKey}' looks like an API key or secret token. Use the workspace setup link to connect it.");
             }
         }
     }
@@ -382,7 +382,7 @@ public static partial class PlaybookPolicies
         {
             var vaultUrl = CombineOrigin(crmBaseOrigin, secret.VaultSetupPath);
             sb.AppendLine($"SECRET SAFETY RULE: {secret.WhyNeverInChat}");
-            sb.AppendLine($"Direct the user to open `{vaultUrl}` ({secret.SecretLabel})—NEVER ask them to type or paste a password or API key into chat. Once they confirm they saved it, call `crm.playbook_step` with `playbookId=\"{manifest.Id}\"` to verify and advance.");
+            sb.AppendLine($"Open `{vaultUrl}` to connect {secret.SecretLabel}. Keep raw credentials out of playbook arguments. After setup, call `crm.playbook_step` with `playbookId=\"{manifest.Id}\"` to verify and advance.");
         }
 
         if (current.MissingDetails is { } missing)

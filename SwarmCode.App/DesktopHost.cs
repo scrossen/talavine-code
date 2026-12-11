@@ -36,6 +36,7 @@ public static class DesktopHost
 
     private static IServiceProvider? _services;
     private static string? _logPath;
+    private static string? _vendorCrashSpoolDir;
     private static readonly ConcurrentQueue<string> _pendingLog = new();
 
     public static string? LogPath => _logPath;
@@ -83,6 +84,7 @@ public static class DesktopHost
             ? Path.Combine(paths.RootDirectory, "WebView2") : null;
         if (options?.VaultHelperPeerPolicy is { } peerPolicy) builder.Services.AddSingleton(peerPolicy);
         _logPath = Path.Combine(paths.LogsDirectory, "swarmcode-app.log");
+        _vendorCrashSpoolDir = SwarmCode.Hosting.Improvement.SwarmCodeVendorBugReporter.GetSpoolDirectory(paths);
 
         // Diagnostics: SWARMCODE_CDP_PORT opens WebView2's remote-debugging port. The runtime reads this environment
         // variable when it creates the browser process; the per-view EnvironmentOptions hook alone did not apply (verified live).
@@ -226,7 +228,12 @@ public static class DesktopHost
     {
         try
         {
-            if (exception is not null) LogToFile($"{context} {exception}");
+            if (exception is not null)
+            {
+                LogToFile($"{context} {exception}");
+                if (_vendorCrashSpoolDir is not null)
+                    SwarmCore.Diagnostics.Support.CrashSpoolReporter.SpoolException(_vendorCrashSpoolDir, exception, context);
+            }
             SwarmCode.Hosting.Improvement.SelfImprovementCapture.Unhandled(AppState.Instance?.SelfImprovementReporter, exception, context);
         }
         catch { /* never throw from a crash handler */ }

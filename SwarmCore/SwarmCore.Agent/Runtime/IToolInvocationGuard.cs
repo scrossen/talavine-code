@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Catalog;
 
@@ -52,6 +53,20 @@ public sealed record ToolInvocationRequest(
     /// <see cref="IToolInvocationGuard.InspectsReadOnlyCalls"/> enabled.
     /// </summary>
     public bool ReadOnlyLoopCheckOnly { get; init; }
+
+    /// <summary>
+    /// Known pure read-only tool IDs from the active session's tool descriptors
+    /// (<see cref="ToolSideEffect.ReadOnly"/> / <see cref="ToolSideEffect.ExecutionMetadata"/>
+    /// with no dynamic side-effect resolver) so read-only loop guards do not treat
+    /// interleaved read-only tools as state mutations.
+    /// </summary>
+    public IReadOnlySet<string>? ReadOnlyToolIds { get; init; }
+
+    /// <summary>
+    /// Raw JSON arguments as emitted by the model and recorded on <see cref="ToolUsePart.Input"/>
+    /// in the transcript, so loop guards compare apples-to-apples without C# DTO default/null noise.
+    /// </summary>
+    public JsonObject? RawInput { get; init; }
 }
 
 /// <summary>

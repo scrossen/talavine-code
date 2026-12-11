@@ -21,6 +21,8 @@ public class SkillDirectoryLoader : ISkillLoader
     /// <summary>Ceiling on bundled files listed per skill, so a pathological package can't flood the inventory.</summary>
     private const int MaxResourcesPerSkill = 200;
 
+    internal TimeSpan ExternalDirectoryTimeout { get; set; } = TimeSpan.FromSeconds(3);
+
     private readonly SkillDirectoryOptions _options;
     private readonly ILogger<SkillDirectoryLoader> _logger;
     private readonly List<FileBasedSkill> _loadedSkills = [];
@@ -35,17 +37,35 @@ public class SkillDirectoryLoader : ISkillLoader
     public async Task<IReadOnlyList<FileBasedSkill>> LoadSkillsAsync(CancellationToken ct = default)
     {
         var skills = new List<FileBasedSkill>();
+        var directories = _options.SkillDirectories;
+        var results = new List<FileBasedSkill>?[directories.Count];
+        var externalScans = new List<(int Index, Task<List<FileBasedSkill>> Task)>();
 
-        foreach (var directory in _options.SkillDirectories)
+        for (var i = 0; i < directories.Count; i++)
         {
-            if (!Directory.Exists(directory))
+            var directory = directories[i];
+            var source = _options.SourceFor(directory);
+            if (source == SkillSource.BuiltIn)
             {
-                _logger.LogDebug("Skill directory does not exist, skipping: {Directory}", directory);
-                continue;
+                results[i] = await ScanDirectoryIfExistsAsync(directory, source, ct).ConfigureAwait(false);
             }
+            else
+            {
+                externalScans.Add((i, ScanBoundedExternalDirectoryAsync(directory, source, ct)));
+            }
+        }
 
-            var loaded = await ScanDirectoryAsync(directory, _options.SourceFor(directory), ct);
-            skills.AddRange(loaded);
+        foreach (var (index, task) in externalScans)
+        {
+            results[index] = await task.ConfigureAwait(false);
+        }
+
+        for (var i = 0; i < results.Length; i++)
+        {
+            if (results[i] is { Count: > 0 } loaded)
+            {
+                skills.AddRange(loaded);
+            }
         }
 
         lock (_lock)
@@ -58,6 +78,42 @@ public class SkillDirectoryLoader : ISkillLoader
             skills.Count, _options.SkillDirectories.Count);
 
         return skills;
+    }
+
+    private async Task<List<FileBasedSkill>> ScanBoundedExternalDirectoryAsync(
+        string directory,
+        SkillSource source,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await Task.Run(() => ScanDirectoryIfExistsAsync(directory, source, ct), ct)
+                .WaitAsync(ExternalDirectoryTimeout, ct)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(
+                "Timed out scanning skill directory {Directory} ({Source}) after {TimeoutMs}ms; skipping so startup is not blocked",
+                directory,
+                source,
+                (int)ExternalDirectoryTimeout.TotalMilliseconds);
+            return [];
+        }
+    }
+
+    internal virtual Task<List<FileBasedSkill>> ScanDirectoryIfExistsAsync(
+        string directory,
+        SkillSource source,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(directory))
+        {
+            _logger.LogDebug("Skill directory does not exist, skipping: {Directory}", directory);
+            return Task.FromResult<List<FileBasedSkill>>([]);
+        }
+
+        return ScanDirectoryAsync(directory, source, ct);
     }
 
     public Task<FileBasedSkill?> LoadSkillAsync(string skillMdPath, CancellationToken ct = default)

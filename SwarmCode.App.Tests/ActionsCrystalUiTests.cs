@@ -64,7 +64,7 @@ public sealed class ActionsCrystalUiTests : BunitContext
             EndedUtc = DateTimeOffset.UtcNow,
         };
 
-        var cut = Render<ActionRunCard>(p => p.Add(x => x.Run, run));
+        var cut = Render<CrystalRunCard>(p => p.Add(x => x.Run, run));
         Assert.Contains("crystal/0.1", cut.Markup);
         Assert.Contains("precondition_failed", cut.Markup);
         Assert.Contains("0 tokens", cut.Markup);
@@ -84,7 +84,7 @@ public sealed class ActionsCrystalUiTests : BunitContext
             Error = "Crystal 'Check Env' requires explicit confirmation before running.",
         };
         CodingActionRunProgress? confirmedArg = null;
-        var confirmCut = Render<ActionRunCard>(p => p
+        var confirmCut = Render<CrystalRunCard>(p => p
             .Add(x => x.Run, confirmRun)
             .Add(x => x.OnApproveAndRun, r => confirmedArg = r));
         confirmCut.Find("button[data-action-confirm-run]").Click();
@@ -120,11 +120,11 @@ public sealed class ActionsCrystalUiTests : BunitContext
                 Placements = [new CodingActionPlacement(CodingActionPlacementSurface.Sidebar)],
             }, repositoryRoot: null);
 
-            var cut = Render<SwarmCode.App.Tests.Components.Actions>();
+            var cut = Render<SwarmCode.App.Tests.Components.Crystals>();
             cut.WaitForAssertion(() => Assert.Contains("Echo Cmd", cut.Markup));
 
             // 1. Export Commands action -> shows portable crystal/0.1 JSON panel
-            cut.Find("button[data-action-export='echo-cmd']").Click();
+            await cut.InvokeAsync(() => cut.Find("button[data-action-export='echo-cmd']").Click());
             cut.WaitForAssertion(() =>
             {
                 var exported = cut.Find("[data-actions-export-json]").TextContent;
@@ -133,7 +133,7 @@ public sealed class ActionsCrystalUiTests : BunitContext
             });
 
             // 2. Open Import panel and import a portable crystal/0.1 JSON
-            cut.Find("button[data-actions-import-toggle]").Click();
+            await cut.InvokeAsync(() => cut.Find("button[data-actions-import-toggle]").Click());
             cut.WaitForElement("textarea[data-actions-import-json]");
             var crystalJson = """
                 {
@@ -242,7 +242,7 @@ public sealed class ActionsCrystalUiTests : BunitContext
             var actionDef = CodingActionCrystalBridge.FromPortableCrystal(crystalJson, CodingActionScope.Global);
             await state.ActionStore.SaveAsync(actionDef, repositoryRoot: null);
 
-            var cut = Render<SwarmCode.App.Tests.Components.Actions>();
+            var cut = Render<SwarmCode.App.Tests.Components.Crystals>();
             cut.WaitForAssertion(() => Assert.Contains("Confirm Ref", cut.Markup));
 
             // 1. Click Run on the Confirm Ref action row -> prompts for required 'branch' parameter
@@ -269,5 +269,186 @@ public sealed class ActionsCrystalUiTests : BunitContext
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task ActionRunCard_and_AppState_clear_failed_action_when_handed_off_to_agent()
+    {
+        var tempRoot = Directory.CreateTempSubdirectory("actions-ui-handoff-").FullName;
+        try
+        {
+            var paths = new SwarmCodeDataPaths(tempRoot);
+            await using var state = new AppState(paths, new(paths), new(paths), new(paths), NullLoggerFactory.Instance, new EncryptedTestKeyStore());
+
+            await state.ActionStore.SaveAsync(new CodingActionDefinition
+            {
+                Id = "failing-merge",
+                Name = "Failing Merge",
+                Scope = CodingActionScope.Global,
+                Kind = CodingActionKind.CSharp,
+                Script = "throw new InvalidOperationException(\"Not possible to fast-forward\");",
+                Placements = [new CodingActionPlacement(CodingActionPlacementSurface.Sidebar)],
+            }, repositoryRoot: null);
+
+            var action = await state.GetActionAsync("failing-merge", CodingActionScope.Global);
+            Assert.NotNull(action);
+
+            var actionsChangedCount = 0;
+            state.ActionsChanged += () => actionsChangedCount++;
+
+            var result = await state.RunActionAsync(action!, sessionId: "session-merge-1");
+            Assert.Equal(CodingActionRunStatus.Failed, result.Status);
+            Assert.NotNull(state.ActionRunner.LatestForSession("session-merge-1"));
+            Assert.NotNull(state.ActionRunner.LatestForAction("failing-merge", CodingActionScope.Global));
+
+            var beforeHandoffNotifications = actionsChangedCount;
+            Assert.True(state.ActionRunner.MarkHandedOffToAgent(result.RunId, "session-merge-1", dismiss: true));
+
+            Assert.Null(state.ActionRunner.LatestForSession("session-merge-1"));
+            Assert.Null(state.ActionRunner.LatestForAction("failing-merge", CodingActionScope.Global));
+            Assert.True(actionsChangedCount > beforeHandoffNotifications);
+
+            var archived = state.ActionRunner.RecentRuns.Single(r => r.RunId == result.RunId);
+            var cut = Render<CrystalRunCard>(p => p.Add(x => x.Run, archived));
+            Assert.Contains("Sent to chat", cut.Markup);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void CrystalRunCard_renders_approval_summary_and_fail_closed_clarify_on_evidence_prep_failure()
+    {
+        var approvalRun = new CodingActionRunProgress
+        {
+            RunId = "run-approve",
+            ActionId = "quote-customer",
+            ActionName = "Quote Customer",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.Crystal,
+            CrystalMode = CrystalMode.EvidencePreparation,
+            Status = CodingActionRunStatus.NeedsApproval,
+            NeedsConfirmation = false,
+            ApprovalSha256 = "abc123",
+            ApprovalSummary = new CrystalApprovalSummary(
+                SideEffects: ["workspace_write", "network"],
+                EnvPresentVars: ["CRM_API_TOKEN"],
+                SynthesisPreview: "Use pricing tier B when history > 12 months.",
+                SkillPath: ".crystals/quote-customer/SKILL.md"),
+            StartedUtc = DateTimeOffset.UtcNow,
+        };
+
+        var approveCut = Render<CrystalRunCard>(p => p.Add(x => x.Run, approvalRun));
+        var summaryEl = approveCut.Find("[data-crystal-approval-summary]");
+        Assert.Contains("workspace_write", summaryEl.TextContent);
+        Assert.Contains("CRM_API_TOKEN", summaryEl.TextContent);
+        var synthEl = approveCut.Find("[data-crystal-approval-synthesis]");
+        Assert.Contains("Use pricing tier B when history > 12 months.", synthEl.TextContent);
+        Assert.Contains(".crystals/quote-customer/SKILL.md", synthEl.TextContent);
+
+        CodingActionRunProgress? sent = null;
+        var failedPrepRun = approvalRun with
+        {
+            RunId = "run-prep-fail",
+            Status = CodingActionRunStatus.Failed,
+            NeedsConfirmation = false,
+            ApprovalSha256 = null,
+            FailureCode = "verification_failed",
+            Error = "Expected 1 customer row, found 2.",
+        };
+        var failCut = Render<CrystalRunCard>(p => p
+            .Add(x => x.Run, failedPrepRun)
+            .Add(x => x.OnFixWithAgent, r => sent = r));
+        var clarifyBtn = failCut.FindAll("button").Single(b => b.TextContent.Contains("Clarify / Repair in chat"));
+        clarifyBtn.Click();
+        Assert.Same(failedPrepRun, sent);
+    }
+
+    [Fact]
+    public void BuildEvidenceHandoffPrompt_delimits_evidence_synthesis_guidance_and_arguments()
+    {
+        var run = new CodingActionRunProgress
+        {
+            RunId = "run-prep-ok",
+            ActionId = "quote-customer",
+            ActionName = "Quote Customer",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.Crystal,
+            CrystalMode = CrystalMode.EvidencePreparation,
+            Status = CodingActionRunStatus.Succeeded,
+            PendingArguments = new Dictionary<string, string> { ["customer"] = "Jane Doe" },
+            Evidence = new CrystalEvidenceEnvelope(
+                Crystal: "quote-customer",
+                Mode: "evidence_preparation",
+                Evidence:
+                [
+                    new CrystalEvidenceItem("crm-lookup", "crm_query", JsonValue.Create("Jane Doe\nStatus: Repeat"))
+                ]),
+            SynthesisGuidance = new CrystalSynthesisGuidance(
+                Instructions: "Draft a concise itemized quote.",
+                SkillPath: ".crystals/quote-customer/SKILL.md",
+                SkillContent: "# Quoting Guide\nAlways state tax separately.",
+                SourceLabel: "x-synthesis + sibling SKILL.md"),
+            StartedUtc = DateTimeOffset.UtcNow,
+            EndedUtc = DateTimeOffset.UtcNow,
+        };
+
+        var handoff = AppState.BuildEvidenceHandoffPrompt(run);
+        Assert.Contains("prepared fresh evidence at 0 LLM tokens", handoff);
+        Assert.Contains("Jane Doe", handoff);
+        Assert.Contains("Gathered Evidence (`crystal/0.1` `evidence_preparation` output", handoff);
+        Assert.Contains("--- BEGIN CRYSTAL SYNTHESIS GUIDANCE ---", handoff);
+        Assert.Contains("Draft a concise itemized quote.", handoff);
+        Assert.Contains("Always state tax separately.", handoff);
+        Assert.Contains("--- END CRYSTAL SYNTHESIS GUIDANCE ---", handoff);
+        Assert.Contains("crm-lookup", handoff);
+    }
+
+    [Fact]
+    public async Task CrystalDistillCard_renders_deterministic_vs_judgment_breakdown_and_saves_only_on_confirm()
+    {
+        var draft = new CodingCrystalDistillationDraft(
+            Definition: new CodingActionDefinition
+            {
+                Id = "quote-customer",
+                Name = "Quote Customer",
+                Description = "Gather customer history at 0 tokens and prepare quote.",
+                Scope = CodingActionScope.Project,
+                Kind = CodingActionKind.Crystal,
+            },
+            CrystalMode: CrystalMode.EvidencePreparation,
+            Rationale: "CRM lookup is deterministic; final pricing judgment stays with the model.",
+            DeterministicStepsSummary: ["Fetch CRM customer record", "Fetch recent job totals"],
+            LlmJudgmentSummary: ["Recommend discount tier based on job notes"],
+            ApprovalSummary: new CrystalApprovalSummary(
+                SideEffects: ["process"],
+                EnvPresentVars: ["CRM_TOKEN"],
+                SynthesisPreview: "Recommend discount tier cleanly."),
+            SynthesisGuidance: new CrystalSynthesisGuidance(
+                Instructions: "Recommend discount tier cleanly.",
+                SourceLabel: "x-synthesis"));
+
+        (CodingCrystalDistillationDraft Draft, string Name, string Id, CodingActionScope Scope)? saved = null;
+        var cut = Render<CrystalDistillCard>(p => p
+            .Add(x => x.Draft, draft)
+            .Add(x => x.RepositoryRoot, @"C:\Repo")
+            .Add(x => x.OnSave, args => saved = args));
+
+        Assert.Contains("Fetch CRM customer record", cut.Find("[data-distill-deterministic]").TextContent);
+        Assert.Contains("Recommend discount tier based on job notes", cut.Find("[data-distill-judgment]").TextContent);
+        Assert.Contains("Recommend discount tier cleanly.", cut.Find("[data-distill-synthesis]").TextContent);
+        Assert.Null(saved);
+
+        cut.Find("input[data-distill-name]").Change("Customer Quoter");
+        cut.Find("input[data-distill-id]").Change("customer-quoter");
+        cut.Find("select[data-distill-scope]").Change("Global");
+        await cut.InvokeAsync(() => cut.Find("button[data-distill-save]").Click());
+
+        Assert.NotNull(saved);
+        Assert.Equal("Customer Quoter", saved.Value.Name);
+        Assert.Equal("customer-quoter", saved.Value.Id);
+        Assert.Equal(CodingActionScope.Global, saved.Value.Scope);
     }
 }

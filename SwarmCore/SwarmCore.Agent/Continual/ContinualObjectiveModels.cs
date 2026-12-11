@@ -132,6 +132,8 @@ public sealed record ContinualToolReceipt(
     string? RecoveryJson = null)
 {
     public bool WasDispatched { get; init; } = true;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool WorkspaceChangeObserved { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public SwarmCore.Agent.Catalog.ToolDispatchPlan? DispatchPlan { get; init; }
     /// <summary>Captured from the executing host scope, unchanged when a late result arrives.</summary>

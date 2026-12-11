@@ -21,7 +21,17 @@ public sealed record ConversationPlan(IReadOnlyList<PlanItem> Items, DateTime Up
     public static ConversationPlan Empty { get; } = new([], DateTime.MinValue);
     [JsonIgnore] public int Total => Items.Count;
     [JsonIgnore] public int CompletedCount => Items.Count(i => i.Status == PlanItemStatus.Completed);
+    [JsonIgnore] public bool IsAllCompleted => Total > 0 && CompletedCount == Total;
     [JsonIgnore] public PlanItem? Current => Items.FirstOrDefault(i => i.Status == PlanItemStatus.InProgress);
+
+    /// <summary>
+    /// Hides a plan whose steps were already all completed before the current prompt started,
+    /// while preserving in-progress plans, plans updated during this prompt, and review/assistance phases.
+    /// </summary>
+    public ConversationPlan ForDisplay(bool isRunning, DateTime? jobStartedUtc, bool isAssistanceStage = false)
+        => isRunning && !isAssistanceStage && IsAllCompleted && jobStartedUtc is { } started && UpdatedUtc < started
+            ? Empty
+            : this;
 }
 
 /// <summary>

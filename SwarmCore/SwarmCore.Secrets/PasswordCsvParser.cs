@@ -8,7 +8,8 @@ public sealed record ImportedCredential(
     string? Username,
     string? Url,
     string Password,
-    string? Notes)
+    string? Notes,
+    string? TotpUri = null)
 {
     /// <summary>Vault name proposed for this row: the site host plus username, or the label.</summary>
     public string SuggestedName => SecretNames.ForSite(Url, Username, Label);
@@ -44,6 +45,7 @@ public static class PasswordCsvParser
     private static readonly string[] UsernameHeaders = ["username", "login_username", "user name", "login name", "login", "user", "email", "user_name"];
     private static readonly string[] PasswordHeaders = ["password", "login_password", "pass", "passwd", "pwd"];
     private static readonly string[] NotesHeaders = ["note", "notes", "extra", "comments", "comment", "login_notes"];
+    private static readonly string[] TotpHeaders = ["login_totp", "totp", "totp_uri", "otp", "2fa", "one-time password", "mfa"];
 
     public static PasswordCsvParseResult Parse(string csv)
     {
@@ -67,6 +69,7 @@ public static class PasswordCsvParser
         var url = FirstIndex(headers, UrlHeaders);
         var username = FirstIndex(headers, UsernameHeaders);
         var notes = FirstIndex(headers, NotesHeaders);
+        var totp = FirstIndex(headers, TotpHeaders);
         var type = headers.TryGetValue("type", out var t) ? t : -1;
 
         if (password < 0 || (label < 0 && url < 0))
@@ -92,8 +95,9 @@ public static class PasswordCsvParser
             var site = NullIfWhiteSpace(ValueAt(row, url));
             var user = NullIfWhiteSpace(ValueAt(row, username));
             var note = NullIfWhiteSpace(ValueAt(row, notes));
+            var totpUri = NullIfWhiteSpace(ValueAt(row, totp));
             var display = name.Length > 0 ? name : SecretNames.Host(site) ?? site ?? user ?? "Imported password";
-            entries.Add(new ImportedCredential(display, user, site, pw, note));
+            entries.Add(new ImportedCredential(display, user, site, pw, note, totpUri));
         }
 
         return new PasswordCsvParseResult(entries, skipped, DetectFormat(headers), Error: null);

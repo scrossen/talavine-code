@@ -233,6 +233,8 @@ public sealed partial class FileMarkdownCrystalStore : IMarkdownCrystalStore
 
             if (CodingCrystalPathSecurity.IsExistingReparsePoint(crystalPath))
                 throw new UnauthorizedAccessException($"Reparse point / symlink is not allowed at '{crystalPath}'.");
+            if (IsPortableWorkflowCrystalFile(crystalPath))
+                throw new InvalidOperationException($"Cannot save Doc / Knowledge Crystal '{normalizedName}' at '{crystalPath}' because a portable workflow Crystal (crystal/0.1) already exists at that path.");
 
             var json = MarkdownCrystalJson.Serialize(normalizedDoc, indented: true);
             if (Encoding.UTF8.GetByteCount(json) > MaxCrystalFileBytes)
@@ -273,6 +275,8 @@ public sealed partial class FileMarkdownCrystalStore : IMarkdownCrystalStore
             {
                 if (CodingCrystalPathSecurity.IsExistingReparsePoint(crystalPath))
                     throw new UnauthorizedAccessException($"Reparse point / symlink is not allowed at '{crystalPath}'.");
+                if (IsPortableWorkflowCrystalFile(crystalPath))
+                    return false;
                 File.Delete(crystalPath);
                 deleted = true;
             }
@@ -474,6 +478,24 @@ public sealed partial class FileMarkdownCrystalStore : IMarkdownCrystalStore
         return NormalizeCrystalName(fileName[..^suffix.Length]);
     }
 
+    private static bool IsPortableWorkflowCrystalFile(string crystalPath)
+    {
+        try
+        {
+            var info = new FileInfo(crystalPath);
+            if (!info.Exists || info.Length == 0 || info.Length > MaxCrystalFileBytes)
+                return false;
+            var json = File.ReadAllText(crystalPath, Encoding.UTF8);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("specVersion", out _);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
     private async Task<MarkdownCrystalDocument?> ReadCrystalFileAsync(string crystalPath, CancellationToken ct)
     {
         var expectedName = ExpectedNameFromCrystalPath(crystalPath);
@@ -530,6 +552,26 @@ public sealed partial class FileMarkdownCrystalStore : IMarkdownCrystalStore
     {
         try
         {
+            using var probe = JsonDocument.Parse(json);
+            if (probe.RootElement.ValueKind != JsonValueKind.Object)
+                return null;
+            // Ignore portable procedure/workflow Crystals (crystal/0.1 etc.) that coexist in .crystals/.
+            if (probe.RootElement.TryGetProperty("specVersion", out _))
+                return null;
+            if (!probe.RootElement.TryGetProperty("crystal", out var crystalProp)
+                || crystalProp.ValueKind != JsonValueKind.String
+                || !MarkdownCrystalKinds.IsSupportedSchemaVersion(crystalProp.GetString()))
+            {
+                return null;
+            }
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        try
+        {
             var direct = MarkdownCrystalJson.Deserialize(json);
             if (direct is not null
                 && !string.IsNullOrWhiteSpace(direct.Name)
@@ -582,11 +624,11 @@ public sealed partial class FileMarkdownCrystalStore : IMarkdownCrystalStore
         try { rootNode = JsonNode.Parse(json); }
         catch (JsonException) { return null; }
 
-        if (rootNode is not JsonObject root)
+        if (rootNode is not JsonObject root || root.ContainsKey("specVersion"))
             return null;
 
         var version = GetString(root, "crystal");
-        if (!string.Equals(version, MarkdownCrystalKinds.SchemaVersion, StringComparison.OrdinalIgnoreCase))
+        if (!MarkdownCrystalKinds.IsSupportedSchemaVersion(version))
             return null;
 
         var name = GetString(root, "name");

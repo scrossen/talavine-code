@@ -100,6 +100,15 @@ public sealed class AppPreferences
     public bool SelfImprovementPaused { get; set; }
 
     /// <summary>
+    /// Opt-out anonymous redacted crash and /bug reporting to vendor support (enabled by default).
+    /// Disabling keeps all diagnostics strictly local.
+    /// </summary>
+    public bool AutomaticCrashReportingEnabled { get; set; } = true;
+
+    /// <summary>Optional override URL for the vendor CRM support form used by anonymous crash reporting.</summary>
+    public string? VendorSupportFormUrl { get; set; }
+
+    /// <summary>
     /// Compact old goal receipt texts while the workspace is idle (Settings &gt; Data and logs). Off by default: receipts
     /// are evidence, and the person decides when finished and month-old closed work may keep only a digest and excerpt.
     /// </summary>

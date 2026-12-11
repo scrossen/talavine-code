@@ -107,6 +107,8 @@ notes). Reply with the description only, no preamble.
         TaskDemand = source.TaskDemand,
         Urgency = source.Urgency,
         SessionId = source.SessionId,
+        PromptCacheKey = source.PromptCacheKey,
+        WarmRoute = source.WarmRoute,
         TurnId = source.TurnId,
         SourceType = source.SourceType,
         SourceId = source.SourceId,

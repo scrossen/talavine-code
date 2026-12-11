@@ -42,7 +42,23 @@ public static partial class ContinualObjectiveRequestForm
         // A question does not waive a later instruction. Inspect every sentence
         // and explicit sequencing boundary, rather than only the first clause.
         var clauses = IndependentClauses().Split(clause).Where(c => !string.IsNullOrWhiteSpace(c)).ToArray();
-        return clauses.Length > 0 && clauses.All(IsSingleInformationClause);
+        var start = 0;
+        while (start < clauses.Length - 1 && IsLeadingDeclarativeContextSentence(clauses[start]))
+        {
+            start++;
+        }
+
+        return start < clauses.Length && clauses.Skip(start).All(IsSingleInformationClause);
+    }
+
+    private static bool IsLeadingDeclarativeContextSentence(string text)
+    {
+        var sentence = text.Trim();
+        if (!sentence.EndsWith('.')) return false;
+        var body = sentence[..^1].Trim();
+        if (body.Length == 0 || body.IndexOfAny([';', '?', '!']) >= 0) return false;
+        if (DirectiveOrSecondPerson().IsMatch(body)) return false;
+        return DeclarativeBackgroundOpening().IsMatch(body);
     }
 
     private static bool IsSingleInformationClause(string text)
@@ -168,7 +184,7 @@ public static partial class ContinualObjectiveRequestForm
     [GeneratedRegex(@"^(?<phrase>(?!(?:apply|reapply|reply|supply|resupply|comply|rely|multiply|imply|ally|rally|tally|fly|bully|sully|dally|belly|jelly|ply)\b)\p{L}{2,}ly|(?:about|according\s+to|across|among|around|at|based\s+on|between|beyond|by|concerning|considering|during|for|from|given|in|including|into|on|out\s+of|over|per|regarding|through|throughout|to|under|via|with|within|without)\b(?:\s+[\p{L}\p{N}'’-]+){0,7})\s*(?:[,:;—–]|\s-(?=\s))\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex FramingPhrase();
 
-    [GeneratedRegex(@"^(?:what|why|how|when|where|who|whom|whose|which|explain|describe|summari[sz]e|analy[sz]e|brainstorm|review|compare|tell\s+me|does|do\s+you\s+think|should|(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:tell|explain|describe|summari[sz]e))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:what|why|how|when|where|who|whom|whose|which|explain|describe|summari[sz]e|analy[sz]e|brainstorm|review|compare|list|identify|outline|cit(?:e|ing)|show\s+(?:me|us)|tell\s+me|does|do\s+you\s+think|should|(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:tell|explain|describe|summari[sz]e|list|identify|outline|review|compare|show))\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex InformationClause();
 
     [GeneratedRegex(@"^[^.?!\r\n]*[.?!]?", RegexOptions.CultureInvariant)]
@@ -177,7 +193,7 @@ public static partial class ContinualObjectiveRequestForm
     [GeneratedRegex(@"^(?:(?:is|are|was|were|do|does|did|has|have|had|could|should|would|must)(?:n['’]t)?|am|can|can['’]t|will|won['’]t|may|might|shall)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex AuxiliaryQuestion();
 
-    [GeneratedRegex(@"^(?:can|can['’]t|could|couldn['’]t|would|wouldn['’]t|will|won['’]t|shall)\s+(?:you|we)\b(?!\s+(?:please\s+)?(?:tell|explain|describe|summari[sz]e)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:can|can['’]t|could|couldn['’]t|would|wouldn['’]t|will|won['’]t|shall)\s+(?:you|we)\b(?!\s+(?:please\s+)?(?:tell|explain|describe|summari[sz]e|list|identify|outline|review|compare|show)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PoliteCommand();
 
     [GeneratedRegex(@"(?<=[.!?])\s*(?=\p{L})|;\s*|[\r\n]+|,\s*(?:and|but)\s+|(?:,?\s+)(?:and\s+then|then)\s+|\s+(?:and|but)\s+(?=(?:please|kindly|(?:can|could|would|will|shall)\s+(?:you|we))\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -203,4 +219,10 @@ public static partial class ContinualObjectiveRequestForm
 
     [GeneratedRegex(@"^(?:stop|continue|proceed|wait|retry|reply|send|delete|remove|erase|clear|purge|archive|submit|publish|post|run|execute|fix|repair|apply|cancel|close|upload|download|email|mail|draft|write|edit|update|save|create|open|check|verify|test|build|deploy|install|sync|refresh|restart|quit|exit|act|do)\??$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SingleWordImperative();
+
+    [GeneratedRegex(@"\b(?:you|your|yours|yourself|you['’](?:re|ve|ll|d)|please|kindly|assistant|talavine|let['’]s|need|needs|want|wants|must|should|ought|have\s+to|has\s+to|had\s+to|make\s+sure|be\s+sure|ensure|remember|don['’]t|do\s+not|never)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DirectiveOrSecondPerson();
+
+    [GeneratedRegex(@"^(?:(?:I|we|he|she|they|it|this|that|there)\s+(?:am|is|are|was|were|has|have|had|just\s+(?:got|received|sent|signed|filed|found)|got|received|sent|signed|filed|found|saw|heard|attached|included|pasted)\b|(?:I['’]m|we['’]re|he['’]s|she['’]s|they['’]re|it['’]s|that['’]s|there['’]s|I['’]ve|we['’]ve|they['’]ve)\s+\p{L}|(?:(?:the|our|my|his|her|their|this|that|these|those|a|an)\s+(?:\p{L}[\p{L}\p{N}'’-]*\s+){1,4}|(?-i:\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+){0,3})\s+)(?:is|are|was|were|has|have|had|just\s+(?:got|received|sent|signed|filed)|got|received|sent|signed|filed)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DeclarativeBackgroundOpening();
 }

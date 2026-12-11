@@ -37,7 +37,7 @@ public static class CodingContextBudgetPolicy
             var fixedWire = Math.Clamp(opts.MaxWireTokens, MinWireTokens, ProtocolMaxWireTokens);
             var fixedItems = Math.Clamp(opts.MaxTokens, 200, Math.Min(ProtocolMaxItemTokens, fixedWire));
             var fixedSources = Math.Clamp(opts.MaxSources, 1, ProtocolMaxSources);
-            var fixedExcerpt = Math.Clamp(fixedWire / 2, 700, 3_200);
+            var fixedExcerpt = Math.Clamp(fixedWire / 2, 400, 3_200);
             return new ResolvedCodingContextBudget(fixedItems, fixedWire, fixedSources, fixedExcerpt, IsDynamicHeadroom: false);
         }
 
@@ -62,7 +62,7 @@ public static class CodingContextBudgetPolicy
 
         var itemBudget = Math.Clamp((int)Math.Floor(wireBudget * 0.85), 200, ProtocolMaxItemTokens);
         var sourceBudget = Math.Clamp(wireBudget / 160, 8, ProtocolMaxSources);
-        var excerptChars = Math.Clamp(wireBudget / 2, 700, 3_200);
+        var excerptChars = Math.Clamp(wireBudget / 2, 400, 3_200);
 
         return new ResolvedCodingContextBudget(
             itemBudget,

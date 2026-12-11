@@ -1,3 +1,4 @@
+@using SwarmCore.Agent.Procedures
 @using SwarmCore.Coding.Actions
 
 @if (Run is not null)
@@ -12,18 +13,22 @@
         _ => "sc-action-run--running",
     };
 
-    <section class="sc-action-run @statusClass" aria-label="Action run status">
+    <section class="sc-action-run @statusClass" aria-label="Crystal run status">
         <div class="sc-action-run__head">
             <div class="sc-action-run__title-group">
                 @if (r.IsActive)
                 {
                     <span class="sc-spinner" aria-hidden="true"></span>
                 }
-                <strong class="sc-action-run__name">@r.ActionName</strong>
+                <strong class="sc-action-run__name">◆ @r.ActionName</strong>
                 <span class="sc-chip">@r.Scope.ToString()</span>
                 @if (r.Kind == CodingActionKind.Crystal)
                 {
                     <span class="sc-chip">crystal/0.1</span>
+                    @if (r.CrystalMode == CrystalMode.EvidencePreparation)
+                    {
+                        <span class="sc-chip sc-chip--accent">evidence_preparation</span>
+                    }
                 }
                 <span class="sc-chip @(r.LlmCalls == 0 ? "sc-chip--ok" : "sc-chip--accent")">
                     @(r.LlmCalls == 0 ? "0 tokens" : $"{r.LlmCalls} AI {(r.LlmCalls == 1 ? "call" : "calls")}")
@@ -32,18 +37,35 @@
                 {
                     <span class="sc-chip">@r.FailureCode</span>
                 }
+                @if (r.HandedOffToAgent)
+                {
+                    <span class="sc-chip sc-chip--ok">Sent to chat</span>
+                }
                 <span class="sc-action-run__state">
                     @(r.IsActive ? (r.StepLabel ?? "Running…") : (r.Summary ?? r.Status.ToString()))
                 </span>
+                @if (r.IsActive && r.LastActivityUtc is { } activity)
+                {
+                    <span class="sc-muted">Last activity <time datetime="@activity.ToString("O")">@activity.ToLocalTime().ToString("T")</time></span>
+                }
             </div>
             <div class="sc-action-run__controls">
                 @if (r.IsActive)
                 {
                     <button type="button" class="sess-btn sess-btn--danger" @onclick="() => OnStop.InvokeAsync(r.RunId)">Stop</button>
                 }
+                @if (r.Status == CodingActionRunStatus.Succeeded
+                     && r.CrystalMode == CrystalMode.EvidencePreparation
+                     && r.Evidence is not null
+                     && OnContinueInChat.HasDelegate)
+                {
+                    <button type="button" class="sess-btn sess-btn--primary" data-crystal-continue-chat @onclick="() => OnContinueInChat.InvokeAsync(r)">Continue in chat with evidence</button>
+                }
                 @if (r.Status == CodingActionRunStatus.Failed)
                 {
-                    <button type="button" class="sess-btn sess-btn--accent-soft" @onclick="() => OnFixWithAgent.InvokeAsync(r)">Fix with Agent</button>
+                    <button type="button" class="sess-btn sess-btn--accent-soft" data-crystal-repair-handoff @onclick="() => OnFixWithAgent.InvokeAsync(r)">
+                        @(r.CrystalMode == CrystalMode.EvidencePreparation ? "Clarify / Repair in chat" : "Fix with Agent")
+                    </button>
                 }
                 @if (!string.IsNullOrWhiteSpace(r.Output))
                 {
@@ -51,7 +73,7 @@
                 }
                 @if (!r.IsActive)
                 {
-                    <button type="button" class="sess-btn" aria-label="Dismiss action result" title="Dismiss" @onclick="() => OnDismiss.InvokeAsync()">×</button>
+                    <button type="button" class="sess-btn" aria-label="Dismiss Crystal result" title="Dismiss" @onclick="() => OnDismiss.InvokeAsync()">×</button>
                 }
             </div>
         </div>
@@ -61,18 +83,54 @@
             <p class="sc-action-run__error">@r.Error</p>
         }
 
+        @if (r.Status == CodingActionRunStatus.NeedsApproval && r.ApprovalSummary is { } summary)
+        {
+            <div class="sc-action-row__details" data-crystal-approval-summary>
+                <div class="sc-row">
+                    @if (summary.SideEffects.Count > 0)
+                    {
+                        <span class="sc-muted">Side effects:</span>
+                        @foreach (var fx in summary.SideEffects)
+                        {
+                            <span class="sc-chip">@fx</span>
+                        }
+                    }
+                    @if (summary.EnvPresentVars.Count > 0)
+                    {
+                        <span class="sc-muted">Required env:</span>
+                        @foreach (var envVar in summary.EnvPresentVars)
+                        {
+                            <code class="sc-chip">@envVar</code>
+                        }
+                    }
+                </div>
+                @if (!string.IsNullOrWhiteSpace(summary.SynthesisPreview))
+                {
+                    <div class="sc-md-crystal-result__block" data-crystal-approval-synthesis>
+                        <strong>Synthesis guidance@(string.IsNullOrWhiteSpace(summary.SkillPath) ? "" : $" ({summary.SkillPath})")</strong>
+                        <span class="sc-muted">These instructions will be passed to the AI after gathering evidence.</span>
+                        <pre class="sc-action-run__output">@summary.SynthesisPreview</pre>
+                    </div>
+                }
+            </div>
+        }
+
         @if (r.Status == CodingActionRunStatus.NeedsApproval && r.NeedsConfirmation)
         {
             <div class="sc-action-run__prompt" data-action-confirm-prompt>
-                <span class="sc-muted">This Crystal action requires your confirmation before running.</span>
+                <span class="sc-muted">This Crystal requires your confirmation before running.</span>
                 <button type="button" class="sess-btn sess-btn--primary" data-action-confirm-run @onclick="() => OnApproveAndRun.InvokeAsync(r)">Confirm &amp; run</button>
             </div>
         }
         else if (r.Status == CodingActionRunStatus.NeedsApproval && !string.IsNullOrEmpty(r.ApprovalSha256))
         {
             <div class="sc-action-run__prompt">
-                <span class="sc-muted">This project action lives in the repository and has not been approved yet.</span>
-                <button type="button" class="sess-btn sess-btn--primary" @onclick="() => OnApproveAndRun.InvokeAsync(r)">Approve &amp; run</button>
+                <span class="sc-muted">
+                    @(r.Scope == CodingActionScope.Project
+                        ? "This project Crystal lives in .crystals/ and has not been approved yet."
+                        : "This imported or generated Global Crystal has not been approved yet.")
+                </span>
+                <button type="button" class="sess-btn sess-btn--primary" data-crystal-approve-run @onclick="() => OnApproveAndRun.InvokeAsync(r)">Approve &amp; run</button>
             </div>
         }
 
@@ -119,6 +177,7 @@
     [Parameter] public EventCallback<CodingActionRunProgress> OnFixWithAgent { get; set; }
     [Parameter] public EventCallback<CodingActionRunProgress> OnApproveAndRun { get; set; }
     [Parameter] public EventCallback<(CodingActionRunProgress Run, Dictionary<string, string> Arguments)> OnSubmitInputs { get; set; }
+    [Parameter] public EventCallback<CodingActionRunProgress> OnContinueInChat { get; set; }
     [Parameter] public EventCallback OnDismiss { get; set; }
 
     private bool _showOutput;

@@ -306,6 +306,75 @@
         return { supported, start, stop, focusTarget };
     })();
 
+    const splitters = new WeakMap();
+
+    function attachSplitter(target, options) {
+        const handle = asElement(target);
+        if (!handle) return false;
+        detachSplitter(handle);
+        const opts = options || {};
+        const minW = positiveNumber(opts.minWidth) || 190;
+        const maxW = positiveNumber(opts.maxWidth) || 460;
+        const defaultW = positiveNumber(opts.defaultWidth) || 250;
+        const prop = opts.widthProperty || '--chat-history-width';
+        const owner = (opts.ownerSelector && document.querySelector(opts.ownerSelector)) || handle.closest('.chat-history')?.parentElement || document.documentElement;
+        const apply = w => {
+            const clamped = Math.max(minW, Math.min(maxW, Math.round(w)));
+            owner.style.setProperty(prop, clamped + 'px');
+            if (opts.storageKey) { try { global.localStorage.setItem(opts.storageKey, String(clamped)); } catch (_) { } }
+            return clamped;
+        };
+        if (opts.storageKey) {
+            try {
+                const saved = parseFloat(global.localStorage.getItem(opts.storageKey) || '');
+                if (Number.isFinite(saved)) apply(saved);
+            } catch (_) { }
+        }
+        let dragging = false, startX = 0, startW = defaultW;
+        const onPointerDown = e => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            dragging = true;
+            startX = e.clientX;
+            const current = parseFloat(getComputedStyle(owner).getPropertyValue(prop));
+            startW = Number.isFinite(current) ? current : (handle.closest('.chat-history')?.getBoundingClientRect().width || defaultW);
+            handle.setPointerCapture?.(e.pointerId);
+            document.body.style.userSelect = 'none';
+        };
+        const onPointerMove = e => { if (dragging) apply(startW + (e.clientX - startX)); };
+        const onPointerUp = () => { if (!dragging) return; dragging = false; document.body.style.userSelect = ''; };
+        const onDblClick = () => apply(defaultW);
+        const onKeyDown = e => {
+            const cur = parseFloat(getComputedStyle(owner).getPropertyValue(prop)) || defaultW;
+            if (e.key === 'ArrowRight') { e.preventDefault(); apply(cur + 16); }
+            else if (e.key === 'ArrowLeft') { e.preventDefault(); apply(cur - 16); }
+            else if (e.key === 'Home') { e.preventDefault(); apply(defaultW); }
+        };
+        handle.addEventListener('pointerdown', onPointerDown);
+        handle.addEventListener('pointermove', onPointerMove);
+        handle.addEventListener('pointerup', onPointerUp);
+        handle.addEventListener('pointercancel', onPointerUp);
+        handle.addEventListener('dblclick', onDblClick);
+        handle.addEventListener('keydown', onKeyDown);
+        splitters.set(handle, () => {
+            handle.removeEventListener('pointerdown', onPointerDown);
+            handle.removeEventListener('pointermove', onPointerMove);
+            handle.removeEventListener('pointerup', onPointerUp);
+            handle.removeEventListener('pointercancel', onPointerUp);
+            handle.removeEventListener('dblclick', onDblClick);
+            handle.removeEventListener('keydown', onKeyDown);
+            document.body.style.userSelect = '';
+        });
+        return true;
+    }
+
+    function detachSplitter(target) {
+        const handle = asElement(target);
+        if (!handle) return;
+        const cleanup = splitters.get(handle);
+        if (cleanup) { cleanup(); splitters.delete(handle); }
+    }
+
     global.chatComponents = {
         revealSlashSelection: list => {
             const selected = list?.querySelector('[aria-selected="true"]');
@@ -326,6 +395,8 @@
         observeScroll,
         unobserveScroll,
         isSubmitEnter,
+        attachSplitter,
+        detachSplitter,
         showDialog: dialog => { if (dialog && !dialog.open) dialog.showModal(); },
         closeDialog: dialog => dialog?.close()
     };

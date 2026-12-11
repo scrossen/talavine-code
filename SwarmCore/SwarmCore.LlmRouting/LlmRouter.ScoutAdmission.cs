@@ -85,7 +85,9 @@ public partial class LlmRouter
         string functionType, string prompt, LlmModelSelection selection,
         LlmRouterOptions? options, bool requiresVision)
     {
-        if (selection.ValidatedAdmissionReceipt is not null || IsScoutResearchRequest(options))
+        if (selection.SelectedByLaneRouter
+            || selection.ValidatedAdmissionReceipt is not null
+            || IsScoutResearchRequest(options))
             return selection;
         if (selection.ModelScoutDecisionReceipt is not null)
         {
@@ -136,6 +138,10 @@ public partial class LlmRouter
                 .ConfigureAwait(false) is { } requestIssue)
             throw new LlmModelRequestUnavailableException(functionType, modelRequest,
                 [new(selection.Provider, selection.Model, requestIssue)]);
+        if (selection.SelectedByLaneRouter)
+        {
+            return "lane-router";
+        }
         if (selection.ValidatedAdmissionReceipt is { } receipt)
         {
             // Selection already validated and consumed the workload's admission

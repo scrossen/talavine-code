@@ -6,6 +6,7 @@ using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding.Actions;
 using SwarmCore.Coding.Permissions;
 using SwarmCore.Coding.Procedures;
+using SwarmCore.Coding.Tools.BackgroundShell;
 using SwarmCore.Services.Abstractions;
 using Xunit;
 
@@ -64,6 +65,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "greet",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
         });
         Assert.Equal(CodingActionRunStatus.NeedsInput, missing.Status);
         Assert.Single(missing.MissingParameters!);
@@ -75,11 +77,120 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["who"] = "talavine" },
+            IsUserInitiated = true,
         });
 
         Assert.Equal(CodingActionRunStatus.Succeeded, ok.Status);
         Assert.Equal(0, ok.LlmCalls);
         Assert.Contains("hello-talavine-from-", ok.Output, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(CodingActionKind.Commands)]
+    [InlineData(CodingActionKind.CSharp)]
+    [InlineData(CodingActionKind.Crystal)]
+    public async Task Crystal_reports_progress_past_old_deadlines(CodingActionKind kind)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        const string fixture = "./build-fixture.sh";
+        var path = Path.Combine(_root, "build-fixture.sh");
+        await File.WriteAllTextAsync(path, "#!/bin/sh\nsleep 6\necho build-progress\nsleep 1\n");
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        var document = new CrystalDocument
+        {
+            Slug = "slow-build",
+            Name = "Slow build",
+            Description = "Runs the fixture build.",
+            Mode = CrystalMode.VerifiedCompletion,
+            Steps = [new CrystalStep
+            {
+                Id = "build",
+                ToolId = "shell.exec",
+                SideEffect = CrystalSideEffect.Exec,
+                Arguments = new JsonObject { ["fileName"] = fixture },
+                Expectations = new CrystalExpectations { ExitCode = 0 },
+                TimeoutSeconds = 5,
+            }],
+        };
+        var store = new InMemoryCodingActionStore();
+        var executor = new CodingCrystalActionExecutor();
+        var runner = new CodingActionRunner(store, crystalExecutor: () => executor);
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "slow-build",
+            Name = "Slow build",
+            Kind = kind,
+            Scope = CodingActionScope.Project,
+            TimeoutSeconds = 5,
+            Steps = kind == CodingActionKind.Commands ? [new(fixture, TimeoutSeconds: 5)] : null,
+            Script = kind == CodingActionKind.CSharp ? """await ctx.RunAsync("./build-fixture.sh");""" : null,
+            CrystalJson = kind == CodingActionKind.Crystal ? CrystalCodec.Serialize(document) : null,
+        }, _root);
+        var streamed = new TaskCompletionSource<CodingActionRunProgress>(TaskCreationOptions.RunContinuationsAsynchronously);
+        runner.RunChanged += progress =>
+        {
+            if (progress.IsActive && progress.Output.Contains("build-progress", StringComparison.Ordinal))
+                streamed.TrySetResult(progress);
+        };
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var result = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "slow-build",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        }, guard.Token);
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Contains("build-progress", result.Output);
+        var observed = await streamed.Task.WaitAsync(guard.Token);
+        Assert.True(observed.LastActivityUtc > observed.StartedUtc);
+    }
+
+    [Fact]
+    public async Task Stopping_a_CSharp_crystal_cancels_its_command_and_blocks_later_steps()
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var store = new InMemoryCodingActionStore();
+        var runner = new CodingActionRunner(store);
+        var fixture = Path.Combine(_root, "build-fixture.sh");
+        await File.WriteAllTextAsync(fixture, "#!/bin/sh\necho build-started\nsleep 2\ntouch finished\n");
+        File.SetUnixFileMode(fixture, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "slow-build",
+            Name = "Slow build",
+            Kind = CodingActionKind.CSharp,
+            Scope = CodingActionScope.Project,
+            Script = """
+                await ctx.RunAsync("./build-fixture.sh");
+                await ctx.RunAsync("/usr/bin/touch", "next-step");
+                """,
+        }, _root);
+
+        var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        runner.RunChanged += progress =>
+        {
+            if (progress.Output.Contains("build-started", StringComparison.Ordinal))
+                started.TrySetResult(progress.RunId);
+        };
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var pending = runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "slow-build",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        }, guard.Token);
+
+        Assert.True(await runner.StopAsync(await started.Task.WaitAsync(guard.Token), guard.Token));
+        Assert.Equal(CodingActionRunStatus.Canceled, (await pending).Status);
+        await Task.Delay(TimeSpan.FromSeconds(2), guard.Token);
+        Assert.False(File.Exists(Path.Combine(_root, "finished")));
+        Assert.False(File.Exists(Path.Combine(_root, "next-step")));
     }
 
     [Fact]
@@ -116,6 +227,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["env"] = "staging" },
+            IsUserInitiated = true,
         });
 
         Assert.True(res.Status == CodingActionRunStatus.Succeeded, $"Status={res.Status}, Error={res.Error}");
@@ -154,6 +266,7 @@ public sealed class CodingActionsTests : IDisposable
             WorkingRoot = _root,
             SessionLane = "openai",
             SessionModel = "gpt-5.4",
+            IsUserInitiated = true,
         });
 
         Assert.Equal(CodingActionRunStatus.Succeeded, res1.Status);
@@ -185,6 +298,7 @@ public sealed class CodingActionsTests : IDisposable
             WorkingRoot = _root,
             SessionLane = "openai",
             SessionModel = "gpt-5.4",
+            IsUserInitiated = true,
         });
 
         Assert.Equal("ollama", captured!.ActionOverride?.Lane);
@@ -228,6 +342,7 @@ public sealed class CodingActionsTests : IDisposable
             Scope: "global",
             Kind: "csharp",
             Script: "ctx.SetSummary(\"Merged cleanly\");",
+            AgentCallable: true,
             Placements:
             [
                 new ActionPlacementInput("after-result", "hasChanges"),
@@ -321,6 +436,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             SessionId = "sess-42",
+            IsUserInitiated = true,
         });
 
         Assert.Equal(CodingActionRunStatus.BackgroundRunning, result.Status);
@@ -400,8 +516,8 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot: "/repos/SwarmMarshal",
             ProjectName: "SwarmMarshal"));
 
-        Assert.Contains("Create a reusable project Talavine Code Action for SwarmMarshal", prompt);
-        Assert.Contains(".swarmcode/actions/", prompt);
+        Assert.Contains("Create a reusable project Talavine Code Crystal for SwarmMarshal", prompt);
+        Assert.Contains(".crystals/", prompt);
         Assert.Contains("Build and sign Talavine and copy it to the applications directory", prompt);
         Assert.Contains(CodingActionTools.SaveToolId, prompt);
         Assert.Contains("scope: \"project\"", prompt);
@@ -412,12 +528,12 @@ public sealed class CodingActionsTests : IDisposable
     public void Chat_handoff_respects_explicit_global_override_and_editing_mode()
     {
         var globalOverride = CodingActionPromptBuilder.BuildChatHandoffPrompt(new CodingActionPromptContext(
-            "Create a global action that merges my branch and pushes",
+            "Create a global Crystal that merges my branch and pushes",
             PreferredScope: CodingActionScope.Project,
             RepositoryRoot: "/repos/SwarmMarshal",
             ProjectName: "SwarmMarshal"));
 
-        Assert.Contains("reusable global Talavine Code Action", globalOverride);
+        Assert.Contains("reusable global Talavine Code Crystal", globalOverride);
         Assert.Contains("scope `global`", globalOverride);
 
         var existing = new CodingActionResolved(
@@ -442,7 +558,7 @@ public sealed class CodingActionsTests : IDisposable
             ProjectName: "SwarmMarshal",
             EditingAction: existing));
 
-        Assert.Contains("Update the existing project Talavine Code Action \"Build & Sign Talavine\" (`build-sign-talavine`) for SwarmMarshal", editPrompt);
+        Assert.Contains("Update the existing project Talavine Code Crystal \"Build & Sign Talavine\" (`build-sign-talavine`) for SwarmMarshal", editPrompt);
         Assert.Contains("Also verify notarization after signing", editPrompt);
         Assert.Contains(CodingActionTools.GetToolId, editPrompt);
         Assert.Contains(CodingActionTools.SaveToolId, editPrompt);
@@ -521,6 +637,7 @@ public sealed class CodingActionsTests : IDisposable
                 ["first"] = "{arg:second}-{workingRoot}",
                 ["second"] = "SENTINEL_EXPANDED",
             },
+            IsUserInitiated = true,
         });
 
         Assert.Equal(CodingActionRunStatus.Succeeded, result.Status);
@@ -649,6 +766,7 @@ public sealed class CodingActionsTests : IDisposable
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["who"] = "world" },
             DryRun = true,
+            IsUserInitiated = true,
         });
         Assert.Equal(CodingActionRunStatus.Succeeded, dryRun.Status);
         Assert.Equal(0, dryRun.LlmCalls);
@@ -661,6 +779,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["who"] = "talavine" },
+            IsUserInitiated = true,
         });
         Assert.True(run1.Succeeded, run1.Error);
         Assert.Equal(0, run1.LlmCalls);
@@ -672,6 +791,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["who"] = "replay" },
+            IsUserInitiated = true,
         });
         Assert.True(run2.Succeeded, run2.Error);
         Assert.Equal(0, run2.LlmCalls);
@@ -731,6 +851,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "read-marker",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
         });
         Assert.True(ok.Succeeded, ok.Error);
         Assert.Equal(0, ok.LlmCalls);
@@ -745,6 +866,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "read-marker",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
         });
         Assert.Equal(CodingActionRunStatus.Failed, drifted.Status);
         Assert.Equal(0, drifted.LlmCalls);
@@ -801,7 +923,7 @@ public sealed class CodingActionsTests : IDisposable
         var goodImport = await InvokeAsync<ActionsToolResult>(tools[CodingActionTools.ImportCrystalToolId], new ActionsImportCrystalInput(
             goodCrystalJson,
             Scope: "project",
-            Placements: [new ActionPlacementInput("sidebar", "always")]));
+            Placements: [new ActionPlacementInput("sidebar", "always"), new ActionPlacementInput("agent", "always")]));
         Assert.True(goodImport.Success, goodImport.Message);
         var importedView = Assert.Single(goodImport.Actions);
         Assert.Equal("crystal", importedView.Kind);
@@ -952,6 +1074,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "confirm-gated",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
             Confirmed = false,
         });
         Assert.Equal(CodingActionRunStatus.NeedsApproval, unconfirmed1.Status);
@@ -965,6 +1088,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "confirm-gated",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
             Confirmed = true,
         });
         Assert.True(confirmed1.Succeeded, confirmed1.Error);
@@ -976,6 +1100,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "confirm-gated",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
             Confirmed = false,
         });
         Assert.Equal(CodingActionRunStatus.NeedsApproval, unconfirmed2.Status);
@@ -989,6 +1114,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "confirm-gated",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
             Confirmed = true,
         });
         Assert.True(confirmed2.Succeeded, confirmed2.Error);
@@ -1050,7 +1176,7 @@ public sealed class CodingActionsTests : IDisposable
         };
 
         var store = new InMemoryCodingActionStore();
-        await store.SaveAsync(CodingActionCrystalBridge.FromPortableCrystal(CrystalCodec.Serialize(execDoc, indented: true), CodingActionScope.Project), _root);
+        await store.SaveAsync(CodingActionCrystalBridge.FromPortableCrystal(CrystalCodec.Serialize(execDoc, indented: true), CodingActionScope.Project) with { AgentCallable = true }, _root);
 
         // 1. AskRisky policy: autonomous/agent call (IsUserInitiated: false) fails closed; user click (IsUserInitiated: true) succeeds!
         var askRiskyExecutor = new CodingCrystalActionExecutor(
@@ -1125,6 +1251,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["who"] = "{{secret:deploy-token}}" },
+            IsUserInitiated = true,
         });
         Assert.True(res.Succeeded, res.Error);
         Assert.DoesNotContain("TOP_SECRET_VALUE_XYZ123", res.Output);
@@ -1146,6 +1273,7 @@ public sealed class CodingActionsTests : IDisposable
             ActionId = "undeclared-secret",
             RepositoryRoot = _root,
             WorkingRoot = _root,
+            IsUserInitiated = true,
         });
         Assert.Equal(CodingActionRunStatus.Failed, denied.Status);
         Assert.Contains("not declared in this action's secretRefs", denied.Error ?? "", StringComparison.OrdinalIgnoreCase);
@@ -1324,6 +1452,7 @@ public sealed class CodingActionsTests : IDisposable
             RepositoryRoot = _root,
             WorkingRoot = _root,
             Arguments = new Dictionary<string, string> { ["branch"] = "   " },
+            IsUserInitiated = true,
         });
         Assert.True(res.Succeeded, res.Error);
         Assert.Contains("refs/heads/main", res.Output, StringComparison.OrdinalIgnoreCase);
@@ -1344,7 +1473,8 @@ public sealed class CodingActionsTests : IDisposable
             Name: "Agent Project Action",
             Scope: "project",
             Kind: "commands",
-            Steps: [new ActionCommandStepInput("git", ["--version"])]));
+            Steps: [new ActionCommandStepInput("git", ["--version"])],
+            AgentCallable: true));
         Assert.True(projSave.Success, projSave.Message);
         Assert.True(projSave.Actions[0].NeedsRepoApproval);
 
@@ -1358,7 +1488,8 @@ public sealed class CodingActionsTests : IDisposable
             Name: "Agent Move Action",
             Scope: "global",
             Kind: "commands",
-            Steps: [new ActionCommandStepInput("git", ["--version"])]));
+            Steps: [new ActionCommandStepInput("git", ["--version"])],
+            AgentCallable: true));
         Assert.True(globalSave.Success, globalSave.Message);
 
         var moved = await InvokeAsync<ActionsToolResult>(tools[CodingActionTools.MoveScopeToolId], new ActionsMoveScopeInput(
@@ -1545,6 +1676,735 @@ public sealed class CodingActionsTests : IDisposable
         }
 
         Assert.Null(CodingCrystalHost.ValidateStructuredShellInvocation("git", ["-C", "subdir", "status", "--short"]));
+    }
+
+    [Fact]
+    public async Task Runner_dismiss_and_agent_handoff_clear_latest_session_and_action_while_preserving_history()
+    {
+        var store = new InMemoryCodingActionStore();
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "fail-action",
+            Name = "Fail Action",
+            Scope = CodingActionScope.Global,
+            Kind = CodingActionKind.CSharp,
+            Script = "throw new InvalidOperationException(\"Simulated failure\");",
+        }, repositoryRoot: _root);
+
+        var runner = new CodingActionRunner(store, new CodingActionScriptHost());
+        var changed = new List<CodingActionRunProgress>();
+        runner.RunChanged += changed.Add;
+
+        var res1 = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "fail-action",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            SessionId = "sess-1",
+            IsUserInitiated = true,
+        });
+        Assert.Equal(CodingActionRunStatus.Failed, res1.Status);
+        Assert.Equal(res1.RunId, runner.LatestForSession("sess-1")?.RunId);
+        Assert.Equal(res1.RunId, runner.LatestForAction("fail-action", CodingActionScope.Global)?.RunId);
+
+        // Handing off to agent dismisses it from active session/sidebar queries while keeping audit history.
+        Assert.True(runner.MarkHandedOffToAgent(res1.RunId, "sess-1", dismiss: true));
+        Assert.Null(runner.LatestForSession("sess-1"));
+        Assert.Null(runner.LatestForAction("fail-action", CodingActionScope.Global));
+        var archived = Assert.Single(runner.RecentRuns, r => r.RunId == res1.RunId);
+        Assert.True(archived.Dismissed);
+        Assert.True(archived.HandedOffToAgent);
+        Assert.Equal("sess-1", archived.HandedOffSessionId);
+
+        // Second failure: handoff with dismiss: false is resolved when the agent turn finishes in target session.
+        var res2 = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "fail-action",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            SessionId = "sess-1",
+            IsUserInitiated = true,
+        });
+        Assert.True(runner.MarkHandedOffToAgent(res2.RunId, "sess-2", dismiss: false));
+        Assert.NotNull(runner.LatestForSession("sess-1"));
+        Assert.Equal(1, runner.ResolveAgentHandoffsForSession("sess-2"));
+        Assert.Null(runner.LatestForSession("sess-1"));
+        Assert.Null(runner.LatestForAction("fail-action", CodingActionScope.Global));
+        Assert.Equal(0, runner.ResolveAgentHandoffsForSession("sess-2"));
+
+        // Explicit manual DismissRun also clears LatestForSession and LatestForAction.
+        var res3 = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "fail-action",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            SessionId = "sess-3",
+            IsUserInitiated = true,
+        });
+        Assert.True(runner.DismissRun(res3.RunId));
+        Assert.False(runner.DismissRun(res3.RunId));
+        Assert.Null(runner.LatestForSession("sess-3"));
+        Assert.Contains(changed, p => p.RunId == res3.RunId && p.Dismissed);
+    }
+
+    [Fact]
+    public async Task Enforces_AgentCallable_parameter_hashing_and_refuses_unapproved_project_to_global_move()
+    {
+        // 1. ComputeContentSha256 includes normalized Parameters.
+        var baseDef = new CodingActionDefinition
+        {
+            Id = "param-hash",
+            Name = "Param Hash",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.Commands,
+            Steps = [new CodingActionCommandStep("git", ["status"])],
+            Parameters = [new CodingActionParameter("target", Type: "string", Required: false, DefaultValue: "main", Choices: ["main"])],
+        };
+        var sameNormalized = baseDef with
+        {
+            Parameters = [new CodingActionParameter(" target ", Type: "STRING", Required: false, DefaultValue: "main", Choices: ["main"])],
+        };
+        var changedParam = baseDef with
+        {
+            Parameters = [new CodingActionParameter("target", Type: "string", Required: true, DefaultValue: "main", Choices: ["main", "dev"])],
+        };
+        Assert.Equal(baseDef.ComputeContentSha256(), sameNormalized.ComputeContentSha256());
+        Assert.NotEqual(baseDef.ComputeContentSha256(), changedParam.ComputeContentSha256());
+
+        // 2. Non-AgentCallable action is rejected by both actions.run and runner.RunAsync(IsUserInitiated: false).
+        var store = new InMemoryCodingActionStore();
+        var scriptHost = new CodingActionScriptHost();
+        var runner = new CodingActionRunner(store, scriptHost);
+        var tools = CodingActionTools.Create(store, runner, scriptHost, () => _root, () => _root, () => "sess-1", () => (null, null))
+            .ToDictionary(t => t.ToolId, StringComparer.Ordinal);
+
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "human-only",
+            Name = "Human Only",
+            Scope = CodingActionScope.Global,
+            Kind = CodingActionKind.CSharp,
+            Script = "ctx.SetSummary(\"ran\");",
+            AgentCallable = false,
+        }, _root);
+
+        var toolRejected = await InvokeAsync<ActionsToolResult>(tools[CodingActionTools.RunToolId], new ActionsRunInput("human-only", Scope: "global"));
+        Assert.False(toolRejected.Success);
+        Assert.Contains("agent-callable", toolRejected.Message ?? "", StringComparison.OrdinalIgnoreCase);
+
+        var runnerRejected = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "human-only",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = false,
+        });
+        Assert.Equal(CodingActionRunStatus.Failed, runnerRejected.Status);
+        Assert.Contains("agent-callable", runnerRejected.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 3. actions.move_scope refuses moving an unapproved Project action to Global scope.
+        await InvokeAsync<ActionsToolResult>(tools[CodingActionTools.SaveToolId], new ActionsSaveInput(
+            Id: "unapproved-proj-move",
+            Name: "Unapproved Proj Move",
+            Scope: "project",
+            Kind: "commands",
+            Steps: [new ActionCommandStepInput("git", ["--version"])]));
+
+        var refusedMove = await InvokeAsync<ActionsToolResult>(tools[CodingActionTools.MoveScopeToolId], new ActionsMoveScopeInput(
+            ActionId: "unapproved-proj-move",
+            FromScope: "project",
+            ToScope: "global"));
+        Assert.False(refusedMove.Success);
+        Assert.Contains("unapproved", refusedMove.Message ?? "", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CSharp_sandbox_blocks_direct_io_network_process_apis_confines_paths_and_respects_DryRun()
+    {
+        var scriptHost = new CodingActionScriptHost();
+
+        foreach (var dangerous in new[]
+        {
+            "System.IO.File.WriteAllText(\"x.txt\", \"pwn\");",
+            "var c = new System.Net.Http.HttpClient();",
+            "System.Diagnostics.Process.Start(\"git\", \"--version\");",
+            "System.Environment.FailFast(\"boom\");",
+        })
+        {
+            var (ok, err) = scriptHost.Validate(dangerous);
+            Assert.False(ok, $"Expected dangerous C# script to be blocked: {dangerous}");
+            Assert.Contains("Blocked", err ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Internal SwarmCore APIs (like GitProcess) are inaccessible/rejected at compile time as well.
+        var (gitOk, gitErr) = scriptHost.Validate("await SwarmCore.Coding.Tools.GitProcess.RunAsync(ctx.WorkingRoot, [\"status\"], TimeSpan.FromSeconds(5), ctx.CancellationToken);");
+        Assert.False(gitOk);
+        Assert.False(string.IsNullOrWhiteSpace(gitErr));
+
+        // DryRun on C# action: WriteFile logs without touching disk, SecretAsync returns [dry-run-redacted], ResolvePath blocks escape.
+        var store = new InMemoryCodingActionStore();
+        var secrets = new StubCredentialStore(new Dictionary<string, string> { ["api-key"] = "REAL_SECRET_999" });
+        var runner = new CodingActionRunner(store, scriptHost, credentials: () => secrets);
+
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "dryrun-csx",
+            Name = "DryRun CSX",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.CSharp,
+            SecretRefs = ["api-key"],
+            Script = """
+                var s = await ctx.SecretAsync("api-key");
+                ctx.Log("val=" + s);
+                ctx.WriteFile("would-write.txt", "content");
+                ctx.SetSummary("dry=" + ctx.DryRun);
+                """,
+        }, _root);
+
+        var dry = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "dryrun-csx",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            DryRun = true,
+            IsUserInitiated = true,
+        });
+        Assert.True(dry.Succeeded, dry.Error);
+        Assert.False(File.Exists(Path.Combine(_root, "would-write.txt")));
+        Assert.Contains("[dry-run] Would write would-write.txt", dry.Output);
+        Assert.Contains("val=[dry-run-redacted]", dry.Output);
+        Assert.DoesNotContain("REAL_SECRET_999", dry.Output);
+
+        // Path escape via ctx.ResolvePath / ctx.WriteFile / ctx.ReadFile throws UnauthorizedAccessException.
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "escape-csx",
+            Name = "Escape CSX",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.CSharp,
+            Script = "ctx.WriteFile(\"../outside.txt\", \"nope\");",
+        }, _root);
+
+        var escaped = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "escape-csx",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        });
+        Assert.Equal(CodingActionRunStatus.Failed, escaped.Status);
+        Assert.Contains("escapes", escaped.Error ?? "", StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Git_StatusShort_and_ChangedFiles_preserve_leading_space_on_first_line()
+    {
+        var logs = new List<string>();
+        var context = new CodingActionContext(
+            repoRoot: _root,
+            workingRoot: _root,
+            sessionId: null,
+            args: new Dictionary<string, string>(),
+            dryRun: false,
+            cancellationToken: CancellationToken.None,
+            runProcess: (_, args, _, _, _, _) =>
+            {
+                if (args is ["status", "--short"])
+                    return Task.FromResult(new ActionProcessResult(0, " M path/file.cs\n?? newfile.cs\n", ""));
+                return Task.FromResult(new ActionProcessResult(0, "", ""));
+            },
+            runBackground: (_, _, _, _, _) => Task.FromResult(new CodingActionBackgroundStartResult("bg", "bg", _root)),
+            askAi: (_, _, _) => Task.FromResult(""),
+            readSecret: _ => Task.FromResult<string?>(null),
+            log: msg => logs.Add(msg),
+            progress: _ => { },
+            setSummary: _ => { });
+
+        var status = await context.Git.StatusShortAsync();
+        Assert.StartsWith(" M ", status, StringComparison.Ordinal);
+
+        var changed = await context.Git.ChangedFilesAsync();
+        Assert.Equal(["path/file.cs", "newfile.cs"], changed);
+    }
+
+    [Fact]
+    public async Task Background_actions_block_secret_injection_undeclared_secrets_and_clean_up_active_runs_on_Stop()
+    {
+        var store = new InMemoryCodingActionStore();
+        var secrets = new StubCredentialStore(new Dictionary<string, string>
+        {
+            ["allowed-key"] = "ALLOWED_VAL_123",
+            ["hidden-key"] = "HIDDEN_VAL_999",
+        });
+        var bg = new StubBackgroundStarter();
+        var runner = new CodingActionRunner(store, credentials: () => secrets, background: () => bg);
+
+        // 1. Caller arg containing {{secret:...}} is rejected before background launch.
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "bg-arg-inject",
+            Name = "BG Arg Inject",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.Commands,
+            Steps = [new CodingActionCommandStep("dotnet", ["run", "--label", "{arg:tok}"], Background: true)],
+            Parameters = [new CodingActionParameter("tok", Required: true)],
+            SecretRefs = ["allowed-key"],
+        }, _root);
+
+        var injected = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "bg-arg-inject",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            Arguments = new Dictionary<string, string> { ["tok"] = "{{SECRET:allowed-key}}" },
+            IsUserInitiated = true,
+        });
+        Assert.Equal(CodingActionRunStatus.Failed, injected.Status);
+        Assert.Contains("secret", injected.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 2. Undeclared {{secret:...}} in background step is rejected.
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "bg-undeclared",
+            Name = "BG Undeclared",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.Commands,
+            Steps = [new CodingActionCommandStep("dotnet", ["run", "--token", "{{secret:hidden-key}}"], Background: true)],
+            SecretRefs = ["allowed-key"],
+        }, _root);
+
+        var undeclared = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "bg-undeclared",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        });
+        Assert.Equal(CodingActionRunStatus.Failed, undeclared.Status);
+        Assert.Contains("not declared", undeclared.Error ?? "", StringComparison.OrdinalIgnoreCase);
+
+        // 3. StopAsync on BackgroundRunning cleans up _active and marks Canceled with EndedUtc.
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "bg-stop-clean",
+            Name = "BG Stop Clean",
+            Scope = CodingActionScope.Project,
+            Kind = CodingActionKind.CSharp,
+            Script = "await ctx.RunBackgroundAsync(\"dotnet\", [\"--version\"], name: \"Worker\");",
+        }, _root);
+
+        var started = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "bg-stop-clean",
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            SessionId = "sess-bg",
+            IsUserInitiated = true,
+        });
+        Assert.Equal(CodingActionRunStatus.BackgroundRunning, started.Status);
+        Assert.True(runner.IsActionRunning("bg-stop-clean", CodingActionScope.Project));
+        Assert.Single(runner.ActiveRuns);
+
+        Assert.True(await runner.StopAsync(started.RunId));
+        Assert.False(runner.IsActionRunning("bg-stop-clean", CodingActionScope.Project));
+        Assert.Empty(runner.ActiveRuns);
+        var stoppedProgress = runner.LatestForAction("bg-stop-clean", CodingActionScope.Project);
+        Assert.NotNull(stoppedProgress);
+        Assert.Equal(CodingActionRunStatus.Canceled, stoppedProgress!.Status);
+        Assert.NotNull(stoppedProgress.EndedUtc);
+
+        // Subsequent StopAsync returns false because runId was removed.
+        Assert.False(await runner.StopAsync(started.RunId));
+
+        // 4. BackgroundShellManager.StartProcessAsync runs without shell interpolation and enforces allowedSecrets.
+        var bgOpts = new BackgroundShellOptions();
+        using var manager = new BackgroundShellManager(() => bgOpts, () => secrets);
+        var allowedSet = new HashSet<string>(["allowed-key"], StringComparer.OrdinalIgnoreCase);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StartProcessAsync(
+            "owner-1", "git", ["--version", "{{secret:hidden-key}}"], _root, "bad-secret", allowedSet));
+
+        var info = await manager.StartProcessAsync(
+            "owner-1", "git", ["--version"], _root, "git-ver", allowedSet);
+        Assert.StartsWith("bg-", info.Id);
+        manager.Stop("owner-1", info.Id);
+    }
+
+    [Fact]
+    public async Task Evidence_preparation_crystal_returns_evidence_envelope_and_synthesis_guidance_and_enforces_security()
+    {
+        var crystalsDir = Path.Combine(_root, ".crystals", "quote-customer");
+        Directory.CreateDirectory(crystalsDir);
+        await File.WriteAllTextAsync(Path.Combine(_root, "customers.csv"), "Jane Doe,Acme,$1200\n");
+        await File.WriteAllTextAsync(Path.Combine(crystalsDir, "SKILL.md"), "Format quotes with clear line items and confirm ambiguity.\n");
+
+        var crystalPath = Path.Combine(crystalsDir, "quote-customer.crystal.json");
+        var crystalJson = """
+            {
+              "specVersion": "crystal/0.1",
+              "slug": "quote-customer",
+              "name": "Quote Customer",
+              "description": "Reads customer baseline data for quoting",
+              "mode": "evidence_preparation",
+              "steps": [
+                {
+                  "id": "read-customers",
+                  "toolId": "fs.read_file",
+                  "sideEffect": "read_only",
+                  "arguments": { "path": "customers.csv" }
+                }
+              ],
+              "x-synthesis": {
+                "instructions": "Ask the user to clarify if multiple customer rows match."
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(crystalPath, crystalJson);
+
+        var store = new InMemoryCodingActionStore();
+        var executor = new CodingCrystalActionExecutor();
+        var runner = new CodingActionRunner(store, crystalExecutor: () => executor);
+
+        var def = CodingActionCrystalBridge.FromPortableCrystal(crystalJson, CodingActionScope.Global) with
+        {
+            SourcePath = crystalPath,
+        };
+        await store.SaveAsync(def, _root);
+
+        var result = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "quote-customer",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        });
+
+        Assert.True(result.Succeeded, result.Error);
+        Assert.Equal(0, result.LlmCalls);
+        Assert.Equal(CrystalMode.EvidencePreparation, result.CrystalMode);
+        Assert.NotNull(result.Evidence);
+        Assert.Single(result.Evidence!.Evidence);
+        Assert.NotNull(result.SynthesisGuidance);
+        Assert.Contains("clarify if multiple customer rows match", result.SynthesisGuidance!.Instructions);
+        Assert.Contains("clear line items", result.SynthesisGuidance.SkillContent);
+
+        // Zero-Secret rejection in x-synthesis
+        var leakySecret = "sk-proj-" + new string('W', 40);
+        var leakyJson = crystalJson.Replace("Ask the user to clarify if multiple customer rows match.", $"Use {leakySecret}");
+        Assert.False(CrystalCodec.TryParse(leakyJson, out _, out _));
+
+        // Zero-Secret rejection in sibling SKILL.md
+        await File.WriteAllTextAsync(Path.Combine(crystalsDir, "SKILL.md"), $"Secret token: {leakySecret}\n");
+        var blockedSecret = await runner.RunAsync(new CodingActionRunRequest
+        {
+            ActionId = "quote-customer",
+            Scope = CodingActionScope.Global,
+            RepositoryRoot = _root,
+            WorkingRoot = _root,
+            IsUserInitiated = true,
+        });
+        Assert.False(blockedSecret.Succeeded);
+        Assert.Equal("secret_detected", blockedSecret.FailureCode);
+
+        // Workspace confinement rejection on escaping x-synthesis.skillPath
+        var escapingJson = """
+            {
+              "specVersion": "crystal/0.1",
+              "slug": "escape-skill",
+              "name": "Escape Skill",
+              "description": "Tries to read outside workspace",
+              "mode": "evidence_preparation",
+              "steps": [
+                { "id": "list", "toolId": "fs.list_files", "sideEffect": "read_only", "arguments": { "path": "." } }
+              ],
+              "x-synthesis": {
+                "skillPath": "../../etc/passwd"
+              }
+            }
+            """;
+        var escapeDef = CodingActionCrystalBridge.FromPortableCrystal(escapingJson, CodingActionScope.Global);
+        await Assert.ThrowsAsync<ArgumentException>(() => store.SaveAsync(escapeDef, _root));
+    }
+
+    [Fact]
+    public async Task Crystal_distillation_service_handles_verified_completion_evidence_prep_csharp_and_rejects_secrets()
+    {
+        var scriptHost = new CodingActionScriptHost();
+        var turns = new[]
+        {
+            new CodingCrystalDistillationTurn("user", "Quote Jane Doe from customers.csv"),
+            new CodingCrystalDistillationTurn("assistant", "Found Jane Doe and drafted her quote."),
+        };
+        var toolCalls = new[]
+        {
+            new CodingCrystalDistillationToolCall("fs.read_file", "{\"path\":\"customers.csv\"}", "Jane Doe,Acme,$1200", true),
+        };
+
+        // 1. verified_completion distillation (never auto-saves)
+        var verifiedLlm = new StubLlmCallback(_ => Task.FromResult("""
+            {
+              "rationale": "All steps are repeatable shell commands with zero ambiguity.",
+              "deterministicSteps": ["Run dotnet test"],
+              "llmJudgmentSteps": [],
+              "crystal": {
+                "id": "run-tests",
+                "name": "Run Tests",
+                "description": "Runs the test suite",
+                "scope": "project",
+                "kind": "crystal",
+                "crystalJson": "{\"specVersion\":\"crystal/0.1\",\"slug\":\"run-tests\",\"name\":\"Run Tests\",\"description\":\"Runs the test suite\",\"mode\":\"verified_completion\",\"steps\":[{\"id\":\"test\",\"toolId\":\"shell.exec\",\"sideEffect\":\"exec\",\"arguments\":{\"fileName\":\"dotnet\",\"argumentList\":[\"test\"]}}]}"
+              }
+            }
+            """));
+        var verifiedSvc = new CodingCrystalDistillationService(scriptHost, () => verifiedLlm);
+        var verifiedRes = await verifiedSvc.DistillAsync(new CodingCrystalDistillationRequest(turns, toolCalls, RepositoryRoot: _root));
+        Assert.True(verifiedRes.Success, verifiedRes.Error);
+        Assert.NotNull(verifiedRes.Draft);
+        Assert.Equal(CodingActionKind.Crystal, verifiedRes.Draft!.Definition.Kind);
+        Assert.Equal(CrystalMode.VerifiedCompletion, verifiedRes.Draft.CrystalMode);
+        Assert.Single(verifiedRes.Draft.DeterministicStepsSummary);
+        Assert.Empty(verifiedRes.Draft.LlmJudgmentSummary);
+
+        // 2. evidence_preparation distillation with explicit LLM-judgment boundary
+        var evidenceLlm = new StubLlmCallback(_ => Task.FromResult("""
+            {
+              "rationale": "Reading customers.csv is deterministic, while disambiguating duplicate names and drafting the quote need LLM judgment.",
+              "deterministicSteps": ["Read customers.csv"],
+              "llmJudgmentSteps": ["Disambiguate duplicate customer matches", "Draft personalized quote"],
+              "crystal": {
+                "id": "quote-customer",
+                "name": "Quote Customer",
+                "description": "Gathers customer data for quoting",
+                "scope": "project",
+                "kind": "crystal",
+                "crystalJson": "{\"specVersion\":\"crystal/0.1\",\"slug\":\"quote-customer\",\"name\":\"Quote Customer\",\"description\":\"Gathers customer data for quoting\",\"mode\":\"evidence_preparation\",\"steps\":[{\"id\":\"read\",\"toolId\":\"fs.read_file\",\"sideEffect\":\"read_only\",\"arguments\":{\"path\":\"customers.csv\"}}],\"x-synthesis\":{\"instructions\":\"Disambiguate matching customers and draft quote.\"}}"
+              }
+            }
+            """));
+        var evidenceSvc = new CodingCrystalDistillationService(scriptHost, () => evidenceLlm);
+        var evidenceRes = await evidenceSvc.DistillAsync(new CodingCrystalDistillationRequest(turns, toolCalls, RepositoryRoot: _root));
+        Assert.True(evidenceRes.Success, evidenceRes.Error);
+        Assert.Equal(CrystalMode.EvidencePreparation, evidenceRes.Draft!.CrystalMode);
+        Assert.Equal(2, evidenceRes.Draft.LlmJudgmentSummary.Count);
+        Assert.Contains("Disambiguate matching customers", evidenceRes.Draft.SynthesisGuidance?.Instructions);
+
+        // 3. CSharp fallback when ctx.AskAiAsync is genuinely needed
+        var csharpLlm = new StubLlmCallback(_ => Task.FromResult("""
+            {
+              "rationale": "Requires git branch checks and a micro-LLM commit summary.",
+              "deterministicSteps": ["Check git status"],
+              "llmJudgmentSteps": ["Generate commit message"],
+              "crystal": {
+                "id": "smart-commit",
+                "name": "Smart Commit",
+                "description": "Commits with AI summary",
+                "scope": "global",
+                "kind": "csharp",
+                "script": "ctx.SetSummary(\"ok\");"
+              }
+            }
+            """));
+        var csharpSvc = new CodingCrystalDistillationService(scriptHost, () => csharpLlm);
+        var csharpRes = await csharpSvc.DistillAsync(new CodingCrystalDistillationRequest(turns, toolCalls, RepositoryRoot: _root));
+        Assert.True(csharpRes.Success, csharpRes.Error);
+        Assert.Equal(CodingActionKind.CSharp, csharpRes.Draft!.Definition.Kind);
+
+        // 4. Rejects hardcoded secrets in distilled Crystal
+        var leakySecret = "ghp_" + new string('Z', 36);
+        var secretLlm = new StubLlmCallback(_ => Task.FromResult($$"""
+            {
+              "rationale": "Test",
+              "deterministicSteps": ["Echo"],
+              "llmJudgmentSteps": [],
+              "crystal": {
+                "id": "bad-crystal",
+                "name": "Bad Crystal",
+                "description": "Leaks secret",
+                "scope": "global",
+                "kind": "csharp",
+                "script": "var tok = \"{{leakySecret}}\"; ctx.SetSummary(tok);"
+              }
+            }
+            """));
+        var secretSvc = new CodingCrystalDistillationService(scriptHost, () => secretLlm);
+        var secretRes = await secretSvc.DistillAsync(new CodingCrystalDistillationRequest(turns, toolCalls, RepositoryRoot: _root));
+        Assert.False(secretRes.Success);
+    }
+
+    [Fact]
+    public void Crystal_tools_use_crystals_namespace_and_router_matches_crystal_prompts()
+    {
+        Assert.All(CodingActionTools.AllToolIds, id => Assert.StartsWith("crystals.", id, StringComparison.Ordinal));
+        Assert.Equal("crystals.save", CodingActionTools.SaveToolId);
+        Assert.Equal("crystals.run", CodingActionTools.RunToolId);
+
+        var store = new InMemoryCodingActionStore();
+        var scriptHost = new CodingActionScriptHost();
+        var runner = new CodingActionRunner(store, scriptHost);
+        var crystalTools = CodingActionTools.Create(store, runner, scriptHost, () => _root, () => _root, () => "sess-1", () => (null, null));
+        var discovery = new SwarmCore.Agent.Catalog.CallableToolDiscovery(new SwarmCore.Agent.Catalog.InMemoryCapabilityCatalog()).Descriptor;
+        var fillerTools = Enumerable.Range(0, 20).Select(i => discovery with { ToolId = $"test.tool{i}", EngineRoles = ToolEngineRoles.None });
+
+        var candidates = crystalTools.Concat([discovery]).Concat(fillerTools).ToArray();
+        var router = new SwarmCore.Coding.Routing.CodingInitialToolRouter();
+        var profile = new SwarmCore.Agent.ToolUseEngine.AgentProfileSnapshot
+        {
+            Id = Guid.Empty,
+            Name = "test",
+            SystemPrompt = "",
+            EnabledToolIds = [],
+        };
+
+        var routed = router.Route(new SwarmCore.Agent.Runtime.AgentToolRoutingRequest
+        {
+            ConversationId = "sess-1",
+            Profile = profile,
+            UserMessage = "Turn this into a crystal and pin it to the sidebar",
+            CandidateTools = candidates,
+        });
+        Assert.Contains(routed.Tools, t => t.ToolId == CodingActionTools.SaveToolId);
+
+        var unrelated = router.Route(new SwarmCore.Agent.Runtime.AgentToolRoutingRequest
+        {
+            ConversationId = "sess-1",
+            Profile = profile,
+            UserMessage = "Explain Program.cs",
+            CandidateTools = candidates,
+        });
+        Assert.DoesNotContain(unrelated.Tools, t => t.ToolId == CodingActionTools.SaveToolId);
+    }
+
+    [Fact]
+    public async Task Authoring_chat_supports_explain_and_multi_turn_contextual_edit_with_previous_revision()
+    {
+        var store = new InMemoryCodingActionStore();
+        var scriptHost = new CodingActionScriptHost();
+        await store.SaveAsync(new CodingActionDefinition
+        {
+            Id = "greet-user",
+            Name = "Greet User",
+            Description = "Prints a greeting",
+            Scope = CodingActionScope.Global,
+            Kind = CodingActionKind.Commands,
+            Steps = [new CodingActionCommandStep("echo", ["hello"], Name: "Say hello")],
+        }, repositoryRoot: null);
+
+        var current = await store.GetAsync("greet-user", CodingActionScope.Global, null);
+        Assert.NotNull(current);
+
+        CodingActionLlmRequest? lastReq = null;
+        var turn = 0;
+        var llm = new StubLlmCallback(req =>
+        {
+            lastReq = req;
+            turn++;
+            if (turn == 1)
+            {
+                return Task.FromResult("""
+                    {"operation":"explain","summary":"Runs echo hello deterministically at 0 tokens."}
+                    """);
+            }
+            return Task.FromResult("""
+                {
+                  "operation": "save",
+                  "summary": "Added optional target parameter.",
+                  "action": {
+                    "id": "greet-user",
+                    "name": "Greet User",
+                    "description": "Prints a personalized greeting",
+                    "scope": "global",
+                    "kind": "commands",
+                    "parameters": [ { "name": "who", "description": "Person to greet", "required": false, "defaultValue": "world" } ],
+                    "steps": [ { "name": "Say hello", "executable": "echo", "arguments": ["hello {{who}}"] } ]
+                  }
+                }
+                """);
+        });
+
+        var authoring = new CodingActionAuthoringService(store, scriptHost, () => llm);
+
+        var explainResult = await authoring.AuthorAsync(new CodingActionAuthoringRequest(
+            "What does this do?",
+            TargetAction: current,
+            ConversationHistory: []));
+        Assert.True(explainResult.Success);
+        Assert.False(explainResult.ChangedCrystal);
+        Assert.Null(explainResult.PreviousRevision);
+        Assert.Contains("Selected Crystal (target of this edit chat):", lastReq!.Prompt);
+        Assert.Contains("Say hello", lastReq.Prompt);
+        Assert.Equal(1, (await store.GetAsync("greet-user", CodingActionScope.Global, null))!.Definition.Revision);
+
+        var editResult = await authoring.AuthorAsync(new CodingActionAuthoringRequest(
+            "Add a who parameter defaulting to world",
+            TargetAction: current,
+            ConversationHistory:
+            [
+                new CodingCrystalEditChatTurn("user", "What does this do?"),
+                new CodingCrystalEditChatTurn("assistant", explainResult.Message),
+            ]));
+        Assert.True(editResult.Success);
+        Assert.True(editResult.ChangedCrystal);
+        Assert.Equal(1, editResult.PreviousRevision);
+        Assert.Equal(2, editResult.Action!.Definition.Revision);
+        Assert.Contains("Recent conversation in this Crystal edit chat:", lastReq.Prompt);
+        Assert.Contains("Runs echo hello deterministically at 0 tokens.", lastReq.Prompt);
+    }
+
+    [Fact]
+    public async Task BuildSharePackage_produces_zero_secret_portable_bundle_and_marks_csharp_limitation()
+    {
+        var bundleDir = Directory.CreateDirectory(Path.Combine(_root, ".crystals", "team-check")).FullName;
+        var crystalPath = Path.Combine(bundleDir, "team-check.crystal.json");
+        await File.WriteAllTextAsync(Path.Combine(bundleDir, "SKILL.md"), "# Team Check\nReport anomalies concisely.");
+        var docJson = """
+            {
+              "specVersion": "crystal/0.1",
+              "slug": "team-check",
+              "name": "Team Check",
+              "description": "Reads status file",
+              "mode": "evidence_preparation",
+              "steps": [
+                { "id": "list", "toolId": "fs.list_files", "sideEffect": "read_only", "arguments": { "path": "." } }
+              ],
+              "x-synthesis": { "instructions": "Highlight unexpected files." }
+            }
+            """;
+        var portableDef = CodingActionCrystalBridge.FromPortableCrystal(docJson, CodingActionScope.Project) with
+        {
+            SourcePath = crystalPath,
+        };
+
+        var pkg = CodingActionCrystalBridge.BuildSharePackage(portableDef, _root);
+        Assert.True(pkg.IsPortableCrystal01);
+        Assert.True(pkg.ZeroSecretVerified);
+        Assert.Null(pkg.LimitationNote);
+        Assert.Equal("team-check.crystal.json", pkg.FileName);
+        Assert.Equal("SKILL.md", pkg.SkillFileName);
+        Assert.Contains("Report anomalies concisely.", pkg.SkillContent);
+        Assert.Contains("Import .crystal.json", pkg.MarkdownSnippet);
+
+        var csharpDef = new CodingActionDefinition
+        {
+            Id = "custom-cs",
+            Name = "Custom C#",
+            Description = "Uses local script",
+            Scope = CodingActionScope.Global,
+            Kind = CodingActionKind.CSharp,
+            Script = "ctx.Log(\"hi\"); return ActionResult.Ok(\"done\");",
+        };
+        var csharpPkg = CodingActionCrystalBridge.BuildSharePackage(csharpDef, _root);
+        Assert.False(csharpPkg.IsPortableCrystal01);
+        Assert.True(csharpPkg.ZeroSecretVerified);
+        Assert.NotNull(csharpPkg.LimitationNote);
+        Assert.Contains("Custom C#", csharpPkg.MarkdownSnippet);
+
+        var secretDef = csharpDef with { Script = "var k = \"sk-proj-" + new string('Z', 36) + "\";" };
+        Assert.Throws<InvalidOperationException>(() => CodingActionCrystalBridge.BuildSharePackage(secretDef, _root));
     }
 
     private static async Task<TResult> InvokeAsync<TResult>(ToolDescriptor descriptor, object input)

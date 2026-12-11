@@ -68,6 +68,11 @@ public partial class LlmRouter : ILlmRouter
     private readonly ILocalLlmRuntimeManager? _localRuntimeManager;
     private readonly ILlmRouteLoadTracker? _routeLoadTracker;
     private readonly ILlmRouteContextWindowObservations? _contextWindows;
+    private readonly ILaneRouteSelector? _laneRouteSelector;
+    private readonly IModelCatalogProvider? _modelCatalogProvider;
+    private readonly ILlmLanePreferenceStore? _lanePreferenceStore;
+    private readonly ILaneInventorySnapshotBuilder? _laneInventoryBuilder;
+    private readonly ILaneFrontierGateQuery? _laneFrontierGate;
     private readonly ILlmDebugLogger _debugLogger;
     // Dynamic-routing inputs. All optional so existing tests with hand-built routers
     // continue to compile; the production DI registration wires concrete defaults.
@@ -97,6 +102,23 @@ public partial class LlmRouter : ILlmRouter
     /// The persistence boundary still serializes concurrent first writes.
     /// </summary>
     private readonly ConcurrentDictionary<string, byte> _materializedFunctionTypes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SessionWarmRouteCache _warmRoutes = new();
+
+    private ModelScoutWarmRoute? ResolveWarmRoute(string functionType, LlmRouterOptions? options)
+    {
+        if (options?.WarmRoute is { } explicitWarm)
+        {
+            return explicitWarm;
+        }
+
+        if (ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var sessionKey)
+            && _warmRoutes.TryGetWarmRoute(functionType, sessionKey, out var cachedWarm))
+        {
+            return cachedWarm;
+        }
+
+        return null;
+    }
 
     /// <summary>
     /// Ensure a <c>FunctionPreferences</c> row exists for
@@ -618,7 +640,7 @@ public partial class LlmRouter : ILlmRouter
                 IsFallback: true,
                 FallbackReason: "self_healed_primary"));
 
-            var executionSettings = BuildExecutionSettings(options, healedSelection);
+            var executionSettings = BuildExecutionSettings(options, healedSelection, nonStreamingText: true);
             using var localSlot = await AcquireLocalSlotAsync(
                 healedSelection.Provider,
                 healedSelection.Model,
@@ -1006,10 +1028,20 @@ public partial class LlmRouter : ILlmRouter
         LlmProviderDiscoveryCoordinator? providerDiscovery = null,
         LlmModelValidationCoordinator? modelValidationCoordinator = null,
         ILlmRouteLoadTracker? routeLoadTracker = null,
-        ILlmRouteContextWindowObservations? contextWindows = null)
+        ILlmRouteContextWindowObservations? contextWindows = null,
+        ILaneRouteSelector? laneRouteSelector = null,
+        IModelCatalogProvider? modelCatalogProvider = null,
+        ILlmLanePreferenceStore? lanePreferenceStore = null,
+        ILaneInventorySnapshotBuilder? laneInventoryBuilder = null,
+        ILaneFrontierGateQuery? laneFrontierGate = null)
     {
         _routeLoadTracker = routeLoadTracker;
         _contextWindows = contextWindows;
+        _laneRouteSelector = laneRouteSelector;
+        _modelCatalogProvider = modelCatalogProvider;
+        _lanePreferenceStore = lanePreferenceStore;
+        _laneInventoryBuilder = laneInventoryBuilder;
+        _laneFrontierGate = laneFrontierGate;
         _settingsProvider = settingsProvider;
         _usageTracker = usageTracker;
         _providerRegistry = providerRegistry;
@@ -1189,7 +1221,25 @@ public partial class LlmRouter : ILlmRouter
                 throw new InvalidOperationException($"Provider {selectedModel.Provider} not registered in provider registry");
             }
 
-            var executionSettings = BuildExecutionSettings(options, selectedModel);
+            var executionSettings = BuildExecutionSettings(options, selectedModel, nonStreamingText: true);
+
+            var (primaryAdmitted, recoveryLease) = TryAcquireCooldownRecoveryLease(selectedModel, options);
+            using var recoveryLeaseGuard = recoveryLease;
+            if (!primaryAdmitted)
+            {
+                if (CanAttemptRuntimeFallback(selectedModel, options))
+                {
+                    _logger.LogInformation(
+                        "Skipping {Provider}/{Model} for {FunctionType}: cooldown active or half-open recovery trial in flight; trying fallback.",
+                        selectedModel.Provider, selectedModel.Model, functionType);
+                    return await HandleFallbackAsync(
+                        functionType, cleanedPrompt, selectedModel, stopwatch, options, "rate_limit", requestId,
+                        LlmFailureCategory.RateLimit);
+                }
+
+                throw new LlmRouteTemporarilyUnavailableException(
+                    $"Route {selectedModel.Provider}/{selectedModel.Model} is in cooldown or another caller holds its half-open recovery trial.");
+            }
 
             // Do not promote to fallback merely because a fixed wall-clock budget expired.
             // Route selection should be smart before the call; fallback is for concrete
@@ -1199,7 +1249,6 @@ public partial class LlmRouter : ILlmRouter
                 selectedModel.Model,
                 selectedModel.Context,
                 executionSettings);
-            using var recoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
             try
             {
                 await AppendExecutionStartedAuditAsync(
@@ -1658,13 +1707,30 @@ public partial class LlmRouter : ILlmRouter
             }
 
             var executionSettings = BuildExecutionSettings(options, selectedModel);
+            var (primaryAdmitted, recoveryLease) = TryAcquireCooldownRecoveryLease(selectedModel, options);
+            using var recoveryLeaseGuard = recoveryLease;
+            if (!primaryAdmitted)
+            {
+                if (CanAttemptRuntimeFallback(selectedModel, options))
+                {
+                    _logger.LogInformation(
+                        "Skipping vision {Provider}/{Model} for {FunctionType}: cooldown active or half-open recovery trial in flight; trying fallback.",
+                        selectedModel.Provider, selectedModel.Model, functionType);
+                    return await HandleVisionFallbackAsync(
+                        functionType, prompt, imageBase64, selectedModel, stopwatch, options, "rate_limit", requestId,
+                        LlmFailureCategory.RateLimit);
+                }
+
+                throw new LlmRouteTemporarilyUnavailableException(
+                    $"Route {selectedModel.Provider}/{selectedModel.Model} is in cooldown or another caller holds its half-open recovery trial.");
+            }
+
             IDisposable? localSlot = await AcquireLocalSlotAsync(
                 selectedModel.Provider,
                 selectedModel.Model,
                 selectedModel.Context,
                 executionSettings,
                 LocalLlmWorkloadKind.Vision);
-            using var recoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
             try
             {
                 await AppendExecutionStartedAuditAsync(
@@ -2054,7 +2120,7 @@ public partial class LlmRouter : ILlmRouter
             return null;
         }
 
-        var executionSettings = BuildExecutionSettings(options, selectedModel);
+        var executionSettings = BuildExecutionSettings(options, selectedModel, nonStreamingText: true);
         if (isJsonContractRetry || isEmptyResponseRetry || options?.ForceJson == true)
         {
             executionSettings["temperature"] = 0;
@@ -3148,6 +3214,8 @@ public partial class LlmRouter : ILlmRouter
             ModelScoutProgress = source?.ModelScoutProgress,
             UserId = source?.UserId,
             SessionId = source?.SessionId,
+            PromptCacheKey = source?.PromptCacheKey,
+            WarmRoute = source?.WarmRoute,
             TurnId = source?.TurnId,
             RoutingUserText = source?.RoutingUserText,
             RoutingAvailableToolIds = source?.RoutingAvailableToolIds.ToArray() ?? [],

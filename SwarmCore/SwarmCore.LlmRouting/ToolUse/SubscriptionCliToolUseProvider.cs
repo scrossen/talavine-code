@@ -68,9 +68,11 @@ public abstract class SubscriptionCliToolUseProviderBase : IToolUseProvider
 
         CaptureRawExchange(prompt, response.Content);
 
+        IReadOnlyList<ChatToolDefinition> activeTools = request.DisableToolCalls ? [] : request.Tools;
+
         try
         {
-            return WithMeasuredUsage(WithReasoningEffort(ParseResponse(response.Content, model, request.Tools), model, executionSettings), response);
+            return WithMeasuredUsage(WithReasoningEffort(ParseResponse(response.Content, model, activeTools), model, executionSettings), response);
         }
         catch (InvalidOperationException firstFailure) when (IsRecoverableReply(firstFailure))
         {
@@ -100,7 +102,7 @@ public abstract class SubscriptionCliToolUseProviderBase : IToolUseProvider
             }
 
             CaptureRawExchange(corrective, retry.Content, wasCorrective: true);
-            return WithMeasuredUsage(WithReasoningEffort(ParseResponse(retry.Content, model, request.Tools), model, executionSettings), response, retry);
+            return WithMeasuredUsage(WithReasoningEffort(ParseResponse(retry.Content, model, activeTools), model, executionSettings), response, retry);
         }
     }
 
@@ -208,12 +210,15 @@ public abstract class SubscriptionCliToolUseProviderBase : IToolUseProvider
 
     private string BuildPrompt(ChatToolUseRequest request)
     {
+        var toolsArray = request.DisableToolCalls
+            ? new JsonArray()
+            : new JsonArray(request.Tools.Select(ConvertTool).ToArray<JsonNode?>());
         var payload = new JsonObject
         {
             ["systemPrompt"] = request.SystemPrompt,
             ["messages"] = new JsonArray(request.Messages.Select(ConvertMessage).ToArray<JsonNode?>()),
-            ["tools"] = new JsonArray(request.Tools.Select(ConvertTool).ToArray<JsonNode?>()),
-            ["requireToolCall"] = request.RequireToolCall
+            ["tools"] = toolsArray,
+            ["requireToolCall"] = !request.DisableToolCalls && request.RequireToolCall
         };
 
         // The turn payload comes first and the protocol rules last: a model that
@@ -690,6 +695,14 @@ public sealed class GeminiCliToolUseProvider : SubscriptionCliToolUseProviderBas
         var executable = _geminiProvider.TryGetActiveExecutablePath();
         return Task.FromResult<int?>(AntigravityCliProtocol.IsAntigravityExecutable(executable)
             ? AntigravityCliProtocol.MaxSinglePromptContextWindowTokens
+            : null);
+    }
+
+    public Task<int?> GetMaxInputBytesAsync(string model, CancellationToken ct = default)
+    {
+        var executable = _geminiProvider.TryGetActiveExecutablePath();
+        return Task.FromResult<int?>(AntigravityCliProtocol.IsAntigravityExecutable(executable)
+            ? AntigravityCliProtocol.MaxSinglePromptBytes
             : null);
     }
 }

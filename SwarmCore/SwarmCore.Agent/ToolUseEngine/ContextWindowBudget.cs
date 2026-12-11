@@ -26,6 +26,26 @@ internal readonly record struct ContextWindowBudget(int WindowTokens, double Tri
             windowTokens - Math.Min(generation, reserveCap) - (int)Math.Ceiling(windowTokens * EstimateHeadroomFraction));
     }
 
+    /// <summary>
+    /// Builds a budget when a runtime imposes an input-only wire byte ceiling
+    /// (for example a CLI stdin prompt limit), where generated output and
+    /// reasoning tokens do not consume input bytes.
+    /// </summary>
+    public static ContextWindowBudget ForInputByteLimit(
+        int maxInputBytes,
+        WorkingContextCompactionOptions options,
+        int? reportedWindowTokens = null)
+    {
+        var hardLimitTokens = Math.Max(1, (int)Math.Floor((maxInputBytes * (1.0 - EstimateHeadroomFraction)) / 3.0));
+        var triggerTokens = Math.Min(
+            hardLimitTokens,
+            (maxInputBytes * Math.Clamp(options.TriggerFraction, 0.1, 0.99)) / 3.0);
+        var windowTokens = reportedWindowTokens is > 0
+            ? reportedWindowTokens.Value
+            : Math.Max(hardLimitTokens, maxInputBytes / 3);
+        return new(windowTokens, triggerTokens, hardLimitTokens);
+    }
+
     public static int EstimateTokens(int characters) => (int)Math.Ceiling(characters / 3d);
 
     public bool UnderPressure(int requestCharacters)

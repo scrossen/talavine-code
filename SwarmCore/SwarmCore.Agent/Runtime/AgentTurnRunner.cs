@@ -154,7 +154,15 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         // Acquire before even reading the profile/transcript or appending a
         // presentation row. Separate scoped runners (UI, background recovery,
         // another window) must observe the prior turn's committed history.
-        await using var execution = await _executions.AcquireAsync(request.ConversationId, ct);
+        IAsyncDisposable? acquiredExecution;
+        if (!_executions.TryAcquire(request.ConversationId, out acquiredExecution))
+        {
+            yield return new Thinking(
+                $"pending:{Guid.NewGuid():N}",
+                "Waiting for another task on this conversation to finish…");
+            acquiredExecution = await _executions.AcquireAsync(request.ConversationId, ct);
+        }
+        await using var execution = acquiredExecution!;
         ct.ThrowIfCancellationRequested();
         if (request.CheckTurnAdmissionAsync is { } check && await check(ct).ConfigureAwait(false) is { } hold)
         {
@@ -349,6 +357,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             UnattendedAgentTurn: request.UnattendedAgentTurn)
         {
             ToolsWithheldByUser = UserToolUseRestriction.WithholdsAllTools(request),
+            LocalInferenceOnly = request.LocalInferenceRoute is not null,
             AuthenticatedOriginalUserMessage = request.MissionObjectiveId is not null ? request.MissionOriginalUserIntent : request.AuthenticatedOriginalUserMessage,
             RepairAuthority = request.RepairAuthority,
             GoalMessageGoalId = request.GoalId,
@@ -537,6 +546,9 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
                 ? SwarmCore.Abstractions.LlmRouting.LlmInteractivity.Background
                 : SwarmCore.Abstractions.LlmRouting.LlmInteractivity.UserWaiting),
             RoutingDemand = request.RoutingDemand,
+            ActiveObjectRef = request.ActiveObjectRef,
+            ObjectViewProvider = request.ObjectViewProvider,
+            ObjectRuleEvaluator = request.ObjectRuleEvaluator,
         };
 
         var interventionMarker = _interventionMonitor?.CaptureMarker() ?? 0;
@@ -1745,6 +1757,7 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
             UnattendedAgentTurn = request.UnattendedAgentTurn,
             MissionObjectiveId = request.MissionObjectiveId,
             EstimatedUsedContextTokens = estimatedUsedTokens,
+            PriorTurnTopicHints = BuildPriorTurnTopicHints(transcript),
         };
 
         var block = await _injectors.BuildCombinedAsync(injectorNames, ctxRequest, ct);
@@ -1752,6 +1765,64 @@ public sealed class AgentTurnRunner : IAgentTurnRunner
         if (string.IsNullOrWhiteSpace(block)) return basePrompt;
 
         return string.IsNullOrWhiteSpace(basePrompt) ? block : basePrompt + "\n\n" + block;
+    }
+
+    internal static string? BuildPriorTurnTopicHints(IReadOnlyList<ChatMessage> transcript)
+    {
+        if (transcript is null || transcript.Count == 0)
+        {
+            return null;
+        }
+
+        string? lastPriorUserText = null;
+        for (var i = transcript.Count - 1; i >= 0; i--)
+        {
+            if (transcript[i].Role != ChatRole.User) continue;
+            var raw = string.Join(" ", transcript[i].Parts.OfType<TextPart>().Select(static p => p.Text)).Trim();
+            if (raw.Length == 0
+                || raw.StartsWith("[", StringComparison.Ordinal)
+                || raw.StartsWith("<context-pack", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            lastPriorUserText = raw.Length <= 240 ? raw : raw[..240];
+            break;
+        }
+
+        var searchQueries = new List<string>();
+        var seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = transcript.Count - 1; i >= 0 && searchQueries.Count < 4; i--)
+        {
+            foreach (var part in transcript[i].Parts)
+            {
+                if (part is not ToolUsePart use || use.Input is null) continue;
+                foreach (var key in (ReadOnlySpan<string>)["query", "topic"])
+                {
+                    if (use.Input[key] is System.Text.Json.Nodes.JsonValue val
+                        && val.TryGetValue<string>(out var q)
+                        && !string.IsNullOrWhiteSpace(q))
+                    {
+                        var cleaned = q.Trim();
+                        if (cleaned.Length >= 2 && seenQueries.Add(cleaned))
+                        {
+                            searchQueries.Add(cleaned);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (lastPriorUserText is null && searchQueries.Count == 0)
+        {
+            return null;
+        }
+
+        var parts = new List<string>(2);
+        if (lastPriorUserText is not null) parts.Add(lastPriorUserText);
+        if (searchQueries.Count > 0) parts.Add(string.Join(" ", searchQueries));
+        var combined = string.Join(" ", parts);
+        return combined.Length <= 400 ? combined : combined[..400];
     }
 
     /// <summary>

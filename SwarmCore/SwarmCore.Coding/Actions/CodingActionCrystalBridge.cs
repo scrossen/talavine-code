@@ -1,21 +1,26 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.Security;
 using SwarmCore.Agent.Procedures;
+using SwarmCore.Coding.Crystals;
 using SwarmCore.Coding.Procedures;
 
 namespace SwarmCore.Coding.Actions;
 
 /// <summary>
-/// Bidirectional bridge between Talavine Code Actions and portable Agent Crystals (<c>crystal/0.1</c>).
+/// Bidirectional bridge between Talavine Code Crystals and portable Agent Crystals (<c>crystal/0.1</c>).
 /// Enforces Zero-Secret validation, lossless <c>Commands -&gt; crystal/0.1</c> compilation,
-/// strict <c>crystal/0.1 -&gt; CodingActionDefinition</c> import, and promotion of verified learned procedures.
+/// strict <c>crystal/0.1 -&gt; CodingActionDefinition</c> import, synthesis guidance extraction
+/// (<c>x-synthesis</c> + sibling <c>SKILL.md</c>), and promotion of verified learned procedures.
 /// </summary>
 public static partial class CodingActionCrystalBridge
 {
-    public const string ActionExtensionKey = "x-talavine-action";
+    public const string ActionExtensionKey = "x-talavine-crystal";
+    public const string SynthesisExtensionKey = "x-synthesis";
+    private const int MaxSynthesisSkillBytes = 64 * 1024;
 
     private static readonly HashSet<string> HostBoundPlaceholders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -49,23 +54,27 @@ public static partial class CodingActionCrystalBridge
         ArgumentNullException.ThrowIfNull(def);
 
         if (ContainsLiteralSecret(def.Name))
-            return (false, "Action name appears to contain a hardcoded secret. Remove credentials before saving.");
+            return (false, "Crystal name appears to contain a hardcoded secret. Remove credentials before saving.");
         if (ContainsLiteralSecret(def.Description))
-            return (false, "Action description appears to contain a hardcoded secret. Remove credentials before saving.");
+            return (false, "Crystal description appears to contain a hardcoded secret. Remove credentials before saving.");
         if (ContainsLiteralSecret(def.Icon))
-            return (false, "Action icon appears to contain a hardcoded secret.");
+            return (false, "Crystal icon appears to contain a hardcoded secret.");
 
         if (def.Kind == CodingActionKind.Crystal)
         {
             if (string.IsNullOrWhiteSpace(def.CrystalJson))
-                return (false, "Crystal action requires a valid crystal/0.1 JSON document.");
-            if (!CrystalCodec.TryParse(def.CrystalJson, out _, out var validation))
+                return (false, "Crystal requires a valid crystal/0.1 JSON document.");
+            if (!CrystalCodec.TryParse(def.CrystalJson, out var parsedDoc, out var validation) || parsedDoc is null)
                 return (false, $"Invalid crystal/0.1 document ({validation.FirstFailureCode ?? "schema_invalid"}): {string.Join("; ", validation.Errors)}");
+            if (!TryExtractSynthesisGuidance(parsedDoc, def.SourcePath, workingRoot: null, protectedPaths: null, out _, out _, out var synthErr))
+                return (false, synthErr ?? "Crystal synthesis guidance failed validation.");
         }
         else if (!string.IsNullOrWhiteSpace(def.CrystalJson))
         {
-            if (!CrystalCodec.TryParse(def.CrystalJson, out _, out var validation))
+            if (!CrystalCodec.TryParse(def.CrystalJson, out var parsedDoc, out var validation) || parsedDoc is null)
                 return (false, $"Invalid crystal/0.1 document ({validation.FirstFailureCode ?? "schema_invalid"}): {string.Join("; ", validation.Errors)}");
+            if (!TryExtractSynthesisGuidance(parsedDoc, def.SourcePath, workingRoot: null, protectedPaths: null, out _, out _, out var synthErr))
+                return (false, synthErr ?? "Crystal synthesis guidance failed validation.");
         }
 
         if (def.Steps is { Count: > 0 })
@@ -198,7 +207,16 @@ public static partial class CodingActionCrystalBridge
             }
 
             var mergedExtensions = MergeActionExtension(parsed.Extensions, def);
-            var refreshed = parsed with { Extensions = mergedExtensions };
+            var targetSlug = !string.IsNullOrWhiteSpace(def.Id) ? NormalizeCrystalSlug(def.Id) : parsed.Slug;
+            var targetName = !string.IsNullOrWhiteSpace(def.Name) ? SanitizeText(def.Name, 80, parsed.Name) : parsed.Name;
+            var targetDesc = !string.IsNullOrWhiteSpace(def.Description) ? SanitizeText(def.Description, 240, parsed.Description) : parsed.Description;
+            var refreshed = parsed with
+            {
+                Slug = targetSlug,
+                Name = targetName,
+                Description = targetDesc,
+                Extensions = mergedExtensions,
+            };
             var validation = CrystalCodec.Validate(refreshed);
             if (!validation.IsValid)
             {
@@ -264,7 +282,7 @@ public static partial class CodingActionCrystalBridge
                 new CodingActionPlacement(CodingActionPlacementSurface.Sidebar, CodingActionCondition.Always, Order: 1),
             ];
 
-        var timeout = extTimeout ?? Math.Clamp(doc.Steps.Sum(s => s.TimeoutSeconds), 30, 3600);
+        var timeout = extTimeout ?? 0;
         var canonical = CrystalCodec.Serialize(doc, indented: true);
 
         definition = new CodingActionDefinition
@@ -278,7 +296,7 @@ public static partial class CodingActionCrystalBridge
             Parameters = parameters,
             Placements = placements,
             AgentCallable = extAgentCallable ?? placements.Any(p => p.Surface == CodingActionPlacementSurface.Agent),
-            TimeoutSeconds = Math.Clamp(timeout, 5, 3600),
+            TimeoutSeconds = timeout,
             Icon = extIcon ?? "◆",
         };
         return true;
@@ -379,7 +397,7 @@ public static partial class CodingActionCrystalBridge
         var slug = NormalizeCrystalSlug(def.Id);
         var name = SanitizeText(def.Name, 80, fallback: slug);
         var description = SanitizeText(
-            string.IsNullOrWhiteSpace(def.Description) ? $"Exported from Talavine Code Action '{name}'." : def.Description,
+            string.IsNullOrWhiteSpace(def.Description) ? $"Exported from Talavine Code Crystal '{name}'." : def.Description,
             240,
             fallback: name);
 
@@ -505,7 +523,10 @@ public static partial class CodingActionCrystalBridge
                 return false;
             }
 
-            var stepTimeout = Math.Clamp(step.TimeoutSeconds ?? def.TimeoutSeconds, 5, 600);
+            var legacyTimeout = step.TimeoutSeconds ?? def.TimeoutSeconds;
+            var stepTimeout = legacyTimeout > 0
+                ? Math.Clamp(legacyTimeout, 5, 600)
+                : CrystalStep.DefaultTimeoutSeconds;
             crystalSteps.Add(new CrystalStep
             {
                 Id = stepId,
@@ -799,8 +820,9 @@ public static partial class CodingActionCrystalBridge
             ["scope"] = def.Scope.ToString().ToLowerInvariant(),
             ["placements"] = placementsArr,
             ["agentCallable"] = def.AgentCallable,
-            ["timeoutSeconds"] = Math.Clamp(def.TimeoutSeconds, 5, 3600),
         };
+        if (def.TimeoutSeconds > 0)
+            actionMeta["timeoutSeconds"] = Math.Clamp(def.TimeoutSeconds, 5, 3600);
         if (!string.IsNullOrWhiteSpace(def.Icon))
             actionMeta["icon"] = def.Icon;
 
@@ -963,9 +985,386 @@ public static partial class CodingActionCrystalBridge
         }
         var slug = sb.ToString().Trim('-');
         if (slug.Length > 48) slug = slug[..48].TrimEnd('-');
-        if (slug.Length < 2) slug = slug.Length == 1 ? $"a-{slug}" : "action";
+        if (slug.Length < 2) slug = slug.Length == 1 ? $"c-{slug}" : "crystal";
         return slug;
     }
+
+    /// <summary>
+    /// Extracts optional LLM synthesis guidance from <c>x-synthesis</c> and/or a sibling <c>SKILL.md</c>
+    /// (for bundle directories <c>.crystals/&lt;slug&gt;/&lt;slug&gt;.crystal.json</c>).
+    /// Enforces workspace confinement, reparse-point checks, bounded size, and Zero-Secret validation.
+    /// </summary>
+    public static bool TryExtractSynthesisGuidance(
+        CrystalDocument doc,
+        string? sourcePath,
+        string? workingRoot,
+        IReadOnlyList<string>? protectedPaths,
+        out CrystalSynthesisGuidance? guidance,
+        out string? skillSha256,
+        out string? error)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        guidance = null;
+        skillSha256 = null;
+        error = null;
+
+        string? instructions = null;
+        string? skillPath = null;
+        if (doc.Extensions is not null && doc.Extensions.TryGetValue(SynthesisExtensionKey, out var synthNode) && synthNode is not null)
+        {
+            if (CrystalJsonNodes.TryGetString(synthNode, out var rawStr))
+            {
+                instructions = rawStr.Trim();
+            }
+            else if (synthNode is JsonObject synthObj)
+            {
+                if (synthObj.TryGetPropertyValue("instructions", out var instNode) && instNode is not null)
+                {
+                    if (!CrystalJsonNodes.TryGetString(instNode, out var instStr))
+                    {
+                        error = "x-synthesis.instructions must be a string.";
+                        return false;
+                    }
+                    instructions = instStr.Trim();
+                }
+
+                if (synthObj.TryGetPropertyValue("skillPath", out var pathNode) && pathNode is not null)
+                {
+                    if (!CrystalJsonNodes.TryGetString(pathNode, out var pathStr) || string.IsNullOrWhiteSpace(pathStr))
+                    {
+                        error = "x-synthesis.skillPath must be a non-empty workspace-relative path string.";
+                        return false;
+                    }
+                    skillPath = pathStr.Trim().Replace('\\', '/');
+                    string? relErr = null;
+                    var normalizedForValidation = skillPath.StartsWith("./", StringComparison.Ordinal)
+                        ? skillPath[2..]
+                        : skillPath;
+                    if (Path.IsPathRooted(skillPath)
+                        || !CrystalCodec.IsValidPosixWorkspaceRelativePath(normalizedForValidation, 260, out relErr))
+                    {
+                        error = $"x-synthesis.skillPath '{skillPath}' must be a valid workspace-relative path: {relErr ?? "rooted path not allowed"}";
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                error = "x-synthesis must be a JSON object or string.";
+                return false;
+            }
+        }
+
+        if (ContainsSynthesisSecret(instructions))
+        {
+            error = "Crystal x-synthesis.instructions contains a hardcoded secret or credential.";
+            return false;
+        }
+        if (ContainsSynthesisSecret(skillPath))
+        {
+            error = "Crystal x-synthesis.skillPath contains a hardcoded secret or credential.";
+            return false;
+        }
+
+        var skillParts = new List<string>();
+        var sourceLabels = new List<string>();
+        string? siblingSkillContent = null;
+        string? linkedSkillContent = null;
+
+        // Check sibling SKILL.md only when sourcePath is a bundle folder: .../<slug>/<slug>.crystal.json
+        if (!string.IsNullOrWhiteSpace(sourcePath))
+        {
+            var parentDir = Path.GetDirectoryName(sourcePath);
+            if (!string.IsNullOrWhiteSpace(parentDir))
+            {
+                var fileName = Path.GetFileName(sourcePath);
+                var dirName = Path.GetFileName(parentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (fileName.EndsWith(".crystal.json", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(fileName[..^".crystal.json".Length], dirName, StringComparison.OrdinalIgnoreCase))
+                {
+                    var siblingSkillPath = Path.Combine(parentDir, "SKILL.md");
+                    if (File.Exists(siblingSkillPath))
+                    {
+                        if (CodingCrystalPathSecurity.IsExistingReparsePoint(parentDir)
+                            || CodingCrystalPathSecurity.IsExistingReparsePoint(siblingSkillPath))
+                        {
+                            error = $"Reparse point / symlink is not allowed for synthesis skill at '{siblingSkillPath}'.";
+                            return false;
+                        }
+                        var info = new FileInfo(siblingSkillPath);
+                        if (info.Length > MaxSynthesisSkillBytes)
+                        {
+                            error = $"Sibling SKILL.md exceeds maximum allowed size ({MaxSynthesisSkillBytes} bytes).";
+                            return false;
+                        }
+                        siblingSkillContent = File.ReadAllText(siblingSkillPath, Encoding.UTF8);
+                        if (ContainsSynthesisSecret(siblingSkillContent))
+                        {
+                            error = $"Sibling SKILL.md at '{siblingSkillPath}' contains a hardcoded secret or credential.";
+                            return false;
+                        }
+                        if (!string.IsNullOrWhiteSpace(siblingSkillContent))
+                        {
+                            skillParts.Add(siblingSkillContent.Trim());
+                            sourceLabels.Add("SKILL.md");
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(skillPath) && !string.IsNullOrWhiteSpace(workingRoot) && Directory.Exists(workingRoot))
+        {
+            if (!MarkdownCrystalSecurity.TryResolveConfinedPath(
+                    workingRoot, skillPath, protectedPaths, out var physicalSkillPath, out _, out var pathErr))
+            {
+                error = $"x-synthesis.skillPath '{skillPath}' is blocked: {pathErr}";
+                return false;
+            }
+            if (!File.Exists(physicalSkillPath))
+            {
+                error = $"x-synthesis.skillPath '{skillPath}' was not found in workspace.";
+                return false;
+            }
+            if (CodingCrystalPathSecurity.IsExistingReparsePoint(physicalSkillPath))
+            {
+                error = $"x-synthesis.skillPath '{skillPath}' cannot be a reparse point or symlink.";
+                return false;
+            }
+            var info = new FileInfo(physicalSkillPath);
+            if (info.Length > MaxSynthesisSkillBytes)
+            {
+                error = $"x-synthesis.skillPath '{skillPath}' exceeds maximum allowed size ({MaxSynthesisSkillBytes} bytes).";
+                return false;
+            }
+            linkedSkillContent = File.ReadAllText(physicalSkillPath, Encoding.UTF8);
+            if (ContainsSynthesisSecret(linkedSkillContent))
+            {
+                error = $"Synthesis skill file '{skillPath}' contains a hardcoded secret or credential.";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(linkedSkillContent))
+            {
+                skillParts.Add(linkedSkillContent.Trim());
+                sourceLabels.Add(skillPath);
+            }
+        }
+
+        var combinedSkill = skillParts.Count > 0 ? string.Join("\n\n", skillParts) : null;
+        if (siblingSkillContent is not null || linkedSkillContent is not null)
+        {
+            var hashPayload = $"{siblingSkillContent ?? string.Empty}\0{linkedSkillContent ?? string.Empty}";
+            skillSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(hashPayload))).ToLowerInvariant();
+        }
+
+        if (string.IsNullOrWhiteSpace(instructions) && string.IsNullOrWhiteSpace(combinedSkill) && string.IsNullOrWhiteSpace(skillPath))
+            return true;
+
+        var label = sourceLabels.Count > 0
+            ? string.Join(" + ", sourceLabels.Prepend(string.IsNullOrWhiteSpace(instructions) ? null : "x-synthesis").Where(s => s is not null))
+            : "x-synthesis";
+
+        guidance = new CrystalSynthesisGuidance(
+            Instructions: string.IsNullOrWhiteSpace(instructions) ? null : instructions,
+            SkillPath: skillPath,
+            SkillContent: combinedSkill,
+            SourceLabel: label);
+        return true;
+    }
+
+    /// <summary>Builds a scrubbed approval preview listing declared side effects, <c>env_present</c> vars, and synthesis guidance.</summary>
+    public static CrystalApprovalSummary BuildApprovalSummary(
+        CodingActionDefinition def,
+        string? workingRoot = null,
+        IReadOnlyList<string>? protectedPaths = null)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+
+        if (def.Kind != CodingActionKind.Crystal || string.IsNullOrWhiteSpace(def.CrystalJson)
+            || !CrystalCodec.TryParse(def.CrystalJson, out var doc, out _) || doc is null)
+        {
+            var fallbackEffects = def.Kind == CodingActionKind.BuiltIn ? Array.Empty<string>() : ["exec"];
+            return new CrystalApprovalSummary(fallbackEffects, []);
+        }
+
+        var sideEffects = doc.Steps
+            .Select(s => CrystalWireNames.ToWire(s.SideEffect))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        var envVars = (doc.Preconditions ?? [])
+            .Where(p => p.Kind == CrystalPreconditionKind.EnvPresent && !string.IsNullOrWhiteSpace(p.Name))
+            .Select(p => p.Name!)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        string? preview = null;
+        string? skillPath = null;
+        if (!TryExtractSynthesisGuidance(doc, def.SourcePath, workingRoot, protectedPaths, out var guidance, out _, out var synthErr))
+        {
+            preview = $"[Synthesis guidance blocked: {CredentialPatterns.Scrub(synthErr ?? "invalid", "[redacted]")}]";
+        }
+        else if (guidance is not null)
+        {
+            skillPath = guidance.SkillPath;
+            var chunks = new List<string>();
+            if (!string.IsNullOrWhiteSpace(guidance.Instructions))
+                chunks.Add(guidance.Instructions);
+            if (!string.IsNullOrWhiteSpace(guidance.SkillContent))
+                chunks.Add(guidance.SkillContent);
+            if (chunks.Count > 0)
+            {
+                var joined = CredentialPatterns.Scrub(string.Join("\n\n", chunks), "[redacted]");
+                preview = joined.Length <= 1200 ? joined : joined[..1200].TrimEnd() + "…";
+            }
+        }
+
+        return new CrystalApprovalSummary(sideEffects, envVars, preview, skillPath);
+    }
+
+    public sealed record CrystalSharePackage(
+        string Slug,
+        string Name,
+        string FileName,
+        string PortableJson,
+        string MarkdownSnippet,
+        string? SkillFileName = null,
+        string? SkillContent = null,
+        bool IsPortableCrystal01 = true,
+        bool ZeroSecretVerified = true,
+        string? LimitationNote = null);
+
+    /// <summary>
+    /// Builds a Zero-Secret-verified share package for a Crystal, producing portable <c>crystal/0.1</c> JSON,
+    /// optional linked <c>SKILL.md</c> content, and a copy-ready Markdown snippet.
+    /// Non-portable C# or built-in Crystals produce a scrubbed summary with an explicit <see cref="CrystalSharePackage.LimitationNote"/>.
+    /// </summary>
+    public static CrystalSharePackage BuildSharePackage(CodingActionDefinition def, string? workingRoot = null)
+    {
+        ArgumentNullException.ThrowIfNull(def);
+
+        var (secretOk, secretErr) = ValidateNoHardcodedSecrets(def);
+        if (!secretOk)
+            throw new InvalidOperationException(secretErr ?? $"Crystal '{def.Name}' failed Zero-Secret validation and cannot be shared.");
+
+        var slug = NormalizeCrystalSlug(def.Id);
+        var fileName = $"{slug}.crystal.json";
+        var description = CredentialPatterns.Scrub(def.Description ?? "", "[redacted]").Trim();
+
+        if (def.Kind is CodingActionKind.Crystal or CodingActionKind.Commands)
+        {
+            if (TryToPortableCrystal(def, out var doc, out var portableJson, out var exportErr, indented: true)
+                && doc is not null
+                && !string.IsNullOrWhiteSpace(portableJson))
+            {
+                string? skillFileName = null;
+                string? skillContent = null;
+                if (TryExtractSynthesisGuidance(doc, def.SourcePath, workingRoot, protectedPaths: null, out var guidance, out _, out var synthErr))
+                {
+                    if (!string.IsNullOrWhiteSpace(guidance?.SkillContent))
+                    {
+                        skillContent = CredentialPatterns.Scrub(guidance.SkillContent.Trim(), "[redacted]");
+                        skillFileName = !string.IsNullOrWhiteSpace(guidance.SkillPath)
+                            ? Path.GetFileName(guidance.SkillPath)
+                            : "SKILL.md";
+                    }
+                }
+                else
+                {
+                    throw new InvalidOperationException(synthErr ?? "Linked SKILL.md failed Zero-Secret validation and cannot be shared.");
+                }
+
+                var md = new StringBuilder();
+                md.AppendLine($"### Crystal: {def.Name} (`/{slug}`)");
+                if (!string.IsNullOrWhiteSpace(description))
+                    md.AppendLine(description);
+                md.AppendLine();
+                md.AppendLine($"Save as `.crystals/{fileName}` or paste into **Crystals → Import .crystal.json**:");
+                md.AppendLine("```json");
+                md.AppendLine(portableJson.TrimEnd());
+                md.AppendLine("```");
+                if (!string.IsNullOrWhiteSpace(skillContent))
+                {
+                    md.AppendLine();
+                    md.AppendLine($"Optional sibling `{skillFileName ?? "SKILL.md"}` (place in `.crystals/{slug}/{skillFileName ?? "SKILL.md"}`):");
+                    md.AppendLine("```markdown");
+                    md.AppendLine(skillContent);
+                    md.AppendLine("```");
+                }
+
+                return new CrystalSharePackage(
+                    Slug: slug,
+                    Name: def.Name,
+                    FileName: fileName,
+                    PortableJson: portableJson,
+                    MarkdownSnippet: md.ToString().TrimEnd(),
+                    SkillFileName: skillFileName,
+                    SkillContent: skillContent,
+                    IsPortableCrystal01: true,
+                    ZeroSecretVerified: true,
+                    LimitationNote: null);
+            }
+
+            // Commands Crystal couldn't convert cleanly to portable crystal/0.1 (e.g., background process or secret ref).
+            var stepsMd = new StringBuilder();
+            stepsMd.AppendLine($"### Crystal: {def.Name} (`/{slug}`)");
+            if (!string.IsNullOrWhiteSpace(description))
+                stepsMd.AppendLine(description);
+            if (def.Steps is { Count: > 0 } steps)
+            {
+                stepsMd.AppendLine();
+                stepsMd.AppendLine("Command steps:");
+                foreach (var s in steps)
+                {
+                    var cmd = CredentialPatterns.Scrub($"{s.Executable} {string.Join(' ', s.Arguments ?? [])}".Trim(), "[redacted]");
+                    stepsMd.AppendLine($"- **{CredentialPatterns.Scrub(s.Name ?? s.Executable, "[redacted]")}**: `{cmd}`");
+                }
+            }
+
+            return new CrystalSharePackage(
+                Slug: slug,
+                Name: def.Name,
+                FileName: fileName,
+                PortableJson: string.Empty,
+                MarkdownSnippet: stepsMd.ToString().TrimEnd(),
+                IsPortableCrystal01: false,
+                ZeroSecretVerified: true,
+                LimitationNote: exportErr ?? "This command Crystal cannot be exported as portable crystal/0.1 JSON yet. Use Edit with chat to convert it.");
+        }
+
+        // C# script or Built-in Crystal
+        var bodyMd = new StringBuilder();
+        bodyMd.AppendLine($"### Crystal: {def.Name} (`/{slug}`)");
+        if (!string.IsNullOrWhiteSpace(description))
+            bodyMd.AppendLine(description);
+        if (def.Kind == CodingActionKind.CSharp && !string.IsNullOrWhiteSpace(def.Script))
+        {
+            bodyMd.AppendLine();
+            bodyMd.AppendLine("```csharp");
+            bodyMd.AppendLine(CredentialPatterns.Scrub(def.Script.TrimEnd(), "[redacted]"));
+            bodyMd.AppendLine("```");
+        }
+
+        var note = def.Kind == CodingActionKind.BuiltIn
+            ? "Built-in Talavine Code Crystal (cannot be exported as portable crystal/0.1 JSON)."
+            : "C# Crystals are specific to Talavine Code and cannot run directly in external crystal/0.1 hosts. Ask Edit with chat to convert deterministic steps into portable crystal/0.1 JSON.";
+
+        return new CrystalSharePackage(
+            Slug: slug,
+            Name: def.Name,
+            FileName: fileName,
+            PortableJson: string.Empty,
+            MarkdownSnippet: bodyMd.ToString().TrimEnd(),
+            IsPortableCrystal01: false,
+            ZeroSecretVerified: true,
+            LimitationNote: note);
+    }
+
+    private static bool ContainsSynthesisSecret(string? text)
+        => !string.IsNullOrWhiteSpace(text)
+           && (ContainsLiteralSecret(text)
+               || CrystalCodec.ContainsSecret(text)
+               || CodingProcedureSafetyPolicy.ContainsSecret(text));
 
     private static string NormalizeStepId(string? stepName, int oneBasedIndex)
     {

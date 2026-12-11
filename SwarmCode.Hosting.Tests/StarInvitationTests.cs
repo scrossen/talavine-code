@@ -441,7 +441,7 @@ public sealed class StarInvitationTests : TempDirTest
         await using var harness = await BuildAsync((_, _) => Yield(events.ToArray()),
             registerCatalog: scenario != "no-catalog", child: scenario == "child", temporary: scenario == "temporary",
             registerJobStore: scenario != "no-journal");
-        if (scenario == "plan") harness.Runner.SetPlanMode(true);
+        if (scenario == "plan") await harness.Runner.SetPlanModeAsync(true);
         var origin = scenario == "schedule" ? TurnOrigin.Scheduled("schedule", allowNativeLanes: true)
             : scenario == "self-improvement" ? TurnOrigin.SelfImprovement("improvement", allowNativeLanes: true) : null;
         var finished = NextFinish(harness.Runner);

@@ -64,6 +64,8 @@ public static class ServiceCollectionExtensions
         services.AddOptions<RepeatedToolCallOptions>();
         services.TryAddSingleton<AgentLaneHealthTracker>();
         services.TryAddSingleton<AgentRepeatedToolCallGuard>();
+        services.TryAddSingleton<IToolOutputSpillStore>(_ => new InMemoryToolOutputSpillStore(new ToolOutputSpillOptions { Enabled = false }));
+        services.TryAddSingleton<ModelCompactionCoordinator>();
         services.TryAddSingleton<ConversationContextObservationStore>();
         services.TryAddScoped<IAgentLaneSource, ModelScoutAgentLaneSource>();
         services.TryAddScoped<AgentTurnRunner>();

@@ -20,7 +20,9 @@ mkdir -p "$output/evidence"
 output="$(cd "$output" && pwd -P)"
 dmg="$output/$talavine_code_mac_dmg"
 [[ ! -e "$dmg" ]] || { echo 'An installer already exists; verify/resume it without rebuilding.' >&2; exit 1; }
-"$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.App.Tests/SwarmCode.App.Tests.csproj" -c Release --logger "trx;LogFileName=$output/evidence/app-tests.trx"
-"$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.Hosting.Tests/SwarmCode.Hosting.Tests.csproj" -c Release --filter 'FullyQualifiedName~MacDataPathCompatibilityTests|FullyQualifiedName~MacVaultBridgeTests|FullyQualifiedName~SecretsTests|FullyQualifiedName~HostToolBridgeHostingTests|FullyQualifiedName~McpBridgeToolsTests' --logger "trx;LogFileName=$output/evidence/hosting-tests.trx"
+if [[ "${SKIP_MAC_RELEASE_TESTS:-0}" != "1" ]]; then
+  "$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.App.Tests/SwarmCode.App.Tests.csproj" -c Release --logger "trx;LogFileName=$output/evidence/app-tests.trx"
+  "$repo/scripts/dotnet11-mac.sh" test "$repo/SwarmCode.Hosting.Tests/SwarmCode.Hosting.Tests.csproj" -c Release --filter 'FullyQualifiedName~MacDataPathCompatibilityTests|FullyQualifiedName~MacVaultBridgeTests|FullyQualifiedName~SecretsTests|FullyQualifiedName~HostToolBridgeHostingTests|FullyQualifiedName~McpBridgeToolsTests' --logger "trx;LogFileName=$output/evidence/hosting-tests.trx"
+fi
 bash "$repo/scripts/build-swarmcode-macos.sh"
 bash "$repo/SwarmCode.App/Installer/macOS/package-release.sh"

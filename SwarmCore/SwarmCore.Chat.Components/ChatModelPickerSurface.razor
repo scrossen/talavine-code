@@ -132,7 +132,18 @@
     {
         <div class="chat-model-picker__alert" role="alert">
             <span aria-hidden="true">⚠</span>
-            <span>@ErrorMessage</span>
+            <span class="chat-model-picker__alert-copy">@ErrorMessage</span>
+            @if (!string.IsNullOrWhiteSpace(PickerErrorActionProvider) && OnEnableProvider.HasDelegate)
+            {
+                var enablingThis = KeysEqual(EnablingProvider, PickerErrorActionProvider);
+                <button type="button"
+                        class="chat-model-picker__enable-btn"
+                        data-testid="chat-model-picker-enable-alert"
+                        disabled="@(Disabled || !string.IsNullOrWhiteSpace(EnablingProvider))"
+                        @onclick="@(() => OnEnableProvider.InvokeAsync(PickerErrorActionProvider))">
+                    @(enablingThis ? "Turning on…" : (PickerErrorActionLabel ?? $"Turn on {ChatModelPickerModel.FriendlyProviderName(PickerErrorActionProvider)}"))
+                </button>
+            }
         </div>
     }
 
@@ -155,7 +166,14 @@
                             <div class="chat-model-picker__row-main">
                                 <span class="chat-model-picker__row-title">
                                     <span>@AutomaticTitle</span>
-                                    <span class="chat-model-picker__status chat-model-picker__status--ready">@AutomaticBadgeText</span>
+                                    @if (!string.IsNullOrWhiteSpace(AutomaticStatusLabel))
+                                    {
+                                        <span class="chat-model-picker__status chat-model-picker__status--unavailable">@AutomaticStatusLabel</span>
+                                    }
+                                    else
+                                    {
+                                        <span class="chat-model-picker__status chat-model-picker__status--ready">@AutomaticBadgeText</span>
+                                    }
                                 </span>
                                 @if (!string.IsNullOrWhiteSpace(AutomaticSubtitle))
                                 {
@@ -167,6 +185,17 @@
                                 <span class="chat-model-picker__row-check" aria-hidden="true">✓</span>
                             }
                         </button>
+                        @if (!string.IsNullOrWhiteSpace(AutomaticEnableProvider) && OnEnableProvider.HasDelegate)
+                        {
+                            var enablingThis = KeysEqual(EnablingProvider, AutomaticEnableProvider);
+                            <button type="button"
+                                    class="chat-model-picker__enable-btn"
+                                    data-testid="chat-model-picker-enable-automatic"
+                                    disabled="@(Disabled || !string.IsNullOrWhiteSpace(EnablingProvider))"
+                                    @onclick="@(() => OnEnableProvider.InvokeAsync(AutomaticEnableProvider))">
+                                @(enablingThis ? "Turning on…" : (AutomaticEnableLabel ?? $"Turn on {ChatModelPickerModel.FriendlyProviderName(AutomaticEnableProvider)}"))
+                            </button>
+                        }
                     </div>
                     @if (ProfilePinned && OnUnpinProfile.HasDelegate)
                     {
@@ -302,6 +331,18 @@
                                     <span class="chat-model-picker__row-check" aria-hidden="true">✓</span>
                                 }
                             </button>
+                            @if (entry.CanEnableProvider && OnEnableProvider.HasDelegate)
+                            {
+                                var enablingThis = KeysEqual(EnablingProvider, entry.Provider);
+                                <button type="button"
+                                        class="chat-model-picker__enable-btn"
+                                        data-testid="chat-model-picker-enable-row"
+                                        disabled="@(Disabled || !string.IsNullOrWhiteSpace(EnablingProvider))"
+                                        title="@($"Turn on {friendlyProvider}")"
+                                        @onclick="@(() => OnEnableProvider.InvokeAsync(entry.Provider))">
+                                    @(enablingThis ? "Turning on…" : "Turn on")
+                                </button>
+                            }
                             @if (ShowPinControls && OnTogglePin.HasDelegate)
                             {
                                 <button type="button"
@@ -343,35 +384,85 @@
 
         @if (UnavailableProviders.Count > 0)
         {
-            <details class="chat-model-picker__unavailable">
+            <details class="chat-model-picker__unavailable" open="@(UnavailableProviders.Any(p => p.CanEnable))">
                 <summary class="chat-model-picker__unavailable-summary">
                     <span>Unavailable connections (@UnavailableProviders.Count)</span>
-                    @if (!string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
-                    {
-                        <a class="chat-model-picker__unavailable-link" href="@UnavailableConnectionsHref">@UnavailableConnectionsLabel</a>
-                    }
                 </summary>
                 <ul class="chat-model-picker__unavailable-list">
                     @foreach (var item in UnavailableProviders)
                     {
-                        <li>
-                            <strong>@item.DisplayName</strong>
-                            <span>@item.Reason</span>
+                        <li class="chat-model-picker__unavailable-item">
+                            <div class="chat-model-picker__unavailable-info">
+                                <strong>@item.DisplayName</strong>
+                                <span>@item.Reason</span>
+                            </div>
+                            @if (item.CanEnable && OnEnableProvider.HasDelegate)
+                            {
+                                var enablingThis = KeysEqual(EnablingProvider, item.Provider);
+                                <button type="button"
+                                        class="chat-model-picker__enable-btn"
+                                        data-testid="@($"chat-model-picker-enable-{item.Provider}")"
+                                        disabled="@(Disabled || !string.IsNullOrWhiteSpace(EnablingProvider))"
+                                        @onclick="@(() => OnEnableProvider.InvokeAsync(item.Provider))">
+                                    @(enablingThis ? "Turning on…" : "Turn on")
+                                </button>
+                            }
                         </li>
                     }
                 </ul>
             </details>
         }
-        else if (!string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
-        {
-            <div class="chat-model-picker__footer">
-                <a class="chat-model-picker__unavailable-link" href="@UnavailableConnectionsHref">
+    </div>
+
+    @if (OnOpenModelScout.HasDelegate
+         || !string.IsNullOrWhiteSpace(ModelScoutHref)
+         || OnOpenConnections.HasDelegate
+         || !string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
+    {
+        <div class="chat-model-picker__footer">
+            @if (OnOpenModelScout.HasDelegate)
+            {
+                <button type="button"
+                        class="chat-model-picker__unavailable-link"
+                        data-testid="chat-model-picker-open-model-scout"
+                        disabled="@Disabled"
+                        @onclick="OnOpenModelScout">
+                    <span>@ModelScoutLabel</span>
+                    <span aria-hidden="true">→</span>
+                </button>
+            }
+            else if (!string.IsNullOrWhiteSpace(ModelScoutHref))
+            {
+                <a class="chat-model-picker__unavailable-link"
+                   data-testid="chat-model-picker-open-model-scout"
+                   href="@ModelScoutHref">
+                    <span>@ModelScoutLabel</span>
+                    <span aria-hidden="true">→</span>
+                </a>
+            }
+
+            @if (OnOpenConnections.HasDelegate)
+            {
+                <button type="button"
+                        class="chat-model-picker__unavailable-link"
+                        data-testid="chat-model-picker-open-connections"
+                        disabled="@Disabled"
+                        @onclick="OnOpenConnections">
+                    <span>@UnavailableConnectionsLabel</span>
+                    <span aria-hidden="true">→</span>
+                </button>
+            }
+            else if (!string.IsNullOrWhiteSpace(UnavailableConnectionsHref))
+            {
+                <a class="chat-model-picker__unavailable-link"
+                   data-testid="chat-model-picker-open-connections"
+                   href="@UnavailableConnectionsHref">
                     <span>@UnavailableConnectionsLabel</span>
                     <span aria-hidden="true">→</span>
                 </a>
-            </div>
-        }
-    </div>
+            }
+        </div>
+    }
 </div>
 
 @code {
@@ -395,6 +486,13 @@
     [Parameter] public string AutomaticTitle { get; set; } = "Automatic (multi-lane)";
     [Parameter] public string? AutomaticSubtitle { get; set; }
     [Parameter] public string AutomaticBadgeText { get; set; } = "Auto";
+    [Parameter] public string? AutomaticStatusLabel { get; set; }
+    [Parameter] public string? AutomaticEnableProvider { get; set; }
+    [Parameter] public string? AutomaticEnableLabel { get; set; }
+    [Parameter] public EventCallback<string> OnEnableProvider { get; set; }
+    [Parameter] public string? EnablingProvider { get; set; }
+    [Parameter] public string? PickerErrorActionProvider { get; set; }
+    [Parameter] public string? PickerErrorActionLabel { get; set; }
     [Parameter] public bool ProfilePinned { get; set; }
     [Parameter] public bool ProfilePinning { get; set; }
     [Parameter] public string ProfileUnpinTitle { get; set; } = "Switch to Automatic (fast frontier CLI first)";
@@ -409,6 +507,10 @@
     [Parameter] public EventCallback<string> OnSelectCustomModelId { get; set; }
     [Parameter] public string? UnavailableConnectionsHref { get; set; }
     [Parameter] public string UnavailableConnectionsLabel { get; set; } = "AI connections";
+    [Parameter] public EventCallback OnOpenConnections { get; set; }
+    [Parameter] public string? ModelScoutHref { get; set; }
+    [Parameter] public string ModelScoutLabel { get; set; } = "Model Scout";
+    [Parameter] public EventCallback OnOpenModelScout { get; set; }
     [Parameter] public string EmptyLoadingMessage { get; set; } = "Finding the working models your providers offer…";
     [Parameter] public string EmptyConfiguredMessage { get; set; } = "No working chat models are ready right now. Review unavailable providers below or open AI connections.";
     [Parameter] public EventCallback<string> OnSelect { get; set; }

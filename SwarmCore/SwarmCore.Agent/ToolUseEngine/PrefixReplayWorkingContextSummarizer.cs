@@ -25,7 +25,7 @@ public sealed class PrefixReplayWorkingContextSummarizer : IWorkingContextSummar
     private readonly TimeSpan timeout;
 
     public PrefixReplayWorkingContextSummarizer(ILlmRouter router, ILogger<PrefixReplayWorkingContextSummarizer>? logger = null)
-        : this(router, TimeSpan.FromSeconds(45), logger) { }
+        : this(router, TimeSpan.FromSeconds(90), logger) { }
 
     internal PrefixReplayWorkingContextSummarizer(ILlmRouter router, TimeSpan timeout, ILogger<PrefixReplayWorkingContextSummarizer>? logger = null)
     {

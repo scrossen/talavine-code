@@ -86,6 +86,13 @@ public sealed record ContextInjectionRequest(
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public int? EstimatedUsedContextTokens { get; init; }
+
+    /// <summary>
+    /// Host-extracted concise topic hints from earlier turns/tool searches in this
+    /// conversation so anaphoric follow-up questions can prefetch relevant evidence.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? PriorTurnTopicHints { get; init; }
 }
 
 /// <summary>

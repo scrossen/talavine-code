@@ -189,6 +189,7 @@ public sealed class AdmittedCapabilityCatalog(ICurrentTurnContextAccessor turns,
             HasNativeSession = tool.NativeComputerSession is not null,
             HasEffectResolver = tool.ResolveSideEffect is not null,
             tool.ImplementationFingerprint,
+            tool.ActionBinding,
         });
 
     private static string ImplementationFor(ToolDescriptor tool)

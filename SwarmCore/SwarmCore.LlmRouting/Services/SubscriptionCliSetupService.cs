@@ -507,6 +507,42 @@ public static class SubscriptionCliDiscovery
         yield return Path.Combine(binDirectory, "codex.exe");
     }
 
+    internal static IEnumerable<string> WindowsAntigravityCandidates(
+        string? localAppData,
+        string? userProfile,
+        string command)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return [];
+        }
+
+        var ordered = new List<string>();
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            ordered.AddRange(WindowsCommandCandidates(userProfile, ".gemini", "bin", command));
+        }
+
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            ordered.AddRange(WindowsCommandCandidates(localAppData, "agy", "bin", command));
+        }
+
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            ordered.AddRange(WindowsCommandCandidates(userProfile, ".antigravity", "bin", command));
+            ordered.AddRange(WindowsCommandCandidates(userProfile, ".agy", "bin", command));
+        }
+
+        return ordered
+            .Select((path, index) => new { Path = path, Index = index })
+            .Where(item => File.Exists(item.Path))
+            .OrderByDescending(item => ExecutableFreshnessUtc(item.Path))
+            .ThenBy(item => item.Index)
+            .Select(item => item.Path)
+            .ToArray();
+    }
+
     private static IEnumerable<string> PathEnvironmentCandidates(string command)
     {
         if (string.IsNullOrWhiteSpace(command)) yield break;
@@ -574,20 +610,8 @@ public static class SubscriptionCliDiscovery
 
             if (command.Equals(Providers.AntigravityCliProtocol.CommandName, StringComparison.OrdinalIgnoreCase))
             {
-                if (!string.IsNullOrWhiteSpace(localAppData))
-                {
-                    foreach (var candidate in WindowsCommandCandidates(localAppData, "agy", "bin", command))
-                        yield return candidate;
-                }
-                if (!string.IsNullOrWhiteSpace(userProfile))
-                {
-                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".gemini", "bin", command))
-                        yield return candidate;
-                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".antigravity", "bin", command))
-                        yield return candidate;
-                    foreach (var candidate in WindowsCommandCandidates(userProfile, ".agy", "bin", command))
-                        yield return candidate;
-                }
+                foreach (var candidate in WindowsAntigravityCandidates(localAppData, userProfile, command))
+                    yield return candidate;
             }
 
             if (command.Equals("grok", StringComparison.OrdinalIgnoreCase)

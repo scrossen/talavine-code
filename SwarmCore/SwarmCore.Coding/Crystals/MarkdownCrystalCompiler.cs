@@ -585,6 +585,28 @@ public static partial class MarkdownCrystalCompiler
         "tag", "branch", "notes", "replace",
     };
 
+    private static readonly HashSet<string> GitOptionsTakingValue = new(StringComparer.Ordinal)
+    {
+        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path",
+    };
+
+    internal static string? FindGitSubcommand(IReadOnlyList<string> args)
+    {
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i].Trim();
+            if (arg.Length == 0) continue;
+            if (GitOptionsTakingValue.Contains(arg))
+            {
+                i++; // skip option value
+                continue;
+            }
+            if (arg.StartsWith('-')) continue;
+            return arg;
+        }
+        return null;
+    }
+
     internal static bool IsMutatingGitSubcommand(string subcommand)
         => !string.IsNullOrWhiteSpace(subcommand) && MutatingGitSubcommands.Contains(subcommand);
 
@@ -1449,7 +1471,7 @@ public static partial class MarkdownCrystalCompiler
                 }
                 else if (cmd.Equals("git", StringComparison.OrdinalIgnoreCase))
                 {
-                    var sub = rawArgs.FirstOrDefault(static a => !a.StartsWith('-'));
+                    var sub = FindGitSubcommand(rawArgs);
                     if (sub is not null && MutatingGitSubcommands.Contains(sub))
                         writes = true;
                     steps.Add(new MarkdownCrystalStep("git", saveAs, Command: "git", Arguments: rawArgs, ExpectedExitCode: 0));

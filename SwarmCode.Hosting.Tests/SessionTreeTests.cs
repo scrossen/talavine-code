@@ -54,4 +54,15 @@ public class SessionTreeTests
         Assert.Equal(4, rows.Count);
         Assert.All(rows.GroupBy(r => r.Session.Id), g => Assert.Single(g));
     }
+
+    [Fact]
+    public void Pinned_sessions_sort_above_unpinned_sessions()
+    {
+        var pinnedOld = S("p", 0, 1) with { IsPinned = true, PinnedUtc = T0.AddMinutes(5) };
+        var pinnedNewer = S("q", 0, 2) with { IsPinned = true, PinnedUtc = T0.AddMinutes(10) };
+        var recentUnpinned = S("r", 0, 50);
+
+        var rows = SessionTree.Flatten([recentUnpinned, pinnedOld, pinnedNewer], _ => false);
+        Assert.Equal("q p r", Shape(rows));
+    }
 }

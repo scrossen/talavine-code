@@ -119,4 +119,32 @@ public static class OllamaProviderFamily
     /// </summary>
     public static string CanonicalCatalogName(string providerName)
         => IsLanNode(providerName) ? LocalProviderName : providerName;
+
+    /// <summary>
+    /// Normalizes an Ollama model tag, appending <c>:latest</c> when no tag is
+    /// present after the last repository slash.
+    /// </summary>
+    public static string NormalizeModelTag(string? modelName)
+    {
+        var normalized = (modelName ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalized.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var lastSlash = normalized.LastIndexOf('/');
+        return normalized.LastIndexOf(':') > lastSlash
+            ? normalized
+            : $"{normalized}:latest";
+    }
+
+    /// <summary>
+    /// Compares two Ollama model names canonically by normalized repository + tag.
+    /// </summary>
+    public static bool ModelTagEquals(string? left, string? right)
+    {
+        var normalizedLeft = NormalizeModelTag(left);
+        return normalizedLeft.Length > 0
+               && normalizedLeft.Equals(NormalizeModelTag(right), StringComparison.OrdinalIgnoreCase);
+    }
 }

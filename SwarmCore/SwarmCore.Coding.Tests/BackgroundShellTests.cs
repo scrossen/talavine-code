@@ -605,6 +605,71 @@ public sealed class BackgroundShellTests : IDisposable
         Assert.True((await root.CallAsync("shell_background_start", Args(new { command = "echo x", cwd = ".." }), default)).IsError);
     }
 
+    [Fact]
+    public async Task Project_executor_runs_and_stops_contained_process_group_on_macos()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsMacCatalyst()) return;
+
+        var ownership = new BackgroundShellOwnership(_root);
+        using var manager = new BackgroundShellManager(() => new BackgroundShellOptions(), () => null, ownership: ownership);
+        var projectDir = Directory.CreateDirectory(Path.Combine(_root, "mac-proj")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(projectDir, "package.json"), """{"scripts":{"build":"echo ok"}}""");
+
+        var discovery = new ProjectCommandDiscovery();
+        var discovered = await discovery.DiscoverAsync(projectDir);
+        var candidate = Assert.Single(discovered.Candidates);
+        var binding = new TaskCommandBinding("mac-task", Guid.NewGuid(), projectDir, DateTime.UtcNow, projectDir, null, null,
+            Ide.TaskCreationIdentity.Capture(projectDir));
+
+        // 1. Run a real contained project command with literal arguments & verify merged stdout+stderr output.
+        var echoDef = TaskProjectCommandDefinition.From(candidate) with
+        {
+            Executable = "/bin/sh",
+            Arguments = ["-c", "echo stdout-ok; echo stderr-ok >&2; echo \"$1\" > arg.txt", "sh", "literal ; & $HOME"],
+            RelativeDirectory = ".",
+        };
+        var echoRev = new TaskProjectCommandRevision(candidate, Revision: 1, echoDef)
+        {
+            Scope = "test",
+            DirectoryIdentity = Ide.TaskCreationIdentity.Capture(projectDir),
+        };
+        var started = await manager.StartProjectAsync(binding, echoRev, _ => Task.CompletedTask, resume => resume(),
+            _ => { }, null, _root, default);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        BackgroundShellInfo done;
+        do
+        {
+            done = manager.ListForTask(binding.TaskId).Single(s => s.Id == started.Id);
+            if (done.IsRunning) await Task.Delay(25, deadline.Token);
+        } while (done.IsRunning);
+
+        Assert.Equal(0, done.ExitCode);
+        Assert.Equal("literal ; & $HOME", (await File.ReadAllTextAsync(Path.Combine(projectDir, "arg.txt"))).Trim());
+        var inspected = await manager.InspectForTaskAsync(binding.TaskId, started.Id, null, deadline.Token);
+        Assert.Contains("stdout-ok", inspected.Output);
+        Assert.Contains("stderr-ok", inspected.Output);
+
+        // 2. Stopping a contained project command terminates its entire process group (grandchild cannot write late.txt).
+        var slowDef = TaskProjectCommandDefinition.From(candidate) with
+        {
+            Executable = "/bin/sh",
+            Arguments = ["-c", "(sleep 3; echo late > late.txt) & echo ready > ready.txt; wait"],
+            RelativeDirectory = ".",
+        };
+        var slowRev = new TaskProjectCommandRevision(candidate, Revision: 2, slowDef)
+        {
+            Scope = "test",
+            DirectoryIdentity = Ide.TaskCreationIdentity.Capture(projectDir),
+        };
+        var slow = await manager.StartProjectAsync(binding, slowRev, _ => Task.CompletedTask, resume => resume(),
+            _ => { }, null, _root, default);
+        while (!File.Exists(Path.Combine(projectDir, "ready.txt"))) await Task.Delay(20, deadline.Token);
+        var stopped = manager.StopForTask(binding.TaskId, slow.Id);
+        Assert.Equal(BackgroundShellStatus.Stopped, stopped.Status);
+        await Task.Delay(TimeSpan.FromSeconds(3.5), deadline.Token);
+        Assert.False(File.Exists(Path.Combine(projectDir, "late.txt")));
+    }
+
     private sealed class Credentials : Dictionary<string, string>, ICredentialStore
     {
         public Task SetAsync(string name, string secret, CancellationToken ct = default) { this[name] = secret; return Task.CompletedTask; }

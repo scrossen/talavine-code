@@ -26,14 +26,14 @@ public static class AntigravityCliProtocol
 
     /// <summary>
     /// Effective tool-use context window (in tokens) reported to <c>ToolUseAgentEngine</c>
-    /// when <c>GeminiCli</c> executes via <c>agy</c>. With the engine's 3-chars/token
-    /// estimate and default reserves (<c>TriggerFraction = 0.85</c>, <c>MaximumReserveFraction = 0.25</c>),
-    /// 66,000 tokens triggers proactive compaction around ~119 KB of raw prompt text
-    /// and hard-caps around ~139 KB — staying safely below <see cref="MaxSinglePromptBytes"/>
-    /// even after worst-case JSON-escaping and protocol wrapping while avoiding premature
-    /// compaction churn on multi-file inspection turns.
+    /// when <c>GeminiCli</c> executes via <c>agy</c>. Because <see cref="MaxSinglePromptBytes"/>
+    /// is an input-only stdin wire ceiling (model output and reasoning do not consume stdin
+    /// bytes), 80,000 tokens with <c>ContextWindowBudget</c>'s default reserves triggers
+    /// proactive compaction around ~144 KB of raw prompt text (keeping multi-step evidence
+    /// batches intact without premature compaction churn), while leaving headroom for JSON
+    /// escaping below the 180 KB hard limit.
     /// </summary>
-    public const int MaxSinglePromptContextWindowTokens = 66_000;
+    public const int MaxSinglePromptContextWindowTokens = 80_000;
 
     /// <summary>
     /// Inline session-only settings passed in non-native print/tool-use mode so
@@ -120,15 +120,20 @@ public static class AntigravityCliProtocol
     /// <summary>
     /// Maps a normalized Gemini CLI model tag (e.g. <c>default</c>, <c>pro</c>,
     /// <c>flash</c>, or a concrete slug like <c>gemini-4-neon-high</c>) to an
-    /// <c>agy --model</c> value. Returns <c>null</c> to let <c>agy</c> use its
-    /// configured default when an alias cannot be mapped to a concrete slug,
-    /// because <c>agy</c> rejects unmapped aliases such as <c>--model pro</c>.
+    /// <c>agy --model</c> value, optionally adapting effort tier (<c>low</c>,
+    /// <c>medium</c>, <c>high</c>, <c>xhigh</c>) for alias selections when
+    /// matching slugs have been discovered. Never overrides an explicit concrete slug.
     /// </summary>
     public static string? ResolveModelArgument(
         string? normalizedModel,
-        IReadOnlyList<string>? discoveredSlugs = null)
+        IReadOnlyList<string>? discoveredSlugs = null,
+        string? reasoningEffort = null)
     {
-        if (string.IsNullOrWhiteSpace(normalizedModel)) return null;
+        var normalizedEffort = NormalizeEffortTier(reasoningEffort);
+        if (string.IsNullOrWhiteSpace(normalizedModel))
+        {
+            return ResolveEffortForAlias(discoveredSlugs, normalizedEffort, preferFlash: false);
+        }
 
         var trimmed = normalizedModel.Trim();
         var colon = trimmed.IndexOf(':');
@@ -137,20 +142,76 @@ public static class AntigravityCliProtocol
             || trimmed.Equals("default", StringComparison.OrdinalIgnoreCase)
             || trimmed.Equals("auto", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return ResolveEffortForAlias(discoveredSlugs, normalizedEffort, preferFlash: false);
         }
 
         if (trimmed.Equals("pro", StringComparison.OrdinalIgnoreCase))
         {
-            return PickPreferredSlug(discoveredSlugs, preferFlash: false);
+            return ResolveEffortForAlias(discoveredSlugs, normalizedEffort, preferFlash: false)
+                   ?? PickPreferredSlug(discoveredSlugs, preferFlash: false);
         }
 
         if (trimmed.Equals("flash", StringComparison.OrdinalIgnoreCase))
         {
-            return PickPreferredSlug(discoveredSlugs, preferFlash: true);
+            return ResolveFlashForEffort(discoveredSlugs, normalizedEffort)
+                   ?? PickPreferredSlug(discoveredSlugs, preferFlash: true);
         }
 
         return trimmed;
+    }
+
+    internal static string? NormalizeEffortTier(string? reasoningEffort)
+    {
+        if (string.IsNullOrWhiteSpace(reasoningEffort)) return null;
+        var trimmed = reasoningEffort.Trim().ToLowerInvariant();
+        return trimmed switch
+        {
+            "low" or "medium" or "high" or "xhigh" => trimmed,
+            _ => null
+        };
+    }
+
+    private static string? ResolveEffortForAlias(
+        IReadOnlyList<string>? slugs,
+        string? normalizedEffort,
+        bool preferFlash)
+    {
+        if (normalizedEffort is null || slugs is null || slugs.Count == 0)
+        {
+            return null;
+        }
+
+        var suffix = "-" + normalizedEffort;
+        if (normalizedEffort == "low")
+        {
+            return slugs.FirstOrDefault(s => s.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                             && !s.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)
+                                             && s.Contains("flash", StringComparison.OrdinalIgnoreCase)
+                                             && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                   ?? slugs.FirstOrDefault(s => s.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                                && !s.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)
+                                                && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (preferFlash)
+        {
+            return ResolveFlashForEffort(slugs, normalizedEffort);
+        }
+
+        return slugs.FirstOrDefault(s => s.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                         && !s.Contains("flash", StringComparison.OrdinalIgnoreCase)
+                                         && !s.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)
+                                         && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string? ResolveFlashForEffort(IReadOnlyList<string>? slugs, string? normalizedEffort)
+    {
+        if (normalizedEffort is null || slugs is null || slugs.Count == 0) return null;
+        var suffix = "-" + normalizedEffort;
+        return slugs.FirstOrDefault(s => s.StartsWith("gemini-", StringComparison.OrdinalIgnoreCase)
+                                         && !s.Contains("orchestrator", StringComparison.OrdinalIgnoreCase)
+                                         && s.Contains("flash", StringComparison.OrdinalIgnoreCase)
+                                         && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
     }
 
     private static string? PickPreferredSlug(IReadOnlyList<string>? slugs, bool preferFlash)

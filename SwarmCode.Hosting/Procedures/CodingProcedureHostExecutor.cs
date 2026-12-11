@@ -90,9 +90,7 @@ public static class CodingProcedureHostExecutor
     private static Process? TryStartShell(string command, string workingDirectory, out string? error)
     {
         error = null;
-        var candidates = OperatingSystem.IsWindows()
-            ? new[] { "pwsh", "powershell" }
-            : new[] { "/bin/sh" };
+        var candidates = CodingProcedureShell.Candidates;
 
         Exception? lastError = null;
         foreach (var shell in candidates)
@@ -140,28 +138,8 @@ public static class CodingProcedureHostExecutor
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        if (OperatingSystem.IsWindows())
-        {
-            psi.ArgumentList.Add("-NoLogo");
-            psi.ArgumentList.Add("-NoProfile");
-            psi.ArgumentList.Add("-NonInteractive");
-            psi.ArgumentList.Add("-Command");
-            // Preserve both native $LASTEXITCODE and PowerShell cmdlet/unknown-command $? status,
-            // force UTF-8 output, and use newlines so a trailing comment cannot swallow the epilogue.
-            var wrapped =
-                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
-                "$global:LASTEXITCODE = 0\n" +
-                $"{command}\n" +
-                "$__ok = $?\n" +
-                "if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } " +
-                "elseif (-not $__ok) { exit 1 } else { exit 0 }";
-            psi.ArgumentList.Add(wrapped);
-        }
-        else
-        {
-            psi.ArgumentList.Add("-c");
-            psi.ArgumentList.Add(command);
-        }
+        foreach (var argument in CodingProcedureShell.Arguments(command))
+            psi.ArgumentList.Add(argument);
 
         return psi;
     }

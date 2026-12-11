@@ -90,6 +90,9 @@ public sealed record ErroredEvent(string Message) : AgentChatEvent
     /// <summary>The typed provider failure that ended the turn, when one did.</summary>
     public SwarmCore.Abstractions.LlmRouting.LlmFailureCategory? FailureCategory { get; init; }
 
+    /// <summary>True when a route policy or quality gate blocked selection and fallback is forbidden.</summary>
+    public bool IsRoutePolicyBlocked { get; init; }
+
     /// <summary>
     /// Only a person can clear this failure: the provider account has no
     /// credit left or rejected its credential. Repeating the same request on

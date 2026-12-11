@@ -36,9 +36,10 @@ internal static class SubscriptionCliProcessStartInfo
         {
             ConfigureHostEnvironment(startInfo, fileName, privateCliDataRoot);
             // On Windows, agy's detached updater can open a foreground terminal
-            // even though the host starts the model or version probe headlessly.
+            // or leave partial downloads when the host starts probes or inference
+            // headlessly. Preserve explicit `agy update`.
             if (OperatingSystem.IsWindows()
-                && arguments is ["models"] or ["--version"]
+                && (arguments.Count == 0 || !arguments[0].Equals("update", StringComparison.OrdinalIgnoreCase))
                 && Providers.AntigravityCliProtocol.IsAntigravityExecutable(fileName))
             {
                 startInfo.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";

@@ -1,0 +1,731 @@
+@using Microsoft.AspNetCore.Components
+@using Microsoft.AspNetCore.Components.Web
+@using Microsoft.JSInterop
+@implements IDisposable
+
+@if (!Embedded && Visible && !Persistent && ShowBackdrop)
+{
+    <div class="@BackdropCssClass" @onclick="OnClose"></div>
+}
+
+<aside class="@AsideCssClass"
+       aria-label="@AriaLabel"
+       data-testid="@SidebarTestId"
+       aria-hidden="@(Visible || Embedded ? "false" : "true")"
+       inert="@(!Visible && !Embedded)"
+       @onclick:stopPropagation="true">
+    @if (ResizerContent is not null)
+    {
+        @ResizerContent
+    }
+    else if (Resizable)
+    {
+        <div @ref="_splitterElement"
+             class="chat-history__splitter"
+             role="separator"
+             aria-orientation="vertical"
+             aria-label="@ResizeLabel"
+             title="Drag to resize sidebar (double-click or Home to reset)"
+             tabindex="0"></div>
+    }
+
+    @if (TopSlot is not null)
+    {
+        @TopSlot
+    }
+
+    @if (ShowHeader)
+    {
+        <div class="@HeaderCssClass">
+            <span class="@HeaderTitleCssClass">@Title</span>
+            @if (ShowCloseButton)
+            {
+                <button type="button" class="@CloseButtonCssClass" aria-label="@CloseLabel" title="@CloseLabel" @onclick="OnClose">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                    </svg>
+                </button>
+            }
+        </div>
+    }
+
+    @if (ShowNewButton)
+    {
+        <button type="button" class="@NewButtonCssClass" data-testid="@NewButtonTestId" disabled="@Busy" @onclick="OnNewChat">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span>@NewButtonLabel</span>
+            @if (!string.IsNullOrWhiteSpace(NewButtonShortcut))
+            {
+                <kbd class="chat-history__kbd" aria-hidden="true">@NewButtonShortcut</kbd>
+            }
+        </button>
+    }
+
+    @if (Destinations is not null)
+    {
+        <nav class="chat-history__destinations" aria-label="Workspace">@Destinations</nav>
+    }
+
+    @if (ShowSectionHeader)
+    {
+        <div class="chat-history__section-head">
+            <span class="chat-history__section-label">@SectionLabel</span>
+            @if (AllowPin && ShowPinnedFilter)
+            {
+                <button type="button"
+                        class="chat-history__filter"
+                        data-testid="@FilterPinnedTestId"
+                        aria-pressed="@(_pinnedOnly ? "true" : "false")"
+                        title="@(_pinnedOnly ? "Show all chats" : "Show only pinned chats")"
+                        @onclick="() => _pinnedOnly = !_pinnedOnly">
+                    <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                        <path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707c-.71-.71-1.69-.843-2.55-.474L9.28 8.647c.316 1.073.133 2.275-.594 3.002a.5.5 0 0 1-.707 0L5.515 9.185 1.854 12.846a.5.5 0 0 1-.708-.708l3.661-3.66L2.343 6.014a.5.5 0 0 1 0-.707c.727-.727 1.929-.91 3.002-.594L7.94 2.118c.37-.86.236-1.84-.474-2.55a.5.5 0 0 1 .354-.707l2.008.139z" />
+                    </svg>
+                    <span>@(_pinnedOnly && PinnedFilterShowAllLabel ? "All chats" : "Pinned")</span>
+                </button>
+            }
+        </div>
+    }
+
+    @if (ShowSearch)
+    {
+        <div class="@SearchBoxCssClass">
+            <svg class="chat-history__search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.6" />
+                <path d="M10.7 10.7L14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <input type="search"
+                   class="chat-history__search-input"
+                   placeholder="@SearchPlaceholder"
+                   aria-label="@SearchAriaLabel"
+                   data-testid="@SearchTestId"
+                   value="@Search"
+                   @oninput="SearchChangedAsync"
+                   @onkeydown="HandleSearchKeyAsync"
+                   maxlength="256" />
+            @if (!string.IsNullOrEmpty(Search))
+            {
+                <button type="button" class="@SearchClearCssClass" @onclick="ClearSearchAsync" title="Clear search" aria-label="Clear search">
+                    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                    </svg>
+                </button>
+            }
+        </div>
+    }
+
+    @if (Busy && !string.IsNullOrWhiteSpace(BusyMessage))
+    {
+        <p class="chat-history__hint" role="status">@BusyMessage</p>
+    }
+
+    <div class="@ListCssClass" data-testid="@ListTestId" aria-busy="@(Loading ? "true" : "false")">
+        @if (Loading)
+        {
+            <div class="chat-history__empty" role="status"><span class="chat-spinner" aria-hidden="true"></span> @LoadingText</div>
+        }
+        else if (!string.IsNullOrWhiteSpace(Error))
+        {
+            <div class="chat-history__empty" role="alert">@Error <button type="button" class="chat-history__filter" @onclick="OnRetry">Try again</button></div>
+        }
+        else if (VisibleGroups.Count == 0)
+        {
+            <div class="chat-history__empty">
+                @(string.IsNullOrWhiteSpace(Search) ? (_pinnedOnly ? EmptyPinnedText : EmptyText) : EmptySearchText)
+            </div>
+        }
+        else
+        {
+            var isTree = GroupingMode == ChatHistoryGroupingMode.Tree;
+            var hasHierarchy = isTree && VisibleGroups.SelectMany(g => g.Items).Any(i => i.HasChildren || i.Depth > 0);
+            @foreach (var group in VisibleGroups)
+            {
+                @if (!string.IsNullOrWhiteSpace(group.Label))
+                {
+                    <div class="@GroupLabelCssClass">@group.Label</div>
+                }
+                <div role="@(isTree ? "tree" : "list")"
+                     aria-label="@(string.IsNullOrWhiteSpace(group.Label) ? SectionLabel : group.Label)"
+                     class="chat-history__group-items @(isTree ? "chat-history__tree" : "")">
+                    @foreach (var row in group.Items)
+                    {
+                        var captured = row;
+                        var isCurrent = string.Equals(row.Id, CurrentId, StringComparison.Ordinal);
+                        var isRenaming = AllowRename && row.CanRename && string.Equals(row.Id, _renamingId, StringComparison.Ordinal);
+                        var confirming = AllowDelete && ConfirmDelete && row.CanDelete && string.Equals(row.Id, _confirmDeleteId, StringComparison.Ordinal);
+                        var subject = string.IsNullOrWhiteSpace(row.Title) ? UntitledLabel : row.Title;
+                        var showActions = (AllowPin && row.CanPin) || (AllowRename && row.CanRename) || (AllowDelete && row.CanDelete);
+                        var timestampText = CompactTimestamps
+                            ? ChatHistoryFormatting.CompactRelativeTime(row.LastActivityUtc)
+                            : row.LastActivityUtc.ToLocalTime().ToString("MMM d · h:mm tt");
+
+                        <div role="@(isTree ? "treeitem" : "listitem")"
+                             aria-level="@(isTree ? (row.Depth + 1).ToString() : null)"
+                             aria-expanded="@(isTree && row.HasChildren ? (!row.IsCollapsed).ToString().ToLowerInvariant() : null)"
+                             aria-selected="@(isTree ? (isCurrent ? "true" : "false") : null)"
+                             style="@(isTree && row.Depth > 0 ? $"--chat-tree-depth:{row.Depth}" : null)"
+                             class="@BuildRowCssClass(isCurrent, confirming, row, isTree)"
+                             @key="row.Id">
+                            @if (isRenaming)
+                            {
+                                <div class="chat-history__rename-box" @onclick:stopPropagation="true">
+                                    <input class="@RenameInputCssClass"
+                                           data-testid="@RenameInputTestId"
+                                           aria-label="@RenameAriaLabel"
+                                           autofocus
+                                           @ref="_renameInput"
+                                           value="@_renameText"
+                                           @oninput="OnRenameInput"
+                                           @onkeydown="HandleRenameKeyAsync"
+                                           placeholder="@RenamePlaceholder" />
+                                    <div class="chat-history__rename-actions">
+                                        <button type="button"
+                                                class="chat-history__mini-btn chat-history__mini-btn--primary"
+                                                data-testid="@RenameSaveTestId"
+                                                title="Save chat name"
+                                                @onclick="CommitRenameAsync">Save</button>
+                                        <button type="button"
+                                                class="chat-history__mini-btn"
+                                                title="Keep the current name"
+                                                @onclick="CancelRename">Cancel</button>
+                                    </div>
+                                </div>
+                            }
+                            else
+                            {
+                                @if (isTree)
+                                {
+                                    @if (row.HasChildren)
+                                    {
+                                        <button type="button"
+                                                class="chat-history__tree-toggle @(row.IsCollapsed ? "chat-history__tree-toggle--collapsed" : "")"
+                                                title="@(row.IsCollapsed ? "Show" : "Hide") @row.ChildCount nested conversation@(row.ChildCount == 1 ? "" : "s")"
+                                                aria-label="@(row.IsCollapsed ? "Expand" : "Collapse") @subject"
+                                                @onclick="() => OnToggleExpand.InvokeAsync(captured.Id)"
+                                                @onclick:stopPropagation="true">
+                                            <span class="chat-history__tree-chevron" aria-hidden="true"></span>
+                                        </button>
+                                    }
+                                    else if (hasHierarchy)
+                                    {
+                                        <span class="chat-history__tree-spacer" aria-hidden="true"></span>
+                                    }
+                                }
+
+                                @if (!string.IsNullOrWhiteSpace(row.Href) && !Busy)
+                                {
+                                    <a class="@SelectCssClass chat-history__select--link"
+                                       data-testid="@RowSelectTestId"
+                                       href="@row.Href"
+                                       aria-current="@(isCurrent ? "page" : null)"
+                                       title="@subject"
+                                       @onclick="() => OnSelect.InvokeAsync(captured.Id)">
+                                        @RenderRowBody(captured, subject, timestampText, showActions, confirming)
+                                    </a>
+                                }
+                                else
+                                {
+                                    <button type="button"
+                                            class="@SelectCssClass"
+                                            data-testid="@RowSelectTestId"
+                                            disabled="@Busy"
+                                            aria-current="@(isCurrent ? "page" : null)"
+                                            title="@subject"
+                                            @onclick="() => OnSelect.InvokeAsync(captured.Id)">
+                                        @RenderRowBody(captured, subject, timestampText, showActions, confirming)
+                                    </button>
+                                }
+
+                                @if (confirming)
+                                {
+                                    <span class="chat-history__confirm" @onclick:stopPropagation="true">
+                                        <button type="button"
+                                                class="chat-history__mini-btn chat-history__mini-btn--danger"
+                                                data-testid="@DeleteConfirmTestId"
+                                                title="Delete this chat"
+                                                @onclick="() => ConfirmDeleteAsync(captured.Id)">Delete</button>
+                                        <button type="button"
+                                                class="chat-history__mini-btn"
+                                                data-testid="@DeleteCancelTestId"
+                                                title="Keep this chat"
+                                                @onclick="CancelDelete">Keep</button>
+                                    </span>
+                                }
+                                else if (showActions)
+                                {
+                                    <div class="chat-history__item-actions" @onclick:stopPropagation="true">
+                                        @if (AllowPin && row.CanPin)
+                                        {
+                                            <button type="button"
+                                                    class="chat-history__item-btn @(row.IsPinned ? "chat-history__item-btn--active" : "")"
+                                                    data-testid="@PinTestId"
+                                                    title="@(row.IsPinned ? "Unpin chat" : "Pin chat")"
+                                                    aria-label="@(row.IsPinned ? UnpinAriaLabel : PinAriaLabel)"
+                                                    aria-pressed="@(row.IsPinned ? "true" : "false")"
+                                                    @onclick="() => OnTogglePin.InvokeAsync(captured.Id)">
+                                                <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" class="@(row.IsPinned ? "chat-history__pin-on" : "")" aria-hidden="true">
+                                                    <path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707c-.71-.71-1.69-.843-2.55-.474L9.28 8.647c.316 1.073.133 2.275-.594 3.002a.5.5 0 0 1-.707 0L5.515 9.185 1.854 12.846a.5.5 0 0 1-.708-.708l3.661-3.66L2.343 6.014a.5.5 0 0 1 0-.707c.727-.727 1.929-.91 3.002-.594L7.94 2.118c.37-.86.236-1.84-.474-2.55a.5.5 0 0 1 .354-.707l2.008.139z" />
+                                                </svg>
+                                            </button>
+                                        }
+                                        @if (AllowRename && row.CanRename)
+                                        {
+                                            <button type="button"
+                                                    class="chat-history__item-btn"
+                                                    data-testid="@RenameTestId"
+                                                    title="Rename chat"
+                                                    aria-label="@RenameButtonAriaLabel"
+                                                    @onclick="() => BeginRename(captured.Id)">
+                                                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                                    <path d="M11.3 2.3a1.4 1.4 0 0 1 2 2L5.1 12.5l-2.8.8.8-2.8 8.2-8.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                                                </svg>
+                                            </button>
+                                        }
+                                        @if (AllowDelete && row.CanDelete)
+                                        {
+                                            <button type="button"
+                                                    class="chat-history__item-btn chat-history__item-btn--danger"
+                                                    data-testid="@DeleteTestId"
+                                                    title="@(row.DeleteTooltip ?? "Delete chat")"
+                                                    aria-label="@DeleteButtonAriaLabel"
+                                                    disabled="@Busy"
+                                                    @onclick="() => RequestDeleteAsync(captured.Id)">
+                                                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                                    <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8l.6-8.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                                                </svg>
+                                            </button>
+                                        }
+                                    </div>
+                                }
+                            }
+                        </div>
+                    }
+                </div>
+            }
+            @if (HasMore)
+            {
+                <p class="chat-history__hint">@(string.IsNullOrWhiteSpace(Search)
+                    ? "Showing the most recent conversations. Search to find older ones."
+                    : "Showing the closest matches. Add words to narrow the search.")</p>
+            }
+        }
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(Search) && SearchFooter is not null)
+    {
+        @SearchFooter
+    }
+
+    @if (Footer is not null)
+    {
+        <div class="chat-history__footer">@Footer</div>
+    }
+</aside>
+
+@code {
+    [Inject] private IJSRuntime JS { get; set; } = default!;
+
+    [Parameter] public IReadOnlyList<ChatHistoryItem> Items { get; set; } = Array.Empty<ChatHistoryItem>();
+    [Parameter] public string? CurrentId { get; set; }
+    [Parameter] public ChatHistoryGroupingMode GroupingMode { get; set; } = ChatHistoryGroupingMode.DateBuckets;
+    [Parameter] public bool CompactTimestamps { get; set; } = true;
+
+    [Parameter] public bool Visible { get; set; } = true;
+    [Parameter] public bool Persistent { get; set; } = true;
+    [Parameter] public bool Embedded { get; set; }
+    [Parameter] public bool ShowBackdrop { get; set; } = true;
+
+    [Parameter] public bool ShowHeader { get; set; } = true;
+    [Parameter] public string Title { get; set; } = "Chats";
+    [Parameter] public bool ShowCloseButton { get; set; } = true;
+    [Parameter] public string CloseLabel { get; set; } = "Close conversations";
+
+    [Parameter] public bool ShowNewButton { get; set; } = true;
+    [Parameter] public string NewButtonLabel { get; set; } = "New chat";
+    [Parameter] public string? NewButtonShortcut { get; set; }
+
+    [Parameter] public bool ShowSectionHeader { get; set; } = true;
+    [Parameter] public string SectionLabel { get; set; } = "Chats";
+    [Parameter] public bool ShowPinnedFilter { get; set; } = true;
+    [Parameter] public bool PinnedFilterShowAllLabel { get; set; }
+
+    [Parameter] public bool ShowSearch { get; set; } = true;
+    [Parameter] public string Search { get; set; } = "";
+    [Parameter] public string SearchPlaceholder { get; set; } = "Search chats…";
+    [Parameter] public string SearchAriaLabel { get; set; } = "Search chats";
+    [Parameter] public bool ClientSideSearchFilter { get; set; }
+
+    [Parameter] public bool AllowPin { get; set; } = true;
+    [Parameter] public bool AllowRename { get; set; } = true;
+    [Parameter] public bool AllowDelete { get; set; } = true;
+    [Parameter] public bool ConfirmDelete { get; set; } = true;
+
+    [Parameter] public bool Resizable { get; set; }
+    [Parameter] public string ResizeLabel { get; set; } = "Resize chat history";
+    [Parameter] public string WidthProperty { get; set; } = "--chat-history-width";
+    [Parameter] public string? WidthOwnerSelector { get; set; }
+    [Parameter] public int MinWidth { get; set; } = 190;
+    [Parameter] public int MaxWidth { get; set; } = 460;
+    [Parameter] public int DefaultWidth { get; set; } = 250;
+    [Parameter] public string? PreferenceKey { get; set; }
+
+    [Parameter] public bool Loading { get; set; }
+    [Parameter] public string LoadingText { get; set; } = "Searching your conversations…";
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public string? BusyMessage { get; set; } = "Working in this chat. Stop the response before switching conversations.";
+    [Parameter] public bool HasMore { get; set; }
+    [Parameter] public string UntitledLabel { get; set; } = "Untitled chat";
+    [Parameter] public string EmptyText { get; set; } = "Your conversations will be saved here.";
+    [Parameter] public string EmptyPinnedText { get; set; } = "Pin a chat here so it stays easy to reach.";
+    [Parameter] public string EmptySearchText { get; set; } = "No conversations match.";
+    [Parameter] public string AriaLabel { get; set; } = "Chat history";
+
+    [Parameter] public string? Class { get; set; }
+    [Parameter] public string? BackdropClass { get; set; }
+    [Parameter] public string? OpenClass { get; set; }
+    [Parameter] public string? PersistentClass { get; set; }
+    [Parameter] public string? HeaderClass { get; set; }
+    [Parameter] public string? HeaderTitleClass { get; set; }
+    [Parameter] public string? CloseButtonClass { get; set; }
+    [Parameter] public string? NewButtonClass { get; set; }
+    [Parameter] public string? SearchBoxClass { get; set; }
+    [Parameter] public string? SearchClearClass { get; set; }
+    [Parameter] public string? ListClass { get; set; }
+    [Parameter] public string? RowClass { get; set; }
+    [Parameter] public string? ActiveRowClass { get; set; }
+    [Parameter] public string? RowSelectClass { get; set; }
+    [Parameter] public string? TitleClass { get; set; }
+    [Parameter] public string? PreviewClass { get; set; }
+    [Parameter] public string? TimeClass { get; set; }
+    [Parameter] public string? RenameInputClass { get; set; }
+
+    [Parameter] public string? SidebarTestId { get; set; }
+    [Parameter] public string? NewButtonTestId { get; set; }
+    [Parameter] public string? FilterPinnedTestId { get; set; }
+    [Parameter] public string? SearchTestId { get; set; } = "chat-history-search";
+    [Parameter] public string? ListTestId { get; set; }
+    [Parameter] public string? RowSelectTestId { get; set; }
+    [Parameter] public string? PinTestId { get; set; }
+    [Parameter] public string? RenameTestId { get; set; }
+    [Parameter] public string? DeleteTestId { get; set; }
+    [Parameter] public string? DeleteConfirmTestId { get; set; }
+    [Parameter] public string? DeleteCancelTestId { get; set; }
+    [Parameter] public string? RenameInputTestId { get; set; }
+    [Parameter] public string? RenameSaveTestId { get; set; }
+
+    [Parameter] public string PinAriaLabel { get; set; } = "Pin conversation";
+    [Parameter] public string UnpinAriaLabel { get; set; } = "Unpin conversation";
+    [Parameter] public string RenameButtonAriaLabel { get; set; } = "Rename conversation";
+    [Parameter] public string RenameAriaLabel { get; set; } = "Conversation name";
+    [Parameter] public string RenamePlaceholder { get; set; } = "Name this chat";
+    [Parameter] public string DeleteButtonAriaLabel { get; set; } = "Delete conversation";
+
+    [Parameter] public RenderFragment? ResizerContent { get; set; }
+    [Parameter] public RenderFragment? TopSlot { get; set; }
+    [Parameter] public RenderFragment? Destinations { get; set; }
+    [Parameter] public RenderFragment? SearchFooter { get; set; }
+    [Parameter] public RenderFragment? Footer { get; set; }
+
+    [Parameter] public EventCallback OnNewChat { get; set; }
+    [Parameter] public EventCallback OnClose { get; set; }
+    [Parameter] public EventCallback<string> OnSelect { get; set; }
+    [Parameter] public EventCallback<string> OnDelete { get; set; }
+    [Parameter] public EventCallback<string> OnTogglePin { get; set; }
+    [Parameter] public EventCallback<ConversationRenameRequest> OnRename { get; set; }
+    [Parameter] public EventCallback<string> OnSearch { get; set; }
+    [Parameter] public EventCallback OnRetry { get; set; }
+    [Parameter] public EventCallback<string> OnToggleExpand { get; set; }
+
+    private bool _pinnedOnly;
+    private string? _renamingId;
+    private string? _confirmDeleteId;
+    private string _renameText = "";
+    private ElementReference _renameInput;
+    private ElementReference _splitterElement;
+    private bool _focusRename;
+    private bool _splitterAttached;
+
+    private string AsideCssClass => JoinClasses(
+        "chat-history",
+        Embedded ? "chat-history--embedded" : null,
+        Visible ? "chat-history--open" : null,
+        Visible ? OpenClass : null,
+        Persistent ? "chat-history--persistent" : null,
+        Persistent ? PersistentClass : null,
+        Class);
+
+    private string BackdropCssClass => JoinClasses("chat-history-backdrop", BackdropClass);
+    private string HeaderCssClass => JoinClasses("chat-history__head", HeaderClass);
+    private string HeaderTitleCssClass => JoinClasses("chat-history__title", HeaderTitleClass);
+    private string CloseButtonCssClass => JoinClasses("chat-history__btn", CloseButtonClass);
+    private string NewButtonCssClass => JoinClasses("chat-history__new", NewButtonClass);
+    private string SearchBoxCssClass => JoinClasses("chat-history__search", SearchBoxClass);
+    private string SearchClearCssClass => JoinClasses("chat-history__search-clear", SearchClearClass);
+    private string ListCssClass => JoinClasses("chat-history__list", ListClass);
+    private string GroupLabelCssClass => "chat-history__group-label";
+    private string SelectCssClass => JoinClasses("chat-history__select", RowSelectClass);
+    private string TitleCssClass => JoinClasses("chat-history__item-title", TitleClass);
+    private string PreviewCssClass => JoinClasses("chat-history__preview", PreviewClass);
+    private string TimeCssClass => JoinClasses("chat-history__item-time", TimeClass);
+    private string RenameInputCssClass => JoinClasses("chat-history__rename-input", RenameInputClass);
+
+    private string BuildRowCssClass(bool isCurrent, bool confirming, ChatHistoryItem row, bool isTree) => JoinClasses(
+        "chat-history__item",
+        RowClass,
+        isTree ? "chat-history__tree-row" : null,
+        isTree && row.Depth > 0 ? "chat-history__tree-row--child" : null,
+        isCurrent ? "chat-history__item--active" : null,
+        isCurrent ? ActiveRowClass : null,
+        confirming ? "chat-history__item--confirm" : null,
+        row.IsRunning ? "chat-history__item--running" : null);
+
+    private RenderFragment RenderRowBody(ChatHistoryItem row, string subject, string timestampText, bool showActions, bool confirming) => __builder =>
+    {
+        <span class="chat-history__row-main">
+            @if (row.IsPinned)
+            {
+                <svg class="chat-history__pin-badge" width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1-.707.707c-.71-.71-1.69-.843-2.55-.474L9.28 8.647c.316 1.073.133 2.275-.594 3.002a.5.5 0 0 1-.707 0L5.515 9.185 1.854 12.846a.5.5 0 0 1-.708-.708l3.661-3.66L2.343 6.014a.5.5 0 0 1 0-.707c.727-.727 1.929-.91 3.002-.594L7.94 2.118c.37-.86.236-1.84-.474-2.55a.5.5 0 0 1 .354-.707l2.008.139z" />
+                </svg>
+            }
+            <span class="@TitleCssClass" title="@subject">@subject</span>
+            @if (CompactTimestamps)
+            {
+                <time class="@TimeCssClass @(showActions && !confirming ? "chat-history__item-time--hide-on-hover" : "")"
+                      datetime="@row.LastActivityUtc.ToString("O")"
+                      title="@ChatHistoryFormatting.FullTime(row.LastActivityUtc)">@timestampText</time>
+            }
+        </span>
+        @if (!CompactTimestamps)
+        {
+            <time class="@TimeCssClass"
+                  datetime="@row.LastActivityUtc.ToString("O")"
+                  title="@ChatHistoryFormatting.FullTime(row.LastActivityUtc)">@timestampText</time>
+        }
+        @if (!string.IsNullOrWhiteSpace(row.Preview))
+        {
+            <span class="@PreviewCssClass" title="@row.Preview">@row.Preview</span>
+        }
+        @if (!string.IsNullOrWhiteSpace(row.Subtitle) || !string.IsNullOrWhiteSpace(row.BadgeText) || !string.IsNullOrWhiteSpace(row.SecondaryBadgeText) || row.NeedsAttention)
+        {
+            <span class="chat-history__meta">
+                @if (!string.IsNullOrWhiteSpace(row.BadgeText))
+                {
+                    <span class="chat-history__badge @(row.BadgeAccent ? "chat-history__badge--accent" : "")">@row.BadgeText</span>
+                }
+                @if (!string.IsNullOrWhiteSpace(row.SecondaryBadgeText))
+                {
+                    <span class="chat-history__badge">@row.SecondaryBadgeText</span>
+                }
+                @if (!string.IsNullOrWhiteSpace(row.Subtitle))
+                {
+                    <span class="chat-history__subtitle">@row.Subtitle</span>
+                }
+                @if (row.NeedsAttention)
+                {
+                    <span class="chat-history__attention">Needs attention</span>
+                }
+            </span>
+        }
+    };
+
+    private IEnumerable<ChatHistoryItem> FilteredItems
+    {
+        get
+        {
+            IEnumerable<ChatHistoryItem> source = Items;
+            if (_pinnedOnly) source = source.Where(i => i.IsPinned);
+            if (ClientSideSearchFilter && !string.IsNullOrWhiteSpace(Search))
+            {
+                var q = Search.Trim();
+                source = source.Where(i =>
+                    i.Title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(i.Subtitle) && i.Subtitle.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(i.Preview) && i.Preview.Contains(q, StringComparison.OrdinalIgnoreCase)));
+            }
+            return source;
+        }
+    }
+
+    private sealed record Group(string Label, List<ChatHistoryItem> Items);
+
+    private IReadOnlyList<Group> VisibleGroups
+    {
+        get
+        {
+            var items = FilteredItems.ToList();
+            if (items.Count == 0) return Array.Empty<Group>();
+
+            switch (GroupingMode)
+            {
+                case ChatHistoryGroupingMode.Flat:
+                case ChatHistoryGroupingMode.Tree:
+                    return [new Group("", items)];
+
+                case ChatHistoryGroupingMode.PinnedAndRecent:
+                {
+                    var pinned = items.Where(i => i.IsPinned).ToList();
+                    var recent = items.Where(i => !i.IsPinned).ToList();
+                    var groups = new List<Group>();
+                    if (pinned.Count > 0) groups.Add(new Group("Pinned", pinned));
+                    if (recent.Count > 0) groups.Add(new Group("Recent", recent));
+                    return groups;
+                }
+
+                case ChatHistoryGroupingMode.ExplicitGroups:
+                {
+                    var groups = new List<Group>();
+                    var byLabel = new Dictionary<string, List<ChatHistoryItem>>(StringComparer.Ordinal);
+                    foreach (var item in items)
+                    {
+                        var label = item.GroupLabel ?? (item.IsPinned ? "Pinned" : "Recent");
+                        if (!byLabel.TryGetValue(label, out var bucket))
+                        {
+                            bucket = new List<ChatHistoryItem>();
+                            byLabel[label] = bucket;
+                            groups.Add(new Group(label, bucket));
+                        }
+                        bucket.Add(item);
+                    }
+                    return groups;
+                }
+
+                case ChatHistoryGroupingMode.DateBuckets:
+                default:
+                {
+                    var today = DateTime.Now.Date;
+                    var pinned = new Group("Pinned", new());
+                    var buckets = new[]
+                    {
+                        new Group("Today", new()),
+                        new Group("Yesterday", new()),
+                        new Group("Previous 7 days", new()),
+                        new Group("Previous 30 days", new()),
+                        new Group("Older", new())
+                    };
+                    foreach (var item in items)
+                    {
+                        if (item.IsPinned) { pinned.Items.Add(item); continue; }
+                        var days = (today - item.LastActivityUtc.ToLocalTime().Date).Days;
+                        var bucket = days <= 0 ? buckets[0]
+                            : days == 1 ? buckets[1]
+                            : days <= 7 ? buckets[2]
+                            : days <= 30 ? buckets[3]
+                            : buckets[4];
+                        bucket.Items.Add(item);
+                    }
+                    var groups = new List<Group>();
+                    if (pinned.Items.Count > 0) groups.Add(pinned);
+                    groups.AddRange(buckets.Where(b => b.Items.Count > 0));
+                    return groups;
+                }
+            }
+        }
+    }
+
+    public void BeginRename(string conversationId)
+    {
+        var match = Items.FirstOrDefault(i => string.Equals(i.Id, conversationId, StringComparison.Ordinal));
+        if (match is null || !AllowRename || !match.CanRename) return;
+        _confirmDeleteId = null;
+        _renamingId = match.Id;
+        _renameText = match.Title ?? "";
+        _focusRename = true;
+        StateHasChanged();
+    }
+
+    public void ClearTransientUiState()
+    {
+        _renamingId = null;
+        _confirmDeleteId = null;
+        _focusRename = false;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (Resizable && ResizerContent is null && !_splitterAttached)
+        {
+            _splitterAttached = true;
+            await ChatJs.InvokeVoidAsync(JS, "attachSplitter", _splitterElement, new
+            {
+                widthProperty = WidthProperty,
+                ownerSelector = WidthOwnerSelector,
+                minWidth = MinWidth,
+                maxWidth = MaxWidth,
+                defaultWidth = DefaultWidth,
+                storageKey = PreferenceKey,
+            });
+        }
+        if (_focusRename)
+        {
+            _focusRename = false;
+            try { await _renameInput.FocusAsync(); } catch { /* best effort */ }
+        }
+    }
+
+    private Task SearchChangedAsync(ChangeEventArgs args)
+        => OnSearch.InvokeAsync(args.Value?.ToString() ?? "");
+
+    private Task ClearSearchAsync()
+        => OnSearch.InvokeAsync("");
+
+    private async Task HandleSearchKeyAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape" && !string.IsNullOrEmpty(Search))
+            await ClearSearchAsync();
+    }
+
+    private void OnRenameInput(ChangeEventArgs e)
+        => _renameText = e.Value?.ToString() ?? "";
+
+    private async Task HandleRenameKeyAsync(KeyboardEventArgs e)
+    {
+        if (e.Key == "Enter") await CommitRenameAsync();
+        else if (e.Key == "Escape") CancelRename();
+    }
+
+    private async Task CommitRenameAsync()
+    {
+        var id = _renamingId;
+        var text = _renameText.Trim();
+        _renamingId = null;
+        if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(text))
+            await OnRename.InvokeAsync(new ConversationRenameRequest(id, text));
+    }
+
+    private void CancelRename() => _renamingId = null;
+
+    private async Task RequestDeleteAsync(string id)
+    {
+        if (Busy) return;
+        _renamingId = null;
+        if (!ConfirmDelete)
+        {
+            await OnDelete.InvokeAsync(id);
+            return;
+        }
+        _confirmDeleteId = id;
+    }
+
+    private void CancelDelete() => _confirmDeleteId = null;
+
+    private async Task ConfirmDeleteAsync(string id)
+    {
+        _confirmDeleteId = null;
+        await OnDelete.InvokeAsync(id);
+    }
+
+    private static string JoinClasses(params string?[] classes)
+        => string.Join(' ', classes.Where(c => !string.IsNullOrWhiteSpace(c)));
+
+    public void Dispose()
+    {
+        if (_splitterAttached)
+        {
+            _ = ChatJs.InvokeVoidAsync(JS, "detachSplitter", _splitterElement);
+        }
+    }
+}

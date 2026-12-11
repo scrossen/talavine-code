@@ -23,12 +23,13 @@ public sealed record ImprovementTicket(
     long TicketId, string TicketNumber, ImprovementReport Report, ImprovementStage Stage,
     long Revision = 0, string? ChangeRevision = null, string? ReleasedVersion = null,
     string? Evidence = null, string? ClaimOwner = null, DateTimeOffset? ClaimExpiresAt = null,
-    IReadOnlyList<string>? ReleasedPlatforms = null);
+    IReadOnlyList<string>? ReleasedPlatforms = null, string? BranchName = null, string? PullRequestUrl = null);
 
 public sealed record ImprovementAdvance(
     long ExpectedRevision, ImprovementStage Stage, [Required, MaxLength(4000)] string Evidence,
     [MaxLength(64)] string? ChangeRevision = null, [MaxLength(80)] string? ReleasedVersion = null,
-    IReadOnlyList<string>? ReleasedPlatforms = null);
+    IReadOnlyList<string>? ReleasedPlatforms = null,
+    [MaxLength(200)] string? BranchName = null, [MaxLength(500)] string? PullRequestUrl = null);
 
 public sealed record ImprovementVerification(long ExpectedRevision, [Required, MaxLength(80)] string InstalledVersion,
     bool Passed, [Required, MaxLength(4000)] string Evidence);
@@ -63,6 +64,8 @@ public static class ImprovementTicketPolicy
         if (!allowed) throw new InvalidOperationException($"Cannot move {ticket.Stage} to {change.Stage}.");
         var commit = change.ChangeRevision ?? ticket.ChangeRevision;
         var version = change.ReleasedVersion ?? ticket.ReleasedVersion;
+        var branch = ValidateBranchName(change.BranchName) ?? ticket.BranchName;
+        var prUrl = ValidatePullRequestUrl(change.PullRequestUrl) ?? ticket.PullRequestUrl;
         if (change.Stage is ImprovementStage.Validated or ImprovementStage.Released
             && (commit is null || !System.Text.RegularExpressions.Regex.IsMatch(commit, "\\A[0-9a-fA-F]{40,64}\\z")))
             throw new ArgumentException("An exact committed source revision is required.");
@@ -72,10 +75,33 @@ public static class ImprovementTicketPolicy
             throw new ArgumentException("Identify the platform lanes actually published.");
         return ticket with { Stage = change.Stage, Revision = ticket.Revision + 1,
             Evidence = change.Evidence, ChangeRevision = commit, ReleasedVersion = version,
+            BranchName = branch, PullRequestUrl = prUrl,
             ClaimOwner = change.Stage is ImprovementStage.Validated or ImprovementStage.Released or ImprovementStage.NeedsInformation ? null : ticket.ClaimOwner,
             ClaimExpiresAt = change.Stage is ImprovementStage.Validated or ImprovementStage.Released or ImprovementStage.NeedsInformation ? null : ticket.ClaimExpiresAt,
             ReleasedPlatforms = change.ReleasedPlatforms is null ? ticket.ReleasedPlatforms
                 : (ticket.ReleasedPlatforms ?? []).Concat(change.ReleasedPlatforms).Distinct(StringComparer.Ordinal).ToArray() };
+    }
+
+    private static string? ValidateBranchName(string? branch)
+    {
+        if (branch is null) return null;
+        var trimmed = branch.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 200 || trimmed.Contains("..", StringComparison.Ordinal)
+            || !System.Text.RegularExpressions.Regex.IsMatch(trimmed, @"\A[A-Za-z0-9._/\-]{1,200}\z"))
+            throw new ArgumentException("Branch name contains invalid characters or exceeds 200 characters.");
+        return trimmed;
+    }
+
+    private static string? ValidatePullRequestUrl(string? pullRequestUrl)
+    {
+        if (pullRequestUrl is null) return null;
+        var trimmed = pullRequestUrl.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 500
+            || !Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
+            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || uri.UserInfo.Length != 0)
+            throw new ArgumentException("Pull request URL must be an HTTPS URL without userinfo and at most 500 characters.");
+        return trimmed;
     }
 
     public static ImprovementTicket Verify(ImprovementTicket ticket, ImprovementVerification verification)
@@ -93,7 +119,9 @@ public static class ImprovementTicketPolicy
             ClaimOwner = null, ClaimExpiresAt = null,
             ChangeRevision = verification.Passed ? ticket.ChangeRevision : null,
             ReleasedVersion = verification.Passed ? ticket.ReleasedVersion : null,
-            ReleasedPlatforms = verification.Passed ? ticket.ReleasedPlatforms : null };
+            ReleasedPlatforms = verification.Passed ? ticket.ReleasedPlatforms : null,
+            BranchName = verification.Passed ? ticket.BranchName : null,
+            PullRequestUrl = verification.Passed ? ticket.PullRequestUrl : null };
     }
 
     public static string SupportStatus(ImprovementStage stage) => stage switch

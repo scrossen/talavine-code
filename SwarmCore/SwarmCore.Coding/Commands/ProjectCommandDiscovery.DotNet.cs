@@ -80,6 +80,57 @@ public sealed partial class ProjectCommandDiscovery
             source.Issue("A C# package reference uses an expression. Define the test command explicitly if this is a test project.");
     }
 
+    private static void DiscoverDotNetSolution(MetadataSource source, string text, string fileName)
+    {
+        if (fileName.Contains(CodingAcceptanceCommand.ReportPathPlaceholder, StringComparison.Ordinal))
+        {
+            source.Issue("The solution file name uses reserved command text.");
+            return;
+        }
+
+        var isSlnx = Path.GetExtension(fileName).Equals(".slnx", StringComparison.OrdinalIgnoreCase);
+        if (isSlnx)
+        {
+            XElement? root;
+            try
+            {
+                using var reader = XmlReader.Create(new StringReader(text), new XmlReaderSettings
+                {
+                    DtdProcessing = DtdProcessing.Prohibit,
+                    XmlResolver = null,
+                    MaxCharactersInDocument = MetadataLimit,
+                });
+                root = XDocument.Load(reader).Root;
+            }
+            catch (XmlException)
+            {
+                source.Issue("This .NET solution file could not be parsed.");
+                return;
+            }
+
+            if (root is null || !string.Equals(root.Name.LocalName, "Solution", StringComparison.Ordinal))
+            {
+                source.Issue("Command discovery needs a valid .slnx <Solution> root element.");
+                return;
+            }
+        }
+        else if (!text.Contains("Microsoft Visual Studio Solution File", StringComparison.Ordinal))
+        {
+            source.Issue("This .sln file does not have a recognized Visual Studio solution header.");
+            return;
+        }
+
+        var solutionPath = "./" + fileName;
+        var solutionName = Path.GetFileNameWithoutExtension(fileName);
+        source.Add(ProjectCommandPurpose.Build, "dotnet-sln-build", $"Build {solutionName}",
+            "This folder contains a .NET solution file.",
+            "dotnet", ["build", solutionPath]);
+        source.Add(ProjectCommandPurpose.Test, "dotnet-sln-test", $"Test {solutionName}",
+            "This folder contains a .NET solution file.",
+            "dotnet", ["test", solutionPath, "--logger", "trx;LogFileName=" + CodingAcceptanceCommand.ReportPathPlaceholder],
+            ProjectCommandExpectedEvidence.Trx);
+    }
+
     private static bool IsKnownOutputType(string output) => output.Equals("Exe", StringComparison.OrdinalIgnoreCase)
         || output.Equals("WinExe", StringComparison.OrdinalIgnoreCase) || output.Equals("Library", StringComparison.OrdinalIgnoreCase);
 

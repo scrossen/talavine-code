@@ -217,7 +217,7 @@ public sealed class ConsoleRenderer
                 _atLineStart = true;
                 break;
 
-            case WorkingContextCompactionCompleted { Reason: SwarmCore.Agent.ToolUseEngine.WorkingContextCompactionReason.UserRequested } compacted:
+            case WorkingContextCompactionCompleted { Reason: SwarmCore.Agent.ToolUseEngine.WorkingContextCompactionReason.UserRequested or SwarmCore.Agent.ToolUseEngine.WorkingContextCompactionReason.ModelRequested } compacted:
                 BeginDiagLine();
                 _diag.WriteLine(Paint(compacted.Applied
                     ? $"[context compacted: {compacted.OriginalCharacters:N0} → {compacted.CompactedCharacters:N0} characters]"

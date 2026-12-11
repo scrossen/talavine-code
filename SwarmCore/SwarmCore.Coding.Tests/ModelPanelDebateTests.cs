@@ -22,6 +22,7 @@ public sealed class ModelPanelDebateTests
     /// </summary>
     private sealed class Script : IModelPanelCompletion
     {
+        public Func<CodingLane, string, CancellationToken, Task<string>>? AnswerAsync { get; init; }
         public ConcurrentDictionary<string, Func<string, int, string>> Stances { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, Func<string, string>> Judges { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentQueue<(string Lane, string Model, string Prompt)> Calls { get; } = new();
@@ -37,7 +38,7 @@ public sealed class ModelPanelDebateTests
             }
             if (prompt.Contains("ANSWER A", StringComparison.Ordinal))
                 return Task.FromResult(Judges.TryGetValue(lane.Name, out var judge) ? judge(prompt) : "{\"ranking\":[]}");
-            return Task.FromResult("answer from " + lane.Name);
+            return AnswerAsync?.Invoke(lane, prompt, ct) ?? Task.FromResult("answer from " + lane.Name);
         }
     }
 
@@ -65,6 +66,65 @@ public sealed class ModelPanelDebateTests
 
     private static ModelPanelReviewRequest Compare(string judge, params string[] models)
         => new("Which sort is stable?", Models: models.Select(m => ModelPanelPick.Parse(m)!).ToList(), Judge: ModelPanelPick.Parse(judge));
+
+    [Fact]
+    public async Task Cancelling_half_of_concurrent_panels_drains_their_calls_and_keeps_other_panels_isolated()
+    {
+        const int panels = 24;
+        var tags = Enumerable.Range(0, panels).Select(i => $"[work-{i:D2}]").ToArray();
+        var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0, active = 0, cancelled = 0;
+        var script = new Script
+        {
+            AnswerAsync = async (lane, prompt, token) =>
+            {
+                var tag = Assert.Single(tags, t => prompt.Contains(t, StringComparison.Ordinal));
+                Interlocked.Increment(ref active);
+                if (Interlocked.Increment(ref started) == 2 * panels) allStarted.SetResult();
+                try
+                {
+                    await release.Task.WaitAsync(token);
+                    return $"submission from {lane.Name} for {tag}";
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref cancelled);
+                    throw;
+                }
+                finally { Interlocked.Decrement(ref active); }
+            }
+        };
+        script.Judges[Delta.Name] = _ => """{"ranking":["A","B"],"verdict":"A"}""";
+        var service = Build(script, Alpha, Beta, Delta);
+        using var stopHalf = new CancellationTokenSource();
+        var runs = tags.Select((tag, i) => service.ReviewAsync(
+            Compare(Delta.Name, Alpha.Name, Beta.Name) with { Question = tag },
+            i % 2 == 0 ? stopHalf.Token : CancellationToken.None)).ToArray();
+        try
+        {
+            await allStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(2 * panels, Volatile.Read(ref active));
+            stopHalf.Cancel();
+            foreach (var i in Enumerable.Range(0, panels).Where(i => i % 2 == 0))
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runs[i].WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(panels, Volatile.Read(ref cancelled));
+            Assert.Equal(panels, Volatile.Read(ref active));
+            Assert.DoesNotContain(script.Calls, call => call.Lane == Delta.Name);
+        }
+        finally { release.TrySetResult(); }
+
+        foreach (var i in Enumerable.Range(0, panels).Where(i => i % 2 != 0))
+        {
+            var result = await runs[i].WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("judge", result.Debate?.DecidedBy);
+            Assert.All(result.Answers, answer => Assert.Contains(tags[i], answer.Text));
+            var call = Assert.Single(script.Calls, c => c.Lane == Delta.Name && c.Prompt.Contains(tags[i]));
+            Assert.Single(tags, t => call.Prompt.Contains(t, StringComparison.Ordinal));
+        }
+        Assert.Equal(panels / 2, script.Calls.Count(call => call.Lane == Delta.Name));
+        Assert.Equal(0, Volatile.Read(ref active));
+    }
 
     [Fact]
     public async Task When_the_others_concede_the_models_agree_and_the_judge_is_never_called()
@@ -105,6 +165,8 @@ public sealed class ModelPanelDebateTests
         Assert.True(result.Success, result.Message);
         Assert.Equal("beta", result.Winner);
         Assert.Equal("judge", result.Debate!.DecidedBy);
+        Assert.Equal("judge", result.Decision);
+        Assert.Equal($"Judge delta picked {result.Winner}.", result.Headline);
         Assert.False(result.Debate.Consensus);
         Assert.Equal(["alpha", "beta"], result.Debate.Standing);
         Assert.Equal(2, result.Debate.Rounds); // round 2: alpha and beta both stood, so the debate stopped
@@ -170,6 +232,9 @@ public sealed class ModelPanelDebateTests
         Assert.True(result.Success);
         Assert.Equal("beta", result.Winner);
         Assert.Equal("support", result.Debate!.DecidedBy);
+        Assert.Equal("fallback", result.Decision);
+        Assert.StartsWith("Fallback selected beta.", result.Headline);
+        Assert.Contains("(fallback)", result.Summary);
         Assert.Contains("did not return a usable decision", result.Message);
     }
 

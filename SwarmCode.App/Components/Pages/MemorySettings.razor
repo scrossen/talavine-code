@@ -67,7 +67,7 @@
     </section>
 
     <section class="sc-card" data-settings-md-crystals-section>
-        <h2 class="sc-card__title">Markdown Crystals</h2>
+        <h2 class="sc-card__title">Doc / Knowledge Crystals</h2>
         <p class="sc-card__copy">
             Compiles workspace Markdown files (<span class="sc-mono">MEMORY.md</span>, <span class="sc-mono">AGENTS.md</span>, <span class="sc-mono">docs/*.md</span>)
             into zero-token crystals under <span class="sc-mono">.crystals/</span> for fast lookup and link checks.
@@ -83,7 +83,7 @@
             <span class="sc-toggle__track"></span>
             <span>Auto-compile <span class="sc-mono">.md</span> files on first use</span>
         </label>
-        <p class="sc-muted">Takes effect immediately. Manage compiled crystals in <a href="/actions">Actions</a>.</p>
+        <p class="sc-muted">Takes effect immediately. Manage compiled Crystals in <a href="/crystals">Crystals</a>.</p>
     </section>
 
     <section class="sc-card">
@@ -331,8 +331,8 @@
         var enabled = e.Value is true || (e.Value is string s && bool.TryParse(s, out var parsed) && parsed);
         await Task.Run(() => State.SetAutoCompileMarkdownCrystalsOnFirstUse(enabled));
         Show(enabled
-            ? "Markdown Crystals auto-compile is on: uncompiled .md files compile on first use and read-only crystals refresh when source .md changes."
-            : "Markdown Crystals auto-compile is off: compile .md files manually in Actions; stale crystals will not auto-refresh.", false);
+            ? "Doc / Knowledge Crystals auto-compile is on: uncompiled .md files compile on first use and read-only crystals refresh when source .md changes."
+            : "Doc / Knowledge Crystals auto-compile is off: compile .md files manually in Crystals; stale crystals will not auto-refresh.", false);
     }
 
     private void StartEdit(MemoryFact fact) { _editing = fact.Id; _editText = fact.Text; _confirmForget = null; }

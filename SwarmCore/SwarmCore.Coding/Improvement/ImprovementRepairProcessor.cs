@@ -10,7 +10,8 @@ public interface IImprovementRepairQueue
 }
 
 public sealed record ImprovementRepairProof(bool RegressionFailedOnBase, bool RegressionPassedOnCandidate,
-    bool VerificationGatePassed, string? Commit, string Evidence);
+    bool VerificationGatePassed, string? Commit, string Evidence,
+    string? BranchName = null, string? PullRequestUrl = null);
 
 /// <summary>The host supplies repository isolation, credentials, configured tests and durable coding sessions.</summary>
 public interface IImprovementRepairExecutor
@@ -23,11 +24,21 @@ public sealed class ImprovementRepairProcessor(IImprovementRepairQueue queue, II
 {
     public async Task<ImprovementTicket?> RunOneAsync(string owner, CancellationToken ct, long? resumeTicketId = null, string? product = null)
     {
-        var next = (await queue.ListAsync(ct)).FirstOrDefault(t => t.Stage is ImprovementStage.Reported or ImprovementStage.Reproduced or ImprovementStage.Fixing
+        var list = await queue.ListAsync(ct);
+        var now = DateTimeOffset.UtcNow;
+        var activeFingerprints = list
+            .Where(t => (resumeTicketId is null || t.TicketId != resumeTicketId)
+                && (t.Stage is ImprovementStage.Validated or ImprovementStage.Released
+                    || (t.ClaimExpiresAt is not null && t.ClaimExpiresAt > now)))
+            .Select(t => (t.Report.Product, t.Report.Fingerprint))
+            .ToHashSet();
+
+        var next = list.FirstOrDefault(t => t.Stage is ImprovementStage.Reported or ImprovementStage.Reproduced or ImprovementStage.Fixing
             && (product is null || string.Equals(t.Report.Product, product, StringComparison.Ordinal))
             && (resumeTicketId is null || t.TicketId == resumeTicketId)
-            && (t.ClaimExpiresAt is null || t.ClaimExpiresAt <= DateTimeOffset.UtcNow
-                || (resumeTicketId == t.TicketId && t.ClaimOwner == owner)));
+            && (t.ClaimExpiresAt is null || t.ClaimExpiresAt <= now
+                || (resumeTicketId == t.TicketId && t.ClaimOwner == owner))
+            && !activeFingerprints.Contains((t.Report.Product, t.Report.Fingerprint)));
         if (next is null) return null;
         next = await queue.ClaimAsync(next, owner, ct);
         var proof = await executor.RepairAsync(next, ct);
@@ -41,6 +52,7 @@ public sealed class ImprovementRepairProcessor(IImprovementRepairQueue queue, II
             next = await queue.AdvanceAsync(next, new(next.Revision, ImprovementStage.Reproduced, proof.Evidence), ct);
         if (next.Stage == ImprovementStage.Reproduced)
             next = await queue.AdvanceAsync(next, new(next.Revision, ImprovementStage.Fixing, proof.Evidence), ct);
-        return await queue.AdvanceAsync(next, new(next.Revision, ImprovementStage.Validated, proof.Evidence, proof.Commit), ct);
+        return await queue.AdvanceAsync(next, new(next.Revision, ImprovementStage.Validated, proof.Evidence, proof.Commit,
+            BranchName: proof.BranchName, PullRequestUrl: proof.PullRequestUrl), ct);
     }
 }

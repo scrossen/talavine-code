@@ -1,3 +1,4 @@
+using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.ToolUseEngine;
 
 namespace SwarmCore.Agent.Runtime;
@@ -8,6 +9,19 @@ namespace SwarmCore.Agent.Runtime;
 /// </summary>
 public sealed class TurnEventMapper : ITurnEventMapper
 {
+    internal static bool ContainsRoutePolicyBlock(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is LlmRouteSelectionBlockedException) return true;
+            if (current is AggregateException aggregate
+                && aggregate.InnerExceptions.Any(ContainsRoutePolicyBlock))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     public IEnumerable<TurnEvent> Map(AgentChatEvent engineEvent, TurnMappingContext context)
     {
         switch (engineEvent)
@@ -117,7 +131,13 @@ public sealed class TurnEventMapper : ITurnEventMapper
                 break;
 
             case ErroredEvent errored:
-                yield return new TurnErrored(context.TurnId, errored.Message) { FailureCategory = errored.FailureCategory };
+                yield return new TurnErrored(context.TurnId, errored.Message)
+                {
+                    FailureCategory = errored.FailureCategory,
+                    ErrorKind = errored.IsRoutePolicyBlocked
+                        ? TurnErrorKind.RoutePolicyBlocked
+                        : TurnErrorKind.General,
+                };
                 break;
 
             default:

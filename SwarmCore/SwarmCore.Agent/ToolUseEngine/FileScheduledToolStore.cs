@@ -220,9 +220,22 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
     public async Task<IReadOnlyList<ScheduledToolRecord>> ReadTurnAsync(ToolScheduleIdentity identity, CancellationToken ct)
     {
         var records = new List<ScheduledToolRecord>();
-        await ReadReadableAsync(TurnDirectory(identity), records, ct);
-        await ReadReadableAsync(_root, records, ct);
+        var unreadableRecords = 0;
+        var unreadableDirectories = 0;
+        string? firstErrorType = null;
+        await AccumulateReadableAsync(TurnDirectory(identity), records, ct);
+        await AccumulateReadableAsync(_root, records, ct);
+        ReportUnreadableSummary(unreadableRecords, unreadableDirectories, firstErrorType);
         return records.Where(record => record.Identity == identity).ToArray();
+
+        async Task AccumulateReadableAsync(string dir, List<ScheduledToolRecord> target, CancellationToken token)
+        {
+            var (count, errorType) = await ReadReadableAsync(dir, target, token);
+            if (count <= 0) return;
+            unreadableRecords += count;
+            unreadableDirectories++;
+            firstErrorType ??= errorType;
+        }
     }
 
     /// <summary>Every readable record; unreadable ones are preserved, reported once, and skipped.</summary>
@@ -230,10 +243,23 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
     {
         if (!Directory.Exists(_root)) return [];
         var records = new List<ScheduledToolRecord>();
+        var unreadableRecords = 0;
+        var unreadableDirectories = 0;
+        string? firstErrorType = null;
         foreach (var turn in Directory.EnumerateDirectories(_root).Where(IsTurnDirectory))
-            await ReadReadableAsync(turn, records, ct);
-        await ReadReadableAsync(_root, records, ct);
+            await AccumulateReadableAsync(turn, ct);
+        await AccumulateReadableAsync(_root, ct);
+        ReportUnreadableSummary(unreadableRecords, unreadableDirectories, firstErrorType);
         return records;
+
+        async Task AccumulateReadableAsync(string dir, CancellationToken token)
+        {
+            var (count, errorType) = await ReadReadableAsync(dir, records, token);
+            if (count <= 0) return;
+            unreadableRecords += count;
+            unreadableDirectories++;
+            firstErrorType ??= errorType;
+        }
     }
 
     /// <summary>
@@ -246,8 +272,15 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
     public async Task<int> PruneAsync(DateTimeOffset finishedBefore, CancellationToken ct)
     {
         if (!Directory.Exists(_root)) return 0;
+        var hasLegacy = Directory.EnumerateFiles(_root, "*.json").Any()
+            || Directory.EnumerateFiles(_root, "*.arguments").Any();
+        var candidateTurns = Directory.EnumerateDirectories(_root)
+            .Where(dir => IsTurnDirectory(dir) && Directory.GetLastWriteTimeUtc(dir) < finishedBefore.UtcDateTime)
+            .ToArray();
+        if (!hasLegacy && candidateTurns.Length == 0) return 0;
+
         await using var lease = await AcquireProfileLeaseAsync("", ct);
-        await MigrateLegacyRecordsAsync(ct);
+        var (unreadableRecords, unreadableDirectories, firstErrorType) = await MigrateLegacyRecordsAsync(ct);
         var removed = 0;
         foreach (var turn in Directory.EnumerateDirectories(_root).Where(IsTurnDirectory).ToArray())
         {
@@ -256,15 +289,28 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
             // recent record; only older directories are opened.
             if (Directory.GetLastWriteTimeUtc(turn) >= finishedBefore.UtcDateTime) continue;
             var finished = true;
+            var turnUnreadable = 0;
             foreach (var path in Directory.EnumerateFiles(turn, "*.json"))
             {
-                var record = await TryReadAsync(path, ct);
-                if (record is null || record.UpdatedAtUtc >= finishedBefore || record.State is not
+                var (record, errorType) = await TryReadQuietAsync(path, ct);
+                if (record is null)
+                {
+                    turnUnreadable++;
+                    firstErrorType ??= errorType;
+                    finished = false;
+                    break;
+                }
+                if (record.UpdatedAtUtc >= finishedBefore || record.State is not
                         (ScheduledToolState.Completed or ScheduledToolState.Failed or ScheduledToolState.Cancelled))
                 {
                     finished = false;
                     break;
                 }
+            }
+            if (turnUnreadable > 0)
+            {
+                unreadableRecords += turnUnreadable;
+                unreadableDirectories++;
             }
             if (!finished) continue;
             try
@@ -277,6 +323,7 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
                 // A reader still has a file open; the next sweep retries.
             }
         }
+        ReportUnreadableSummary(unreadableRecords, unreadableDirectories, firstErrorType);
         return removed;
     }
 
@@ -298,49 +345,81 @@ public sealed class FileScheduledToolStore(string directory, IToolJournalProtect
     }
 
     private async Task<ScheduledToolRecord> ReadFileAsync(string path, CancellationToken ct)
+        => DeserializeRecord(protector.Unprotect(await File.ReadAllTextAsync(path, ct)));
+
+    private static ScheduledToolRecord DeserializeRecord(string clear)
     {
-        var record = JsonSerializer.Deserialize<ScheduledToolRecord>(protector.Unprotect(await File.ReadAllTextAsync(path, ct)), Json)
+        var record = JsonSerializer.Deserialize<ScheduledToolRecord>(clear, Json)
             ?? throw new InvalidDataException("Empty tool journal record.");
         if (record.SchemaVersion != 1 || !ValidHash(record.ArgumentsReference))
             throw new InvalidDataException("Unsupported tool journal version/reference.");
         return record;
     }
 
-    private async Task<ScheduledToolRecord?> TryReadAsync(string path, CancellationToken ct)
+    private async Task<(ScheduledToolRecord? Record, string? ErrorType)> TryReadQuietAsync(string path, CancellationToken ct)
     {
-        try { return await ReadFileAsync(path, ct); }
+        try
+        {
+            var raw = await File.ReadAllTextAsync(path, ct);
+            if (!protector.TryUnprotect(raw, out var clear) || string.IsNullOrEmpty(clear))
+                return (null, nameof(InvalidDataException));
+            return (DeserializeRecord(clear), null);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (ReportedUnreadable.TryAdd(path, 0))
-                logger?.LogWarning("Tool journal record {Record} could not be read ({ErrorType}); it was preserved and skipped.",
-                    Path.GetFileName(path), ex.GetType().Name);
-            return null;
+            return (null, ex.GetType().Name);
         }
     }
 
-    private async Task ReadReadableAsync(string directory, List<ScheduledToolRecord> records, CancellationToken ct)
+    private void ReportUnreadableSummary(int recordCount, int directoryCount, string? errorType)
     {
-        if (!Directory.Exists(directory)) return;
+        if (recordCount <= 0) return;
+        if (ReportedUnreadable.TryAdd(_root, 0))
+            logger?.LogWarning(
+                "Skipped {Count} unreadable tool journal record(s) across {DirectoryCount} directory/directories in {Journal} ({ErrorType}); durable records were preserved.",
+                recordCount, directoryCount, Path.GetFileName(_root), errorType ?? "Exception");
+    }
+
+    private async Task<(int UnreadableCount, string? FirstErrorType)> ReadReadableAsync(
+        string directory, List<ScheduledToolRecord> records, CancellationToken ct)
+    {
+        if (!Directory.Exists(directory)) return (0, null);
+        var unreadableCount = 0;
+        string? firstErrorType = null;
         foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
         {
             ct.ThrowIfCancellationRequested();
-            if (await TryReadAsync(path, ct) is { } record) records.Add(record);
+            var (record, errorType) = await TryReadQuietAsync(path, ct);
+            if (record is not null) records.Add(record);
+            else
+            {
+                unreadableCount++;
+                firstErrorType ??= errorType;
+            }
         }
+        return (unreadableCount, firstErrorType);
     }
 
-    private async Task MigrateLegacyRecordsAsync(CancellationToken ct)
+    private async Task<(int UnreadableCount, int DirectoryCount, string? FirstErrorType)> MigrateLegacyRecordsAsync(CancellationToken ct)
     {
-        var unreadable = false;
+        var unreadableCount = 0;
+        string? firstErrorType = null;
         foreach (var legacy in Directory.EnumerateFiles(_root, "*.json").ToArray())
         {
             ct.ThrowIfCancellationRequested();
-            if (await TryReadAsync(legacy, ct) is { } record) MoveLegacyRecord(legacy, record);
-            else unreadable = true;
+            var (record, errorType) = await TryReadQuietAsync(legacy, ct);
+            if (record is not null) MoveLegacyRecord(legacy, record);
+            else
+            {
+                unreadableCount++;
+                firstErrorType ??= errorType;
+            }
         }
         // Shared argument files may still belong to a record this host cannot read.
-        if (unreadable) return;
+        if (unreadableCount > 0) return (unreadableCount, 1, firstErrorType);
         foreach (var arguments in Directory.EnumerateFiles(_root, "*.arguments").ToArray())
             File.Delete(arguments);
+        return (0, 0, null);
     }
 
     private void MoveLegacyRecord(string legacyPath, ScheduledToolRecord record)

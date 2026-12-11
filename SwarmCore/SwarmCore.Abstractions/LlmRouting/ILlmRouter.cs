@@ -231,6 +231,7 @@ public static class LlmReservedExecutionSettings
     /// Never set from model output.
     /// </summary>
     public const string SubscriptionCliWorkingDirectory = "__swarmcore_subscription_cli_working_directory";
+    public const string ToolGatheringReasoningEffort = "__swarmcore_tool_gathering_reasoning_effort";
 
     public static IReadOnlyList<LlmExecutionParameterDiagnostic> GetExecutionParameterDiagnostics(
         IReadOnlyDictionary<string, object>? settings)
@@ -344,6 +345,17 @@ public class LlmRouterOptions
     public Action<ModelScoutProgress, int?>? ModelScoutProgress { get; set; }
     public string? UserId { get; set; }
     public string? SessionId { get; set; }
+    /// <summary>
+    /// Optional prompt-cache / session-affinity key forwarded to supporting cloud providers
+    /// (OpenAI <c>prompt_cache_key</c>, OpenRouter <c>session_id</c>) so iterative turns and
+    /// short prefix-sharing subagents hit the same server-side KV cache replica.
+    /// When omitted, supporting adapters derive a bounded, sanitized key from <see cref="SessionId"/>.
+    /// </summary>
+    public string? PromptCacheKey { get; set; }
+    /// <summary>
+    /// Optional warm-cache hint identifying a route that recently served this session.
+    /// </summary>
+    public ModelScoutWarmRoute? WarmRoute { get; set; }
     /// <summary>
     /// Optional application turn identifier used to correlate recommendation,
     /// selection, and execution audit records for one user-visible turn.
@@ -624,6 +636,10 @@ public class LlmModelSelection
     /// fallback execution remains linked to the primary selection receipt.
     /// </summary>
     public string? FallbackAuditCorrelationId { get; set; }
+
+    /// <summary>True when selected through Model Scout v2's deterministic lane selector.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool SelectedByLaneRouter { get; set; }
 }
 
 /// <summary>
@@ -804,6 +820,14 @@ public interface ILlmRouter
     /// existing test doubles and partial mocks compile without change.
     /// </summary>
     Task<int?> GetRouteContextWindowAsync(string provider, string model, CancellationToken ct = default)
+        => Task.FromResult<int?>(null);
+
+    /// <summary>
+    /// Optional hard input-only wire byte ceiling enforced by the physical
+    /// runtime for <paramref name="provider"/>/<paramref name="model"/>, or
+    /// null when bounded by a combined token context window.
+    /// </summary>
+    Task<int?> GetRouteMaxInputBytesAsync(string provider, string model, CancellationToken ct = default)
         => Task.FromResult<int?>(null);
 
     // ===== Preference Management =====

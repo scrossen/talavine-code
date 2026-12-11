@@ -87,6 +87,9 @@ public sealed class MultiLaneAgentTurnRunner : IAgentTurnRunner
             yield break;
         }
 
+        yield return new Thinking(
+            $"pending:{Guid.NewGuid():N}",
+            "Checking available model routes…");
         var laneSet = await _laneSource.GetLanesAsync(request, ct).ConfigureAwait(false);
         if (laneSet.Lanes.Count == 0)
         {
@@ -250,6 +253,7 @@ public sealed class MultiLaneAgentTurnRunner : IAgentTurnRunner
             TurnErrored? erroredEvent = null;
             TurnAbandoned? abandonedEvent = null;
             var mutatingSucceeded = false;
+            var readOnlySucceeded = 0;
             var blockedCalls = 0;
             var stuck = false;
             var userDeniedAnyTool = false;
@@ -297,10 +301,12 @@ public sealed class MultiLaneAgentTurnRunner : IAgentTurnRunner
                         userDeniedAnyTool |= toolDone.PermissionDeniedByUser;
                         pendingInputs.Remove((toolDone.TurnId, toolDone.ToolCallId), out var inputObj);
 
-                        if (!toolDone.IsError && toolDone.WasDispatched
-                            && toolDone.SideEffect is not (Catalog.ToolSideEffect.ReadOnly or Catalog.ToolSideEffect.ExecutionMetadata))
+                        if (!toolDone.IsError && toolDone.WasDispatched)
                         {
-                            mutatingSucceeded = true;
+                            if (toolDone.SideEffect is not (Catalog.ToolSideEffect.ReadOnly or Catalog.ToolSideEffect.ExecutionMetadata))
+                                mutatingSucceeded = true;
+                            else
+                                readOnlySucceeded++;
                         }
 
                         if (toolDone.WasDispatched && observedCalls.Count < 64)
@@ -317,13 +323,19 @@ public sealed class MultiLaneAgentTurnRunner : IAgentTurnRunner
 
                         if (toolDone.IsError && AgentRepeatedToolCallGuard.IsRecoveryBlock(toolDone.Result))
                         {
-                            blockedCalls++;
-                            if (!hasStrictPin && blockedCalls >= Math.Max(1, _options.StuckAfterBlockedCalls))
+                            var isReadOnlyRepeatRecovery =
+                                toolDone.SideEffect is Catalog.ToolSideEffect.ReadOnly or Catalog.ToolSideEffect.ExecutionMetadata
+                                && toolDone.Result.Contains(AgentRepeatedToolCallGuard.ReadOnlyRepeatMarker, StringComparison.OrdinalIgnoreCase);
+                            if (!(isReadOnlyRepeatRecovery && readOnlySucceeded > 0))
                             {
-                                stuck = true;
-                                yield return toolDone;
-                                attemptCts.Cancel();
-                                continue;
+                                blockedCalls++;
+                                if (!hasStrictPin && blockedCalls >= Math.Max(1, _options.StuckAfterBlockedCalls))
+                                {
+                                    stuck = true;
+                                    yield return toolDone;
+                                    attemptCts.Cancel();
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -362,11 +374,21 @@ public sealed class MultiLaneAgentTurnRunner : IAgentTurnRunner
 
             var finalText = completedEvent?.FinalText;
             var errorMessage = streamFault?.Message ?? erroredEvent?.Message;
-            var nonRecoverableHostError = erroredEvent is { ErrorKind: TurnErrorKind.CompletionValidation or TurnErrorKind.RecoveryUnavailable };
+            var nonRecoverableHostError = erroredEvent is
+                {
+                    ErrorKind: TurnErrorKind.CompletionValidation
+                        or TurnErrorKind.RecoveryUnavailable
+                        or TurnErrorKind.RoutePolicyBlocked
+                }
+                || TurnEventMapper.ContainsRoutePolicyBlock(streamFault);
 
-            if (nonRecoverableHostError && erroredEvent is not null)
+            if (nonRecoverableHostError)
             {
-                yield return erroredEvent;
+                yield return erroredEvent
+                    ?? new TurnErrored(orchestratorTurnId, errorMessage ?? "The route policy blocked this turn.")
+                    {
+                        ErrorKind = TurnErrorKind.RoutePolicyBlocked,
+                    };
                 yield break;
             }
 

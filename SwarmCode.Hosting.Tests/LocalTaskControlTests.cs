@@ -169,7 +169,7 @@ public sealed partial class LocalTaskControlTests : TempDirTest
         new AppPreferencesStore(Paths).Update(p => { p.SetMode(CodingPermissionMode.Ask); p.HandOffOnRefusal = false; });
         await using var runner = new ConversationRunner(services, task.Id, false);
         var control = await runner.AttachLocalControlAsync(task.RepositoryRoot, default);
-        runner.SetPlanMode(true);
+        await runner.SetPlanModeAsync(true);
         var command = Send(await control.ReadAsync(0, default));
         using var disconnect = new CancellationTokenSource();
         var results = await Task.WhenAll(control.ApplyAsync(command, disconnect.Token), control.ApplyAsync(command, default));

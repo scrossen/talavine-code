@@ -79,4 +79,5 @@ public sealed class AgentLaneOptions
     public int StuckAfterBlockedCalls { get; set; } = 2;
     public int LaunchDeclinedMaxRetries { get; set; } = 2;
     public TimeSpan LaunchDeclinedRetryDelay { get; set; } = TimeSpan.FromMilliseconds(1500);
+    public TimeSpan InteractiveScoutTimeout { get; set; } = TimeSpan.FromSeconds(12);
 }

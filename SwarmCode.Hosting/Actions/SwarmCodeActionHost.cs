@@ -1,11 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
-using SwarmCode.Hosting.Procedures;
 using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding;
 using SwarmCore.Coding.Actions;
+using SwarmCore.Coding.Agents;
 using SwarmCore.Coding.Routing;
 using SwarmCore.Coding.Tools.BackgroundShell;
 using SwarmCore.Missions;
@@ -17,7 +17,7 @@ namespace SwarmCode.Hosting.Actions;
 /// to the active workspace's <see cref="BackgroundShellManager"/> so long-running apps keep process-tree containment
 /// and appear with Stop controls.
 /// </summary>
-public sealed class SwarmCodeActionBackgroundStarter(Func<BackgroundShellManager?> resolveManager) : ICodingActionBackgroundStarter
+public sealed class SwarmCodeActionBackgroundStarter(Func<BackgroundShellManager?> resolveManager) : ICodingActionProcessBackgroundStarter
 {
     public async Task<CodingActionBackgroundStartResult> StartAsync(
         string ownerId,
@@ -30,19 +30,39 @@ public sealed class SwarmCodeActionBackgroundStarter(Func<BackgroundShellManager
         var manager = resolveManager()
             ?? throw new InvalidOperationException("Open a workspace before starting a background action.");
 
-        if (replaceExisting)
-        {
-            foreach (var existing in manager.List(ownerId))
-            {
-                if (existing.IsRunning && string.Equals(existing.Name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    manager.Stop(ownerId, existing.Id);
-                }
-            }
-        }
-
+        StopExistingIfRequested(manager, ownerId, name, replaceExisting);
         var info = await manager.StartAsync(ownerId, command, workingDirectory, name, ct).ConfigureAwait(false);
         return new CodingActionBackgroundStartResult(info.Id, info.Name, info.WorkingDirectory);
+    }
+
+    public async Task<CodingActionBackgroundStartResult> StartProcessAsync(
+        string ownerId,
+        string name,
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        bool replaceExisting,
+        IReadOnlySet<string>? allowedSecrets = null,
+        CancellationToken ct = default)
+    {
+        var manager = resolveManager()
+            ?? throw new InvalidOperationException("Open a workspace before starting a background action.");
+
+        StopExistingIfRequested(manager, ownerId, name, replaceExisting);
+        var info = await manager.StartProcessAsync(ownerId, executable, arguments, workingDirectory, name, allowedSecrets, ct).ConfigureAwait(false);
+        return new CodingActionBackgroundStartResult(info.Id, info.Name, info.WorkingDirectory);
+    }
+
+    private static void StopExistingIfRequested(BackgroundShellManager manager, string ownerId, string name, bool replaceExisting)
+    {
+        if (!replaceExisting) return;
+        foreach (var existing in manager.List(ownerId))
+        {
+            if (existing.IsRunning && string.Equals(existing.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                manager.Stop(ownerId, existing.Id);
+            }
+        }
     }
 
     public Task<bool> StopAsync(string ownerId, string shellId, CancellationToken ct = default)
@@ -170,9 +190,6 @@ public sealed class SwarmCodeActionLlmCallback(Func<IServiceProvider?> resolveWo
 /// <summary>Resolves a session's currently selected lane and model from <see cref="WorkspaceSessionCatalog"/>.</summary>
 public sealed class SessionCatalogActionRouteResolver(WorkspaceSessionCatalog sessions) : ICodingActionSessionRouteResolver
 {
-    public (string? Lane, string? Model) Resolve(string? sessionId)
-        => ResolveAsync(sessionId, CancellationToken.None).GetAwaiter().GetResult();
-
     public async Task<(string? Lane, string? Model)> ResolveAsync(string? sessionId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(sessionId)) return (null, null);
@@ -185,6 +202,97 @@ public sealed class SessionCatalogActionRouteResolver(WorkspaceSessionCatalog se
     }
 }
 
+/// <summary>
+/// Bridges <c>ctx.RunAgentAsync(...)</c> from C# Actions to the active workspace's <see cref="AgentTeam"/>,
+/// inheriting session authority, permission mode, depth/fan-out caps, and task model budgets.
+/// </summary>
+public sealed class SwarmCodeActionAgentCallback(Func<AgentTeam?> resolveTeam) : ICodingActionAgentCallback
+{
+    private readonly TimeSpan? _waitTimeoutOverride;
+
+    internal SwarmCodeActionAgentCallback(Func<AgentTeam?> resolveTeam, TimeSpan waitTimeoutOverride)
+        : this(resolveTeam)
+    {
+        _waitTimeoutOverride = waitTimeoutOverride;
+    }
+
+    public async Task<CodingActionAgentResult> RunAgentAsync(CodingActionAgentRequest request, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.SessionId))
+            throw new InvalidOperationException("Run this action from an active session to spawn sub-agents.");
+
+        var team = resolveTeam()
+            ?? throw new InvalidOperationException("Agents are not available in this workspace.");
+
+        var ownerId = request.SessionId;
+        var spawnRequest = new AgentSpawnRequest(
+            request.Task,
+            Title: request.Title,
+            Lane: request.Lane,
+            Model: request.Model,
+            Isolation: request.Isolation,
+            Agent: request.AgentRole,
+            Independent: false);
+
+        var spawned = await team.SpawnAsync(ownerId, spawnRequest, ct).ConfigureAwait(false);
+        var waitTimeout = _waitTimeoutOverride ?? TimeSpan.FromSeconds(Math.Clamp(request.TimeoutSeconds, 10, 600));
+
+        try
+        {
+            var settled = await team.WaitAsync(ownerId, [spawned.Id], all: true, waitTimeout, ct).ConfigureAwait(false);
+            var finalRecord = settled.FirstOrDefault(r => string.Equals(r.Id, spawned.Id, StringComparison.Ordinal))
+                ?? team.Get(spawned.Id)
+                ?? spawned;
+
+            var timedOut = finalRecord.State is AgentState.Queued or AgentState.Running;
+            if (timedOut)
+            {
+                try
+                {
+                    await team.CancelAsync(ownerId, spawned.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort cancellation cleanup when sub-agent wait times out.
+                }
+                finalRecord = team.Get(spawned.Id) ?? finalRecord;
+            }
+
+            var succeeded = !timedOut && finalRecord.State == AgentState.Idle && string.IsNullOrWhiteSpace(finalRecord.Error);
+            var error = timedOut
+                ? $"Sub-agent timed out after {waitTimeout.TotalSeconds:0.##}s and was cancelled."
+                : !string.IsNullOrWhiteSpace(finalRecord.Error)
+                    ? finalRecord.Error
+                    : finalRecord.State == AgentState.Idle
+                        ? null
+                        : $"Sub-agent ended in state '{finalRecord.State}'.";
+            return new CodingActionAgentResult(
+                succeeded,
+                finalRecord.Id,
+                finalRecord.State.ToString().ToLowerInvariant(),
+                finalRecord.Result ?? string.Empty,
+                error,
+                finalRecord.Worktree?.Branch,
+                finalRecord.Worktree?.Path,
+                finalRecord.Turns,
+                finalRecord.ToolCalls);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                await team.CancelAsync(ownerId, spawned.Id, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Best-effort cancellation cleanup when the parent action is stopped.
+            }
+            throw;
+        }
+    }
+}
+
 public static class SwarmCodeActionsRegistration
 {
     public static IServiceCollection AddSwarmCodeActions(this IServiceCollection services, SwarmCodeDataPaths paths)
@@ -194,6 +302,8 @@ public static class SwarmCodeActionsRegistration
             new SwarmCodeActionBackgroundStarter(() => sp.GetService<BackgroundShellManager>()));
         services.TryAddSingleton<ICodingActionLlmCallback>(sp =>
             new SwarmCodeActionLlmCallback(() => sp));
+        services.TryAddSingleton<ICodingActionAgentCallback>(sp =>
+            new SwarmCodeActionAgentCallback(() => sp.GetService<AgentTeam>()));
         services.TryAddSingleton<ICodingActionSessionRouteResolver>(sp =>
             sp.GetService<WorkspaceSessionCatalog>() is { } catalog
                 ? new SessionCatalogActionRouteResolver(catalog)
@@ -201,7 +311,6 @@ public static class SwarmCodeActionsRegistration
         services.TryAddSingleton<ICodingActionCrystalExecutor>(sp =>
             new CodingCrystalActionExecutor(
                 procedureStoreProvider: () => sp.GetService<IAgentProcedureStore>(),
-                shellExecutor: CodingProcedureHostExecutor.ExecuteAsync,
                 permissionPolicyResolver: (workRoot, ct) =>
                     SwarmCodePermissions.PolicyAsync(
                         SwarmCore.Coding.Permissions.CodingPermissionMode.AskRisky,
@@ -215,6 +324,7 @@ public static class SwarmCodeActionsRegistration
 
     private sealed class NullRouteResolver : ICodingActionSessionRouteResolver
     {
-        public (string? Lane, string? Model) Resolve(string? sessionId) => (null, null);
+        public Task<(string? Lane, string? Model)> ResolveAsync(string? sessionId, CancellationToken ct = default)
+            => Task.FromResult<(string?, string?)>((null, null));
     }
 }

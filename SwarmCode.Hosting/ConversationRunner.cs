@@ -263,8 +263,6 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         return true;
     }
 
-    public void SetPlanMode(bool enabled) => SetPlanModeAsync(enabled).GetAwaiter().GetResult();
-
     public Task SetPlanModeAsync(bool enabled) => SavePlanModeAsync(enabled, null);
 
     private Task SavePlanModeAsync(bool enabled, Guid? operation)
@@ -615,6 +613,8 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             if (!fromQueue) ++_runtimeHandoffGeneration;
             _jobRequest = null;
             if (!isContinuation) { _jobAssistance = null; _jobOpinionsObtained = false; }
+            var clearCompletedPlan = !isContinuation && _plan.IsAllCompleted;
+            if (clearCompletedPlan) _plan = ConversationPlan.Empty;
             _jobLocalInferenceOnly = localInferenceOnly || isContinuation && _jobLocalInferenceOnly;
             _turnTask = Task.Run(async () =>
             {
@@ -624,7 +624,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     try
                     {
                         await RunTurnAsync(text, laneName, permissionMode, allowHandOff, modelOverride, isContinuation,
-                            attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId, reportIntake, editorDocument, contextSelection, crystalEvidence).ConfigureAwait(false);
+                            attachments?.ToArray() ?? [], ct, origin, continuation, startGoal, goalId, reportIntake, editorDocument, contextSelection, crystalEvidence, clearCompletedPlan).ConfigureAwait(false);
                     }
                     finally { reportIntake?.TrySetException(new IOException("The report did not reach durable intake.")); }
                 }
@@ -821,6 +821,34 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             }
             // The correction is durable before stopping the worker. Resume never overlaps the old process.
             await PersistAsync().ConfigureAwait(false);
+            if (_services.GetService<SwarmCore.Coding.Outcomes.ITraceOutcomeRecorder>() is { } outcomeRecorder)
+            {
+                var capturedRepo = _activeWorkspaceRoot
+                    ?? _services.GetService<Microsoft.Extensions.Options.IOptions<CodingOptions>>()?.Value.RepositoryRoot;
+                var capturedSummary = original?.OriginalTask ?? steering.OriginalTask ?? "";
+                var capturedCorrection = correction;
+                var capturedConvId = ConversationId;
+                var workspaceResolver = _services.GetService<ICodingWorkspaceResolver>();
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var outcomeRepo = capturedRepo;
+                        if (string.IsNullOrWhiteSpace(outcomeRepo) && workspaceResolver is not null)
+                            outcomeRepo = (await workspaceResolver.ResolveAsync(capturedConvId, CancellationToken.None).ConfigureAwait(false))?.RepositoryRoot;
+                        if (!string.IsNullOrWhiteSpace(outcomeRepo))
+                        {
+                            await outcomeRecorder.RecordAsync(new SwarmCore.Coding.Outcomes.TraceOutcomeInput(
+                                outcomeRepo,
+                                capturedConvId,
+                                SwarmCore.Coding.Outcomes.TraceOutcomeKind.UserSteerCorrection,
+                                capturedSummary,
+                                capturedCorrection), CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch { /* Recording outcome traces is best-effort and must never affect steering. */ }
+                });
+            }
             lock (_gate)
             {
                 if (_disposed || stopGeneration != _stopGeneration) return false;
@@ -1104,7 +1132,7 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
         finally { lock (_gate) _clearing = false; }
     }
 
-    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null, string? crystalEvidence = null)
+    private async Task RunTurnAsync(string text, string? laneName, CodingPermissionMode permissionMode, bool? allowHandOff, string? modelOverride, bool isContinuation, IReadOnlyList<CodingAttachment> attachments, CancellationToken ct, TurnOrigin? origin = null, CodingContinuationContext? continuation = null, bool startGoal = false, Guid? goalId = null, TaskCompletionSource? reportIntake = null, SwarmCore.Coding.Ide.IdeDocumentContext? editorDocument = null, ContextSelection? contextSelection = null, string? crystalEvidence = null, bool clearCompletedPlan = false)
     {
         var result = new TurnResult();
         var started = DateTime.UtcNow;
@@ -1117,6 +1145,12 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
             {
                 await TaskOwnerRecovery.CheckAsync(_services, ConversationId, ct).ConfigureAwait(false);
                 lock (_gate) _taskReady = true;
+            }
+            if (clearCompletedPlan && _plans is not null)
+            {
+                try { await _plans.DeleteAsync(ConversationId, ct).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { _logger.LogDebug(ex, "Could not clear completed plan for {Conversation}", ConversationId); }
             }
             if (RequireOpenedHookSession && !_hookSessionOpened)
                 await RunSessionStartHooksAsync(Entries.OfType<UserEntry>().Skip(1).Any() ? "resume" : "new", ct).ConfigureAwait(false);
@@ -1925,12 +1959,16 @@ public sealed partial class ConversationRunner : IDisposable, IAsyncDisposable
                     if (usage.CostUsd is { } cost) _reportedCost = (_reportedCost ?? 0) + cost;
                     break;
                 case WorkingContextCompactionStarted started:
-                    AddNoticeUnlocked(NoticeKind.Compaction, started.Reason == WorkingContextCompactionReason.UserRequested
-                        ? "Compacting the conversation context as you asked..." : "Compacting conversation context...");
+                    AddNoticeUnlocked(NoticeKind.Compaction, started.Reason switch
+                    {
+                        WorkingContextCompactionReason.UserRequested => "Compacting the conversation context as you asked...",
+                        WorkingContextCompactionReason.ModelRequested => "Checkpointing working context at phase boundary...",
+                        _ => "Compacting conversation context..."
+                    });
                     // PreCompact hooks are informational: they run off this path and cannot hold the compaction.
                     RunHookInBackground(() => SwarmCodeTurnHooks.PreCompactAsync(_services, ConversationId, started.Reason.ToString()));
                     break;
-                case WorkingContextCompactionCompleted { Reason: WorkingContextCompactionReason.UserRequested } compacted:
+                case WorkingContextCompactionCompleted { Reason: WorkingContextCompactionReason.UserRequested or WorkingContextCompactionReason.ModelRequested } compacted:
                     AddNoticeUnlocked(NoticeKind.Compaction, compacted.Applied
                         ? $"Context compacted: {compacted.OriginalCharacters:N0} → {compacted.CompactedCharacters:N0} characters of working history."
                         : "Nothing to compact yet: the conversation is still short enough to send in full.");

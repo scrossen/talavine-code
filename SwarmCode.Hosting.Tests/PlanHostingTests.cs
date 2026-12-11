@@ -108,7 +108,7 @@ public sealed class PlanHostingTests : TempDirTest
         await runner.LoadHistoryAsync();
 
         Assert.False(runner.PlanMode);
-        runner.SetPlanMode(true);
+        await runner.SetPlanModeAsync(true);
         Assert.True(runner.PlanMode);
         Assert.False(runner.PlanAwaitingApproval);
 
@@ -150,10 +150,10 @@ public sealed class PlanHostingTests : TempDirTest
         services.AddSingleton<ICodingTurnOrchestrator>(orchestrator);
         using var provider = services.BuildServiceProvider();
         await using var runner = new ConversationRunner(provider, "conv2");
-        runner.SetPlanMode(true);
+        await runner.SetPlanModeAsync(true);
         await RunToEnd(runner, () => runner.TrySend("Plan the cache change", "api"));
         Assert.True(runner.PlanAwaitingApproval);
-        runner.SetPlanMode(false);
+        await runner.SetPlanModeAsync(false);
         Assert.False(runner.PlanAwaitingApproval);
         await RunToEnd(runner, () => runner.TrySend("Just do it", "api"));
         Assert.False(orchestrator.Requests[1].PlanMode);
@@ -190,5 +190,50 @@ public sealed class PlanHostingTests : TempDirTest
         var store = new InMemoryConversationPlanStore();
         foreach (var tool in PlanTools.Create(store, () => "c"))
             Assert.True(SwarmCore.Coding.Native.HostToolBridgeCatalog.Manifest(SwarmCore.Coding.Native.HostToolBridgeCatalog.McpName(tool.ToolId), tool).ReadOnly, tool.ToolId);
+    }
+
+    [Fact]
+    public async Task New_prompt_clears_previously_completed_plan_but_keeps_unfinished_and_continuation_plans()
+    {
+        var plans = new FileConversationPlanStore(Paths);
+        var orchestrator = new PlanningOrchestrator(plans);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IConversationStore>(new FileConversationStore(Paths));
+        services.AddSingleton(new FileConversationJobStore(Paths));
+        services.AddSingleton<IPermissionBroker>(new UiPermissionBroker());
+        services.AddSingleton<IConversationPlanStore>(plans);
+        services.AddSingleton<ICodingTurnOrchestrator>(orchestrator);
+        using var provider = services.BuildServiceProvider();
+
+        // 1. Seed a fully completed plan from an earlier prompt.
+        await plans.SetAsync("conv-completed", [
+            new("Audit code", PlanItemStatus.Completed),
+            new("Run tests", PlanItemStatus.Completed),
+        ]);
+        await using var runner = new ConversationRunner(provider, "conv-completed");
+        await runner.LoadHistoryAsync();
+        Assert.Equal(2, runner.Plan.Total);
+        Assert.True(runner.Plan.IsAllCompleted);
+
+        // Sending a continuation preserves the completed plan (e.g. review/follow-up continuation on the same work).
+        await RunToEnd(runner, () => runner.TrySend("Continue same work", "api", isContinuation: true));
+        Assert.Equal(2, runner.Plan.Total);
+        Assert.Equal(2, (await plans.GetAsync("conv-completed")).Total);
+
+        // Sending a brand new prompt clears the previously completed plan immediately and from disk.
+        await RunToEnd(runner, () => runner.TrySend("Start a brand new task", "api", isContinuation: false));
+        Assert.Equal(0, runner.Plan.Total);
+        Assert.Equal(0, (await plans.GetAsync("conv-completed")).Total);
+
+        // 2. An unfinished plan (pending/in_progress steps remaining) is preserved on a new prompt.
+        await plans.SetAsync("conv-completed", [
+            new("Step 1", PlanItemStatus.Completed),
+            new("Step 2", PlanItemStatus.Pending),
+        ]);
+        Assert.False(runner.Plan.IsAllCompleted);
+        await RunToEnd(runner, () => runner.TrySend("Keep going on step 2", "api", isContinuation: false));
+        Assert.Equal(2, runner.Plan.Total);
+        Assert.Equal(2, (await plans.GetAsync("conv-completed")).Total);
     }
 }

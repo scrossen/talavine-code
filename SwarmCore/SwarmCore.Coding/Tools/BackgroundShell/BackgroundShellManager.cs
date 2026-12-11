@@ -89,13 +89,23 @@ public sealed partial class BackgroundShellManager : IDisposable, IAsyncDisposab
     public Task<BackgroundShellInfo> StartAsync(string owner, string command, string workingDirectory, string? name = null, CancellationToken ct = default)
         => StartCoreAsync(owner, command, workingDirectory, name, BackgroundShellKind.Agent, null, ct);
 
+    public Task<BackgroundShellInfo> StartProcessAsync(
+        string owner,
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        string? name = null,
+        IReadOnlySet<string>? allowedSecrets = null,
+        CancellationToken ct = default)
+        => StartProcessCoreAsync(owner, executable, arguments, workingDirectory, name, allowedSecrets, ct);
+
     public Task<BackgroundShellInfo> StartUserAsync(string owner, string command, string workingDirectory,
         Func<CancellationToken, Task> validateBeforeLaunch, CancellationToken ct = default)
         => StartCoreAsync(owner, command, workingDirectory, null, BackgroundShellKind.User, validateBeforeLaunch, ct);
 
     public void CheckContainment()
     {
-        if (_ownership is not null) BackgroundShellOwnership.RequireProcessTreeContainment(OperatingSystem.IsWindows());
+        if (_ownership is not null) BackgroundShellOwnership.RequireProcessTreeContainment(BackgroundShellOwnership.IsProcessTreeContainmentSupported);
     }
 
     private async Task<BackgroundShellInfo> StartCoreAsync(string owner, string command, string workingDirectory, string? name,
@@ -128,18 +138,24 @@ public sealed partial class BackgroundShellManager : IDisposable, IAsyncDisposab
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
-            // Hold Windows at stdin until its kill-on-close job is attached. A
-            // process-tree snapshot alone can miss descendants spawned during Stop.
-            var gated = OperatingSystem.IsWindows();
-            var guardedCommand = gated ? "set /p SWARMCODE_BACKGROUND_START= >nul || exit /b 125 & " + expanded : expanded;
+            // Hold the child at stdin until its process-tree containment (Windows kill-on-close job
+            // or Darwin isolated process group + exact marker) is attached and re-validated.
+            var isWindows = OperatingSystem.IsWindows();
+            var isApple = OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst();
+            var gated = isWindows || isApple;
+            var guardedCommand = isWindows
+                ? "set /p SWARMCODE_BACKGROUND_START= >nul || exit /b 125 & " + expanded
+                : isApple
+                    ? "IFS= read -r _swarmcode_start || exit 125; " + expanded
+                    : expanded;
             PlatformShell.SetCommand(start, guardedCommand);
             PlatformShell.UseVerbatimCommandLine(start); // missions are refused above
-            if (gated) start.Arguments = "/d " + start.Arguments; // no AutoRun command before containment
+            if (isWindows) start.Arguments = "/d " + start.Arguments; // no AutoRun command before containment
             PlatformShell.RemoveParentSdkOverrides(start);
             if (validateBeforeLaunch is not null) await validateBeforeLaunch(ct).ConfigureAwait(false);
             var process = await Task.Run(async () =>
             {
-                var child = ChildProcessLauncher.Start(start);
+                var child = ChildProcessLauncher.Start(start, isolateProcessGroup: isApple);
                 ChildProcessLifetimeContainment? containment = null;
                 Process? diagnostics = null;
                 try
@@ -148,8 +164,12 @@ public sealed partial class BackgroundShellManager : IDisposable, IAsyncDisposab
                     {
                         diagnostics = child.AttachDiagnosticsProcess()
                             ?? throw new InvalidOperationException("Could not inspect the background shell for containment.");
-                        containment = ChildProcessLifetimeContainment.Attach(diagnostics, _ownership?.Key(owner) ?? "coding-background-shell", _logger);
-                        // CreateProcess has now acquired its actual working directory, while cmd is still
+                        containment = ChildProcessLifetimeContainment.Attach(
+                            diagnostics,
+                            _ownership?.Key(owner) ?? "coding-background-shell",
+                            _logger,
+                            unixProcessGroupId: isApple ? child.Id : null);
+                        // The shell has now acquired its actual working directory while still
                         // blocked on stdin. A replacement queued after preflight must never execute.
                         if (validateBeforeLaunch is not null) await validateBeforeLaunch(ct).ConfigureAwait(false);
                     }
@@ -189,6 +209,126 @@ public sealed partial class BackgroundShellManager : IDisposable, IAsyncDisposab
         Raise(new(owner, shell.Id, BackgroundShellChangeKind.Started));
         Prune(owner, options.RetainFinishedPerConversation);
         return shell.Info();
+    }
+
+    private async Task<BackgroundShellInfo> StartProcessCoreAsync(
+        string owner,
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        string? name,
+        IReadOnlySet<string>? allowedSecrets,
+        CancellationToken ct)
+    {
+        using var admission = _work is null ? null : await _work.EnterAsync(ct).ConfigureAwait(false);
+        RequireOwner(owner);
+        CheckContainment();
+        if (string.IsNullOrWhiteSpace(executable)) throw new ArgumentException("executable is required.");
+        if (executable.Length > MaxCommandLength || executable.Contains('\0')) throw new ArgumentException("executable is too long or contains a NUL character.");
+        ArgumentNullException.ThrowIfNull(arguments);
+        var displayCommand = SwarmCore.Coding.Actions.CodingActionShell.QuoteCommandLine(executable, arguments);
+        if (displayCommand.Length > MaxCommandLength) throw new ArgumentException("command is too long.");
+        foreach (var arg in arguments)
+        {
+            if (arg is null || arg.Contains('\0'))
+                throw new ArgumentException("argument cannot be null or contain a NUL character.");
+        }
+        if (!Directory.Exists(workingDirectory)) throw new ArgumentException($"Working directory does not exist: {workingDirectory}");
+        if (MissionPrimitiveFence.IsMission)
+            throw new InvalidOperationException("Background shells are not available to mission work; use shell.exec with a timeout.");
+
+        var options = Options;
+        var shell = new Shell(this, NewId(), owner, BackgroundShellKind.Agent, Label(name, displayCommand), displayCommand, workingDirectory, options);
+        Reserve(shell, options);
+
+        try
+        {
+            var rawStore = _credentials();
+            var filteredStore = rawStore is not null && allowedSecrets is not null
+                ? new FilteredCredentialStore(rawStore, allowedSecrets)
+                : rawStore;
+            var secrets = new ShellSecretReferences(filteredStore);
+            var expandedArgs = new string[arguments.Count];
+            for (var i = 0; i < arguments.Count; i++)
+                expandedArgs[i] = await secrets.ExpandAsync(arguments[i], ct).ConfigureAwait(false) ?? arguments[i];
+            await secrets.ThrowIfMissingAsync(ct).ConfigureAwait(false);
+
+            var start = new ProcessStartInfo
+            {
+                FileName = executable,
+                WorkingDirectory = workingDirectory,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            foreach (var arg in expandedArgs)
+                start.ArgumentList.Add(arg);
+            PlatformShell.RemoveParentSdkOverrides(start);
+
+            var process = await Task.Run(() =>
+            {
+                var child = ChildProcessLauncher.Start(start);
+                ChildProcessLifetimeContainment? containment = null;
+                Process? diagnostics = null;
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        diagnostics = child.AttachDiagnosticsProcess()
+                            ?? throw new InvalidOperationException("Could not inspect the background process for containment.");
+                        containment = ChildProcessLifetimeContainment.Attach(diagnostics, _ownership?.Key(owner) ?? "coding-background-shell", _logger);
+                    }
+                    shell.OwnContainment(containment, diagnostics);
+                    containment = null;
+                    diagnostics = null;
+                    return child;
+                }
+                catch
+                {
+                    shell.Stop();
+                    containment?.Dispose();
+                    diagnostics?.Dispose();
+                    try { child.Kill(entireProcessTree: true); } catch { }
+                    child.Dispose();
+                    throw;
+                }
+            }, ct).ConfigureAwait(false);
+            shell.Attach(process, secrets);
+        }
+        catch
+        {
+            lock (_gate) _shells.Remove(shell.Id);
+            Raise(new(owner, shell.Id, BackgroundShellChangeKind.Removed));
+            throw;
+        }
+
+        bool killNow;
+        lock (_gate) killNow = _disposed;
+        if (killNow) { shell.Stop(); throw new ObjectDisposedException(nameof(BackgroundShellManager)); }
+        _logger.LogInformation("Background process {ShellId} started for {Owner} in {Directory}", shell.Id, owner, workingDirectory);
+        Raise(new(owner, shell.Id, BackgroundShellChangeKind.Started));
+        Prune(owner, options.RetainFinishedPerConversation);
+        return shell.Info();
+    }
+
+    private sealed class FilteredCredentialStore(ICredentialStore inner, IReadOnlySet<string> allowed) : ICredentialStore
+    {
+        private bool IsAllowed(string name) => allowed.Contains(name);
+        public Task SetAsync(string name, string secret, CancellationToken ct = default)
+            => throw new NotSupportedException();
+        public Task<string?> GetAsync(string name, CancellationToken ct = default)
+            => IsAllowed(name) ? inner.GetAsync(name, ct) : Task.FromResult<string?>(null);
+        public Task<bool> HasAsync(string name, CancellationToken ct = default)
+            => IsAllowed(name) ? inner.HasAsync(name, ct) : Task.FromResult(false);
+        public Task DeleteAsync(string name, CancellationToken ct = default)
+            => throw new NotSupportedException();
+        public async Task<IReadOnlyList<string>> ListNamesAsync(CancellationToken ct = default)
+        {
+            var all = await inner.ListNamesAsync(ct).ConfigureAwait(false);
+            return all.Where(IsAllowed).ToArray();
+        }
     }
 
     /// <summary>

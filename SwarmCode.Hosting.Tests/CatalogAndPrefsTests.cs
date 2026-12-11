@@ -53,6 +53,23 @@ public class WorkspaceSessionCatalogTests : TempDirTest
         Assert.NotNull(await first.GetAsync(b.Id));
     }
 
+    [Fact]
+    public async Task SetPinned_PersistsAndClears()
+    {
+        var catalog = new WorkspaceSessionCatalog(Paths);
+        var session = await catalog.CreateAsync(Repo("pinned-repo"));
+
+        await catalog.SetPinnedAsync(session.Id, true);
+        var pinned = (await new WorkspaceSessionCatalog(Paths).GetAsync(session.Id))!;
+        Assert.True(pinned.IsPinned);
+        Assert.NotNull(pinned.PinnedUtc);
+
+        await catalog.SetPinnedAsync(session.Id, false);
+        var unpinned = (await new WorkspaceSessionCatalog(Paths).GetAsync(session.Id))!;
+        Assert.False(unpinned.IsPinned);
+        Assert.Null(unpinned.PinnedUtc);
+    }
+
     [WindowsJobFileFact]
     public async Task A_brief_reader_lock_does_not_lose_a_rename_or_restore_a_deleted_session()
     {

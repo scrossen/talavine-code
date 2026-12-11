@@ -45,7 +45,11 @@ public sealed record PlaybookGuidedCoach(
     IReadOnlyList<PlaybookCopyChip> CopyChips,
     IReadOnlyList<PlaybookCheckItem> Checks,
     string CheckButtonLabel = "Check & advance",
-    bool CanAutoAdvance = true);
+    bool CanAutoAdvance = true)
+{
+    public IReadOnlyList<PlaybookSetupGuide> SetupGuides { get; init; } = [];
+    public IReadOnlyList<PlaybookSetupGuide> VerifierGuides { get; init; } = [];
+}
 
 /// <summary>
 /// Per-domain live posture snapshot passed to <see cref="PlaybookGuidedCoachBuilder.ForOutreachDnsStep"/>.
@@ -58,7 +62,8 @@ public sealed record OutreachDomainCoachStatus(
     bool DkimOk,
     bool DmarcOk,
     bool RedirectOk,
-    IReadOnlyList<RecommendedDnsRecord> RecommendedRecords);
+    IReadOnlyList<RecommendedDnsRecord> RecommendedRecords,
+    bool WasChecked = true);
 
 /// <summary>
 /// Builds clean, generic, secret-free <see cref="PlaybookGuidedCoach"/> coaching packets for any tenant workspace.
@@ -134,7 +139,7 @@ public static class PlaybookGuidedCoachBuilder
         IReadOnlyList<string> savedSecondaryDomains)
     {
         var hasPrimary = !string.IsNullOrWhiteSpace(primaryDomain);
-        var hasSecondary = savedSecondaryDomains.Count > 0;
+        var hasSecondary = savedSecondaryDomains.Count >= 2;
         var cleanPrimary = primaryDomain?.Trim();
         var topSuggestion = suggestedLookalikes.FirstOrDefault(s => !string.IsNullOrWhiteSpace(s))
                             ?? (hasPrimary ? $"get{cleanPrimary}" : "getyourcompany.com");
@@ -152,7 +157,7 @@ public static class PlaybookGuidedCoachBuilder
                 hasSecondary,
                 hasSecondary
                     ? $"{savedSecondaryDomains.Count} domain(s): {string.Join(", ", savedSecondaryDomains)}"
-                    : "Register 1–3 inexpensive .com lookalike domains and add them below.")
+                    : "Register 2–3 inexpensive .com lookalike domains and add them below.")
         };
 
         var links = new List<PlaybookExternalLink>();
@@ -168,29 +173,25 @@ public static class PlaybookGuidedCoachBuilder
             var s = suggestedLookalikes[i];
             AddSafeChip(chips, $"Lookalike #{i + 1}", s, "Register at Porkbun/Namecheap/Cloudflare, then paste into Secondary outreach domains below.");
         }
-        AddSafeChip(chips, "SmarterASP Nameservers", "ns1.site4now.net, ns2.site4now.net, ns3.site4now.net", "Optional: point registrar nameservers here if hosting outreach domains on SmarterASP.NET.");
 
         var instructions = new List<string>
         {
-            hasPrimary
-                ? $"Your main domain ({cleanPrimary}) is already shielded from cold email."
-                : "Enter your main company domain (the one you use for normal client email and invoices) so CRM protects it.",
-            $"Open one of the registrar buttons below to register 1–3 separate lookalike domains (for example {topSuggestion}).",
-            "After buying the domains, paste them comma-separated into the Secondary outreach domains box below.",
-            "Click 'Save, check & advance' to register them and move straight to DNS & 301 redirect setup."
+            "Already own a spare domain? Use that name below. Your everyday website stays in the primary domain field.",
+            $"Need a new domain? Open a registrar below and search for an available name, for example {topSuggestion}. Check the first-year and renewal prices before you buy.",
+            "When the domain appears in your registrar account, enter its name below, choose the company that will host its email, and click Save, check & advance."
         };
 
         var headline = hasPrimary && hasSecondary
-            ? "Primary domain shielded & secondary lookalike domains registered"
+            ? "Main domain protected & extra sending domains saved"
             : hasPrimary
-                ? $"Pick and register 1–3 secondary lookalike domains (keeping {cleanPrimary} safe)"
-                : "Shield your main domain and add 1–3 lookalike sending domains";
+                ? $"Pick 2–3 extra domains (to protect {cleanPrimary})"
+                : "Protect your main domain & add 2–3 extra domains";
 
         var whatToDo = hasPrimary && hasSecondary
-            ? "Step 1 checks pass — click Check & advance or inspect Step 2."
+            ? "Step 1 looks good — click Save, check & advance."
             : hasPrimary
-                ? "Buy 1–3 lookalike domains at your registrar, paste them below, and click Save, check & advance."
-                : "Confirm your main domain and add 1–3 lookalike domains below.";
+                ? "Add 2–3 extra lookalike domains below so outreach emails don't touch your main business inbox."
+                : "Confirm your main website domain and add 2–3 extra domains below.";
 
         return new PlaybookGuidedCoach(
             Headline: headline,
@@ -200,7 +201,7 @@ public static class PlaybookGuidedCoachBuilder
             CopyChips: chips,
             Checks: checks,
             CheckButtonLabel: "Save, check & advance",
-            CanAutoAdvance: true);
+            CanAutoAdvance: true) { SetupGuides = OutreachSetupGuides.Domains(links) };
     }
 
     public static PlaybookGuidedCoach ForOutreachDnsStep(
@@ -217,23 +218,14 @@ public static class PlaybookGuidedCoachBuilder
             checks.Add(new PlaybookCheckItem(
                 $"{d.Domain} ({d.ProviderLabel})",
                 allOk,
-                allOk
+                !d.WasChecked ? "Waiting for the first DNS check." : allOk
                     ? "MX, SPF, DKIM, DMARC, and 301 redirect verified live."
                     : $"MX:{Flag(d.MxOk)} · SPF:{Flag(d.SpfOk)} · DKIM:{Flag(d.DkimOk)} · DMARC:{Flag(d.DmarcOk)} · 301->{cleanPrimary}:{Flag(d.RedirectOk)}"));
 
-            foreach (var rec in d.RecommendedRecords.Take(4))
+            foreach (var rec in d.RecommendedRecords.Where(r => r.HasCopyableValue))
             {
-                var copyValue = rec.RecordType.Contains("Redirect", StringComparison.OrdinalIgnoreCase)
-                    ? rec.Value
-                    : rec.Value;
-                if (IsSafeNonSecretValue(copyValue) && !copyValue.StartsWith("Generate your ", StringComparison.OrdinalIgnoreCase) && !copyValue.StartsWith("Publish ", StringComparison.OrdinalIgnoreCase))
-                {
-                    AddSafeChip(
-                        chips,
-                        $"{d.Domain} {rec.RecordType} ({rec.HostName})",
-                        copyValue,
-                        $"{rec.Purpose} Host: {rec.HostName}");
-                }
+                AddSafeChip(chips, $"{d.Domain} {rec.RecordType} ({rec.HostName})", rec.Value,
+                    $"{rec.Purpose} Host: {rec.HostName}");
             }
         }
 
@@ -253,24 +245,22 @@ public static class PlaybookGuidedCoachBuilder
 
         var instructions = new List<string>
         {
-            "Open the DNS dashboard for each secondary lookalike domain (Cloudflare, Porkbun, Namecheap, or SmarterASP.NET).",
-            "Add your mail provider's MX record, then copy-paste the TXT SPF and TXT _dmarc chips below.",
-            "Enable 2048-bit DKIM signing in Google Workspace Admin or Microsoft 365 Defender and publish that DKIM record in DNS.",
-            $"Set a 301 HTTPS redirect from each secondary domain straight to https://{cleanPrimary}/ so anyone checking the domain lands on your real site.",
-            "Click 'Check DNS & advance' — CRM tests live DNS and 301 redirects automatically."
+            "Pick where your extra domain lives below and open its settings in a new tab.",
+            $"Copy and paste the email settings chips below, plus a web forward so visitors go straight to https://{cleanPrimary}/.",
+            "Come back here and click Check DNS & advance — we test everything for you automatically."
         };
 
         return new PlaybookGuidedCoach(
-            Headline: "Verify MX, SPF, DKIM, DMARC & 301 redirects",
+            Headline: "Set up email records & website forward on your extra domain",
             WhatToDoNow: domains.Count == 0
-                ? "Add at least one secondary domain in Step 1 first."
-                : "Copy the DNS records below into your domain host, then click Check DNS & advance.",
+                ? "Add at least one extra domain in Step 1 first, then come back here so we can check it automatically."
+                : "Open your domain host below, paste the ready-made records, then click Check DNS & advance.",
             NumberedInstructions: instructions,
             ExternalLinks: links,
             CopyChips: chips,
             Checks: checks,
             CheckButtonLabel: "Check DNS & advance",
-            CanAutoAdvance: true);
+            CanAutoAdvance: true) { SetupGuides = OutreachSetupGuides.Dns(cleanPrimary, domains) };
     }
 
     public static PlaybookGuidedCoach ForOutreachMailboxesStep(
@@ -291,12 +281,7 @@ public static class PlaybookGuidedCoachBuilder
         AddSafeLink(links, "Google App Passwords", "https://myaccount.google.com/apppasswords", "Turn on 2-Step Verification per mailbox, then create a 16-character App Password.");
         AddSafeLink(links, "Microsoft 365 Admin Center", "https://admin.microsoft.com/", "Create mailboxes and enable Authenticated SMTP per user.");
 
-        var chips = new List<PlaybookCopyChip>
-        {
-            new("Google IMAP host & port", "imap.gmail.com:993", "Already pre-selected when you choose Google Workspace in Cold Outreach."),
-            new("Google SMTP host & port", "smtp.gmail.com:587", "Already pre-selected when you choose Google Workspace in Cold Outreach."),
-            new("Microsoft 365 IMAP & SMTP", "outlook.office365.com:993 / smtp.office365.com:587", "Auto-filled when you choose Microsoft 365.")
-        };
+        var chips = new List<PlaybookCopyChip>();
         foreach (var d in secondaryDomains.Take(2))
         {
             AddSafeChip(chips, $"Example mailbox ({d})", $"hello@{d}", "Sample first sender address on this secondary domain.");
@@ -304,23 +289,22 @@ public static class PlaybookGuidedCoachBuilder
 
         var instructions = new List<string>
         {
-            "Create 2–3 real mailboxes on each secondary domain in Google Workspace or Microsoft 365 (keep daily volume at 25–30/day per inbox).",
-            "Generate an App Password for each Google Workspace mailbox (or enable Authenticated SMTP on Microsoft 365).",
-            "Open the encrypted mailbox vault in Cold Outreach (/business/outreach) — never paste passwords into chat — save each mailbox and click Test Connection.",
-            "Come back here and click 'Test mailboxes & advance' to verify live authentication."
+            "Create 2–3 real user mailboxes on each secondary domain. For six mailboxes, use two domains with three each or three domains with two each.",
+            "Open the mailbox setup form and connect the new address.",
+            "Come back here and click Test mailboxes & advance to confirm they connect."
         };
 
         return new PlaybookGuidedCoach(
-            Headline: "Connect & test secondary-domain sending mailboxes",
+            Headline: "Create and connect your sending mailboxes",
             WhatToDoNow: authenticatedCount > 0
-                ? "Authenticated sending mailbox verified — ready to advance."
-                : "Create mailboxes on your secondary domain, save their app passwords in the encrypted vault, then click Test mailboxes & advance.",
+                ? "Sending mailbox connected and tested — ready to move on."
+                : "Choose the company that hosts your email. Keep this guide open while you create the mailbox in another tab.",
             NumberedInstructions: instructions,
             ExternalLinks: links,
             CopyChips: chips,
             Checks: checks,
             CheckButtonLabel: "Test mailboxes & advance",
-            CanAutoAdvance: true);
+            CanAutoAdvance: true) { SetupGuides = OutreachSetupGuides.Mailboxes(secondaryDomains) };
     }
 
     public static PlaybookGuidedCoach ForOutreachWarmupStep(
@@ -340,8 +324,8 @@ public static class PlaybookGuidedCoachBuilder
                 warmupDone
                     ? $"Completed {requiredWarmupDays}-day warmup ramp."
                     : authenticatedCount > 0
-                        ? $"Warmup active: Day {Math.Max(1, warmupDay)} of {requiredWarmupDays}. You can draft your campaign in Step 5 while warmup runs."
-                        : $"Requires an authenticated mailbox in Step 3 before starting the {requiredWarmupDays}-day ramp."),
+                        ? $"Warmup active: Day {Math.Max(1, warmupDay)} of {requiredWarmupDays}. You can build your lead list in Step 5 while warmup runs."
+                        : $"Requires an authenticated mailbox in Step 2 before starting the {requiredWarmupDays}-day ramp."),
             new(
                 "Email hygiene verifier key",
                 !needsVerifier,
@@ -351,33 +335,33 @@ public static class PlaybookGuidedCoachBuilder
         };
 
         var links = new List<PlaybookExternalLink>();
-        AddSafeLink(links, "Open CRM Data Providers Vault", dataProvidersUrl, "Paste your email-verifier API key securely (never in chat).", isPrimary: needsVerifier);
+        AddSafeLink(links, "Open CRM Data Providers Vault", dataProvidersUrl, "Connect the verifier to this workspace.", isPrimary: needsVerifier);
         AddSafeLink(links, "MillionVerifier (Email Hygiene)", "https://www.millionverifier.com/", "Low-cost bounce verification (~$3 per 1,000 leads).");
         AddSafeLink(links, "ZeroBounce", "https://www.zerobounce.net/", "Alternative bulk email verifier.");
         AddSafeLink(links, "Hunter Email Verifier", "https://hunter.io/email-verifier", "Verify business addresses before queueing outreach.");
 
         var instructions = new List<string>
         {
-            "Keep peer warmup running so every new sending inbox builds sender reputation gradually over 14–21 days.",
+            "Choose a warmup service and check each connected mailbox for 14–21 days. Monitor replies, bounces and provider warnings.",
             needsVerifier
-                ? "Create an API key in MillionVerifier, ZeroBounce, or Hunter and save it in CRM Data Providers (using the button below)."
-                : "Your email-verification gate is satisfied.",
-            "Click 'Check warmup & advance' — if warmup is still counting up to Day 14, click Step 5 above to prepare your plain-text sequence right away."
+                ? "Save a free/low-cost verifier key (MillionVerifier, ZeroBounce, or Hunter) in Data Providers so bad emails get blocked before sending."
+                : "Your email bounce-checker key is already connected.",
+            "Click Check warmup & advance — while warmup finishes, you can build your lead list in Step 5."
         };
 
         return new PlaybookGuidedCoach(
-            Headline: "Warm up inboxes (14–21 days) & enable bounce protection",
+            Headline: "Warm up your sending inboxes for 14–21 days",
             WhatToDoNow: warmupDone && !needsVerifier
-                ? "Warmup and verification gates passed — click Check & advance."
+                ? "Warmup and bounce protection are ready — click Check warmup & advance."
                 : needsVerifier
-                    ? "Save your email-verifier API key in Data Providers while warmup runs."
-                    : $"Warmup is on Day {Math.Max(1, warmupDay)} of {requiredWarmupDays}. Feel free to jump to Step 5 to draft your sequence.",
+                    ? "Add an email-checker key in Data Providers while your mailbox warms up."
+                    : $"Warmup is on Day {Math.Max(1, warmupDay)} of {requiredWarmupDays}. You can verify leads in Step 5 while you wait.",
             NumberedInstructions: instructions,
             ExternalLinks: links,
             CopyChips: [],
             Checks: checks,
             CheckButtonLabel: "Check warmup & advance",
-            CanAutoAdvance: true);
+            CanAutoAdvance: true) { SetupGuides = OutreachSetupGuides.Warmup, VerifierGuides = OutreachSetupGuides.Verifiers() };
     }
 
     public static PlaybookGuidedCoach ForOutreachCampaignStep(bool hasCampaign, string? campaignName, int stepCount)
@@ -394,22 +378,22 @@ public static class PlaybookGuidedCoachBuilder
 
         var instructions = new List<string>
         {
-            "Review or adjust the pre-filled Campaign name, Target audience, and Core customer pain point below.",
-            "CRM generates a 3-step plain-text sequence (<75 words per email, no HTML or tracking pixels) saved in Review mode so nothing sends without approval.",
-            "Click 'Draft sequence & advance' to generate and move directly to lead import & verification."
+            "Name one problem your buyer faces, explain your offer in one sentence, and finish with a short question. Keep the message under 75 words.",
+            "Use plain text and turn off open tracking. First emails rotate across eligible inboxes. Follow-ups keep the same sender. Review replies and bounces before increasing volume.",
+            "Click Draft sequence & advance."
         };
 
         return new PlaybookGuidedCoach(
-            Headline: "Draft a 3-step plain-text sequence in Review mode",
+            Headline: "Write 3 short follow-up emails (held for your approval)",
             WhatToDoNow: hasCampaign
-                ? "Plain-text sequence saved in Review — click Check & advance."
-                : "Describe who you are writing to and their main problem, then click Draft sequence & advance.",
+                ? "Your 3-email draft is saved in Review — click Draft sequence & advance."
+                : "Tell us who you want to reach and what problem you solve, then click Draft sequence & advance.",
             NumberedInstructions: instructions,
             ExternalLinks: [],
             CopyChips: [],
             Checks: checks,
             CheckButtonLabel: "Draft sequence & advance",
-            CanAutoAdvance: true);
+            CanAutoAdvance: true) { SetupGuides = OutreachSetupGuides.Launch };
     }
 
     public static PlaybookGuidedCoach ForOutreachLeadsBatchStep(
@@ -421,8 +405,8 @@ public static class PlaybookGuidedCoachBuilder
     {
         var checks = new List<PlaybookCheckItem>
         {
-            new("Plain-text campaign exists", hasCampaign, hasCampaign ? "Campaign ready for lead import." : "Draft your sequence in Step 5 first."),
-            new("Verified leads & Review batch queued", hasReadyLeads, hasReadyLeads ? $"{readyCount} ready lead(s), {preparedCount} draft(s) queued for Review." : "Import researched CRM prospects or paste CSV rows below.")
+            new("Lead list created", hasCampaign, hasCampaign ? "Your campaign can accept contacts." : "Import your first contacts to create a list in Review."),
+            new("Verified lead list", hasReadyLeads, hasReadyLeads ? $"{readyCount} ready lead(s), {preparedCount} already queued." : "Import prospects or paste CSV rows, then verify their addresses.")
         };
 
         var links = new List<PlaybookExternalLink>();
@@ -435,22 +419,22 @@ public static class PlaybookGuidedCoachBuilder
 
         var instructions = new List<string>
         {
-            "Choose whether to pull existing researched prospects from CRM and/or paste optional CSV rows.",
-            "Click 'Verify leads & prepare Review batch' — CRM automatically screens out disposable, catch-all, role, and suppressed emails.",
-            "Open the Review queue to approve your first batch with one click."
+            "Pull in prospects already saved in CRM or paste a short CSV list.",
+            "Choose Verify lead list. Invalid, unknown and catch-all addresses stay out of the sending list.",
+            "Open Write & review to draft the first email."
         };
 
         return new PlaybookGuidedCoach(
-            Headline: "Import leads, run bounce hygiene & queue your first Review batch",
+            Headline: "Find buyers and verify their email addresses",
             WhatToDoNow: hasReadyLeads
-                ? "Verified leads are ready in your Review queue."
-                : "Choose your lead source below and click Verify leads & prepare Review batch.",
+                ? $"{readyCount} ready leads and {preparedCount} drafts waiting for review."
+                : "Pick a lead source and choose Verify lead list.",
             NumberedInstructions: instructions,
             ExternalLinks: links,
             CopyChips: chips,
             Checks: checks,
-            CheckButtonLabel: "Verify leads & prepare batch",
-            CanAutoAdvance: true);
+            CheckButtonLabel: "Verify lead list",
+            CanAutoAdvance: true) { SetupGuides = [OutreachSetupGuides.Prospecting, OutreachSetupGuides.Apollo, OutreachSetupGuides.SalesNavigator], VerifierGuides = OutreachSetupGuides.Verifiers() };
     }
 
     public static PlaybookGuidedCoach ForWebsiteStorefrontStep(
@@ -508,7 +492,7 @@ public static class PlaybookGuidedCoachBuilder
                     : "Copy your workspace webhook URL into Stripe Dashboard, then paste the whsec_ secret into CRM Website Settings.";
                 checks.Add(new("Stripe webhook signing secret saved", stripeConfigured, stripeConfigured ? "Paid Stripe orders and refunds sync into CRM automatically." : "Awaiting your whsec_ signing secret in Website Settings."));
                 AddSafeLink(links, "Open Stripe Webhooks Dashboard", "https://dashboard.stripe.com/webhooks", "Add endpoint -> paste URL chip -> copy Signing secret (whsec_...).", isPrimary: !completed);
-                AddSafeLink(links, "Open Encrypted Vault (Website Settings)", settingsWebsiteUrl ?? string.Empty, "Paste your whsec_... signing secret here — never in chat.", isPrimary: false);
+                AddSafeLink(links, "Open Encrypted Vault (Website Settings)", settingsWebsiteUrl ?? string.Empty, "Save the signing secret for this workspace.", isPrimary: false);
                 AddSafeChip(chips, "Stripe Webhook URL", stripeWebhookUrl, "Stripe Dashboard -> Developers -> Webhooks -> Endpoint URL");
                 AddSafeChip(chips, "Stripe Events to Select", "checkout.session.completed, checkout.session.async_payment_succeeded, invoice.paid, customer.subscription.deleted, charge.refunded", "Select all 5 events in Stripe.");
                 instructions.Add("Copy the Stripe Webhook URL chip below and open Stripe Webhooks Dashboard.");
@@ -596,7 +580,7 @@ public static class PlaybookGuidedCoachBuilder
                     ? "Support intake channel verified."
                     : "Connect your shared support@ mailbox in Agents (/agents), or use web-form-only intake if tickets come from your site.";
                 checks.Add(new("Support intake channel configured", completed, completed ? "Configured and active." : "Connect an email mailbox in Agents, or confirm web-form-only intake."));
-                AddSafeLink(links, "Open CRM Agents Vault", agentsUrl ?? string.Empty, "Connect support@ via Google OAuth or IMAP/SMTP password (never in chat).", isPrimary: !completed);
+                AddSafeLink(links, "Open CRM Agents Vault", agentsUrl ?? string.Empty, "Connect support@ via Google OAuth or IMAP/SMTP password in the connection form.", isPrimary: !completed);
                 instructions.Add("To poll a shared support@ mailbox automatically, open CRM Agents and connect your support agent via Gmail/Microsoft OAuth or IMAP/SMTP.");
                 instructions.Add("Once connected (or if you prefer website-form tickets for now), click Check & advance.");
                 buttonLabel = "Check intake & advance";

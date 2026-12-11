@@ -26,11 +26,11 @@ public sealed class MarkdownCrystalsPageTests
         await using var context = new BunitContext();
         context.Services.AddSingleton(state);
 
-        var view = context.Render<SwarmCode.App.Tests.Components.Actions>();
+        var view = context.Render<SwarmCode.App.Tests.Components.Crystals>();
         view.WaitForAssertion(() =>
         {
             var section = view.Find("[data-md-crystals-section]");
-            Assert.Contains("Markdown Crystals", section.TextContent);
+            Assert.Contains("Doc / Knowledge Crystals", section.TextContent);
             var checkbox = Assert.IsAssignableFrom<IHtmlInputElement>(view.Find("input[data-md-crystals-autocompile]"));
             Assert.True(checkbox.IsChecked);
             Assert.True(state.Preferences.Current.AutoCompileMarkdownCrystalsOnFirstUse);
@@ -76,7 +76,7 @@ public sealed class MarkdownCrystalsPageTests
         await using var context = new BunitContext();
         context.Services.AddSingleton(state);
 
-        var view = context.Render<SwarmCode.App.Tests.Components.Actions>();
+        var view = context.Render<SwarmCode.App.Tests.Components.Crystals>();
         view.WaitForElement("[data-md-crystal-path]");
 
         // 1. Compile MEMORY.md from the UI -> creates .crystals/memory.crystal.json and shows Fresh badge.
@@ -154,7 +154,7 @@ public sealed class MarkdownCrystalsPageTests
         view.WaitForAssertion(() =>
         {
             var section = view.Find("[data-settings-md-crystals-section]");
-            Assert.Contains("Markdown Crystals", section.TextContent);
+            Assert.Contains("Doc / Knowledge Crystals", section.TextContent);
             var checkbox = Assert.IsAssignableFrom<IHtmlInputElement>(view.Find("input[data-settings-md-crystals-autocompile]"));
             Assert.True(checkbox.IsChecked);
             Assert.True(state.Preferences.Current.AutoCompileMarkdownCrystalsOnFirstUse);
@@ -205,7 +205,7 @@ public sealed class MarkdownCrystalsPageTests
         await using var context = new BunitContext();
         context.Services.AddSingleton(state);
 
-        var view = context.Render<SwarmCode.App.Tests.Components.Actions>();
+        var view = context.Render<SwarmCode.App.Tests.Components.Crystals>();
         view.WaitForElement("[data-md-crystal-path]");
 
         // 1. Compile procedural runbook from UI.

@@ -7,6 +7,7 @@ public static class SecretKinds
     public const string ApiKey = "api-key";
     public const string Password = "password";
     public const string Token = "token";
+    public const string Totp = "totp";
 }
 
 /// <summary>

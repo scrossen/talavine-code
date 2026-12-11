@@ -184,10 +184,20 @@ public sealed class Repl
     /// </summary>
     private async Task RunPanelReviewAsync(string arguments)
     {
+        var paths = DataPaths ?? Services?.GetService(typeof(SwarmCode.Hosting.SwarmCodeDataPaths)) as SwarmCode.Hosting.SwarmCodeDataPaths;
+        if (SwarmCode.Hosting.ComparisonReplay.TryGetKey(arguments, out var key))
+        {
+            if (paths is null || key.Length == 0) { Console.Error.WriteLine("Usage: /compare --replay <replay-id>"); return; }
+            try { Console.WriteLine(await SwarmCode.Hosting.ComparisonReplay.ReadAsync(paths, key).ConfigureAwait(false)); }
+            catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+            { Console.Error.WriteLine($"Could not open comparison replay: {ex.Message}"); }
+            return;
+        }
         var (question, models, judge) = ParseCompare(arguments);
         if (question.Length == 0)
         {
             Console.WriteLine("Usage: /compare [--models lane[:model],lane[:model],...] [--judge lane[:model]] <prompt>");
+            Console.WriteLine("  /compare --replay <replay-id> prints the saved JSON with full model answers.");
             Console.WriteLine("  Without --models the first configured API lanes answer. With --judge the models review each other's answers and may concede;");
             Console.WriteLine("  the judge decides only if they still disagree. Without --judge every model ranks every answer blind.");
             return;
@@ -211,9 +221,13 @@ public sealed class Repl
             Console.Error.WriteLine(judge is null
                 ? "[compare] Asking the models, then having them rank the answers blind. Ctrl+C cancels."
                 : $"[compare] Asking the models; they review each other's answers and may concede, and {judge} judges a disagreement. Ctrl+C cancels.");
-            var result = await service.ReviewAsync(new SwarmCore.Coding.Review.ModelPanelReviewRequest(question, ConversationId: _conversationId,
-                Models: models, Judge: judge), cts.Token).ConfigureAwait(false);
-            Console.WriteLine(result.Summary);
+            using var owner = _runner.BindSelectedTask();
+            var request = new SwarmCore.Coding.Review.ModelPanelReviewRequest(question, ConversationId: _conversationId, Models: models, Judge: judge);
+            var saved = paths is null
+                ? new SwarmCode.Hosting.SavedComparison(await service.ReviewAsync(request, cts.Token).ConfigureAwait(false), null, null, "No profile is available.")
+                : await SwarmCode.Hosting.ComparisonReplay.RunAsync(service, paths, request, cts.Token).ConfigureAwait(false);
+            Console.WriteLine(saved.Result.Headline);
+            Console.WriteLine(saved.Details);
         }
         catch (OperationCanceledException) { Console.Error.WriteLine("[compare] Cancelled."); }
         catch (InvalidOperationException ex) { Console.Error.WriteLine("[compare] " + ex.Message); }

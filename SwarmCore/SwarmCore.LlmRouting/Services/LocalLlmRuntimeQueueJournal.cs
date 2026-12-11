@@ -93,9 +93,9 @@ internal sealed partial class LocalLlmRuntimeQueueJournal
             .ThenBy(x => x.Interactivity == LlmInteractivity.UserWaiting ? 0 : 1).ThenBy(x => x.QueuedUtc).ToArray(), partial);
     }
 
-    internal Dictionary<string, long> ReadServiceHistory()
+    internal ServiceHistory ReadServiceHistory()
     {
-        if (!File.Exists(HistoryPath)) return new(StringComparer.Ordinal);
+        if (!File.Exists(HistoryPath)) return new(1, 0, new(StringComparer.Ordinal));
         if (new FileInfo(HistoryPath).Length > MaximumHistoryBytes)
             throw new InvalidDataException("Local AI scheduling history exceeds its bounded size.");
         var state = AtomicJsonFile.Read<ServiceHistory>(HistoryPath, QueueJson)
@@ -103,7 +103,7 @@ internal sealed partial class LocalLlmRuntimeQueueJournal
         if (state.Schema != 1 || state.Sequence < 0 || state.LastServed is null || state.LastServed.Count > 512
             || state.LastServed.Any(x => x.Key.Length > MaximumOwnerKeyLength || x.Value < 0 || x.Value > state.Sequence))
             throw new InvalidDataException("Local AI scheduling history is invalid.");
-        return new(state.LastServed, StringComparer.Ordinal);
+        return state;
     }
 
     // Only the holder of the matching physical runtime mutex may call this writer.
@@ -113,7 +113,8 @@ internal sealed partial class LocalLlmRuntimeQueueJournal
         var owner = LocalLlmFairScheduler.OwnerKey(row);
         if (owner.Length > MaximumOwnerKeyLength)
             throw new InvalidDataException("Local AI scheduling owner exceeds its bounded size.");
-        var history = ReadServiceHistory();
+        var baseline = ReadServiceHistory();
+        var history = baseline.LastServed;
         var sequence = history.Count == 0 ? 0 : history.Values.Max();
         if (sequence == long.MaxValue)
         {
@@ -124,11 +125,14 @@ internal sealed partial class LocalLlmRuntimeQueueJournal
         }
         history[owner] = sequence + 1;
         var state = new ServiceHistory(1, sequence + 1,
-            history.OrderByDescending(x => x.Value).Take(512).ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal));
+            history.OrderByDescending(x => x.Value).Take(512).ToDictionary(x => x.Key, x => x.Value, StringComparer.Ordinal),
+            LocalLlmFairScheduler.EmbeddingBatch.Record(baseline.EmbeddingBatch, row, _now()));
         AtomicJsonFile.Write(HistoryPath, state, QueueJson);
     }
 
-    private sealed record ServiceHistory(int Schema, long Sequence, Dictionary<string, long> LastServed);
+    internal sealed record ServiceHistory(int Schema, long Sequence, Dictionary<string, long> LastServed,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        LocalLlmFairScheduler.EmbeddingBatch? EmbeddingBatch = null);
 
     // Preserve the journal's default JSON wire format while avoiding
     // reflection-built accessors on the no-JIT Catalyst host.

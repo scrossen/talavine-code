@@ -92,13 +92,22 @@ internal static class SubscriptionCliLoginLauncher
         ArgumentNullException.ThrowIfNull(arguments);
 
         var resolvedPath = SubscriptionCliProcessStartInfo.ResolveLaunchExecutable(executablePath);
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var workingDirectory = !string.IsNullOrWhiteSpace(userProfile) && Directory.Exists(userProfile)
+            ? userProfile
+            : Path.GetTempPath();
         var startInfo = new ProcessStartInfo
         {
             UseShellExecute = false,
             CreateNoWindow = false,
+            WorkingDirectory = workingDirectory,
         };
         SubscriptionCliProcessStartInfo.ConfigureHostEnvironment(startInfo, resolvedPath, privateCliDataRoot);
         SubscriptionCliEnvironment.ScrubApiCredentialEnvironment(startInfo.Environment);
+        if (AntigravityCliProtocol.IsAntigravityExecutable(resolvedPath))
+        {
+            startInfo.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
+        }
         WindowsBatchLaunch.ConfigureInteractiveConsole(startInfo, resolvedPath, arguments);
         return startInfo;
     }

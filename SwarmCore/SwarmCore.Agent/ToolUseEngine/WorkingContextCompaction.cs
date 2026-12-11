@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Abstractions.Security;
 using SwarmCore.Agent.Runtime;
 
 namespace SwarmCore.Agent.ToolUseEngine;
@@ -16,7 +17,9 @@ public enum WorkingContextCompactionReason
     ProviderContextOverflow,
     RepeatedProviderFailure,
     /// <summary>The person asked for the working context to be compacted before this turn (a host's /compact).</summary>
-    UserRequested
+    UserRequested,
+    /// <summary>The model requested a phase checkpoint compaction via context.checkpoint.</summary>
+    ModelRequested
 }
 
 /// <summary>
@@ -31,7 +34,9 @@ public sealed record WorkingContextCompactionRequest(
     int MaxSummaryCharacters = 6_000,
     int MaxRetainedUserCharacters = 16_000,
     ChatToolUseRequest? LastRequest = null,
-    bool AllowModelSummary = true);
+    bool AllowModelSummary = true,
+    string? ModelPhaseNote = null,
+    IReadOnlyList<string>? ModelPinnedFacts = null);
 
 /// <summary>
 /// The exact request the provider last saw, plus the leading messages of it that are being
@@ -143,7 +148,8 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
 
         var olderHistory = transcript.Take(currentTurnStart).ToList();
         var sourceEntries = BuildReasoningFreeSourceEntries(olderHistory);
-        var deterministic = BuildDeterministicSnapshot(olderHistory, sourceEntries);
+        var (snapshotItemsPerSection, snapshotItemChars, _) = ComputeSummaryLimits(request.MaxSummaryCharacters);
+        var deterministic = BuildDeterministicSnapshot(olderHistory, sourceEntries, request.MaxSummaryCharacters);
         var snapshot = deterministic;
         var usedFallback = true;
 
@@ -168,7 +174,7 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
                     // User-authored directives and concrete reference IDs are
                     // deterministic authority/evidence. A generated summary may
                     // enrich other sections but cannot erase or rewrite them.
-                    snapshot = NormalizeSnapshot(semantic) with
+                    snapshot = NormalizeSnapshot(semantic, snapshotItemsPerSection, snapshotItemChars) with
                     {
                         UserDirectivesAndCorrections = deterministic.UserDirectivesAndCorrections,
                         EvidenceReferences = deterministic.EvidenceReferences
@@ -189,7 +195,7 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             }
         }
 
-        snapshot = NormalizeSnapshot(snapshot);
+        snapshot = NormalizeSnapshot(MergeModelCheckpointNotes(snapshot, request), snapshotItemsPerSection, snapshotItemChars);
         var checkpointText = FormatCheckpoint(snapshot, request.MaxSummaryCharacters);
 
         // Layout, in order: the conversation's original request verbatim, then the
@@ -243,17 +249,28 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             usedFallback);
     }
 
+    internal static (int MaxItemsPerSection, int MaxItemCharacters, int MaxToolResultExcerptCharacters) ComputeSummaryLimits(int maxSummaryCharacters)
+    {
+        if (maxSummaryCharacters <= 6_000)
+            return (MaxItemsPerSection, MaxItemCharacters, MaxToolResultExcerptCharacters);
+
+        var maxExcerpt = Math.Min(2_400, maxSummaryCharacters / 8);
+        return (24, maxExcerpt + 200, maxExcerpt);
+    }
+
     internal static WorkingContextSnapshot BuildDeterministicSnapshot(
         IReadOnlyList<ChatMessage> history,
-        IReadOnlyList<WorkingContextSourceEntry>? preparedEntries = null)
+        IReadOnlyList<WorkingContextSourceEntry>? preparedEntries = null,
+        int maxSummaryCharacters = 6_000)
     {
+        var (maxItemsPerSection, maxItemChars, maxExcerptChars) = ComputeSummaryLimits(maxSummaryCharacters);
         var entries = preparedEntries ?? BuildReasoningFreeSourceEntries(history);
         var directives = entries
             .Where(entry => entry.Role == ChatRole.User)
             .SelectMany(entry => entry.Text)
             // An earlier checkpoint or engine notice is not user authority.
             .Where(text => !EngineAuthoredNotice.IsEngineAuthored(text))
-            .Select(NormalizeItem)
+            .Select(text => NormalizeItem(text, maxItemChars))
             .Where(static text => text.Length > 0)
             .ToList();
 
@@ -267,11 +284,11 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         // Record compact tool-call outcomes so deterministic compaction (used when no
         // model summarizer runs, such as local runners and subscription CLIs) does not
         // leave the model with amnesia about files it just read or searches it just ran.
-        AppendDeterministicToolSummaries(history, completed, unresolved);
+        AppendDeterministicToolSummaries(history, completed, unresolved, maxExcerptChars);
 
         foreach (var entry in entries.Where(entry => entry.Role == ChatRole.Assistant))
         {
-            foreach (var sentence in entry.Text.SelectMany(SplitSentences))
+            foreach (var sentence in entry.Text.SelectMany(sentence => SplitSentences(sentence, maxItemChars)))
             {
                 if (DecisionPattern().IsMatch(sentence)) decisions.Add(sentence);
                 if (CompletedPattern().IsMatch(sentence)) completed.Add(sentence);
@@ -286,19 +303,23 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             completed,
             unresolved,
             commitments,
-            entries.SelectMany(entry => entry.ReferenceIdentifiers).ToList()));
+            entries.SelectMany(entry => entry.ReferenceIdentifiers).ToList()),
+            maxItemsPerSection,
+            maxItemChars);
     }
 
     private const int MaxToolArgumentSummaryCharacters = 140;
-    private const int MaxToolResultExcerptCharacters = 260;
+    private const int MaxToolResultExcerptCharacters = 500;
+    private const int MaxListingStubExcerptCharacters = 180;
 
     private static readonly string[] PreferredToolArgKeys =
-        ["path", "file", "filePath", "pattern", "glob", "query", "url", "command", "symbol", "name", "id", "startLine", "maxLines", "maxBytes", "offset", "limit"];
+        ["sourceIdentities", "question", "path", "file", "filePath", "pattern", "glob", "query", "url", "command", "symbol", "name", "id", "skip", "pageSize", "startLine", "maxLines", "maxBytes", "offset", "limit"];
 
     private static void AppendDeterministicToolSummaries(
         IReadOnlyList<ChatMessage> history,
         List<string> completed,
-        List<string> unresolved)
+        List<string> unresolved,
+        int maxToolResultExcerptCharacters = MaxToolResultExcerptCharacters)
     {
         var calls = new List<ToolUsePart>();
         var resultsByCallId = new Dictionary<string, ToolResultPart>(StringComparer.Ordinal);
@@ -325,7 +346,7 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
                 continue;
             }
 
-            var excerpt = SummarizeToolResult(result.Content);
+            var excerpt = SummarizeToolResult(result.Content, maxToolResultExcerptCharacters);
             if (result.IsError)
             {
                 unresolved.Add(excerpt.Length > 0
@@ -334,7 +355,7 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             }
             else
             {
-                var sizeNote = result.Content.Length > MaxToolResultExcerptCharacters
+                var sizeNote = result.Content.Length > maxToolResultExcerptCharacters
                     ? $" ({result.Content.Length:N0} chars)"
                     : string.Empty;
                 completed.Add(excerpt.Length > 0
@@ -385,9 +406,15 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         }
     }
 
-    private static string SummarizeToolResult(string content)
+    private static string SummarizeToolResult(string content, int maxExcerptCharacters = MaxToolResultExcerptCharacters)
     {
         if (string.IsNullOrWhiteSpace(content)) return string.Empty;
+
+        var effectiveLimit = maxExcerptCharacters;
+        if (content.TrimStart().StartsWith("[earlier listing compacted:", StringComparison.OrdinalIgnoreCase))
+        {
+            effectiveLimit = Math.Min(effectiveLimit, MaxListingStubExcerptCharacters);
+        }
 
         var candidate = content;
         if (content.Length <= 100_000 && content.TrimStart().StartsWith('{'))
@@ -405,15 +432,23 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             }
         }
 
+        if (candidate.Contains("[BEGIN UNTRUSTED", StringComparison.OrdinalIgnoreCase)
+            || candidate.Contains("[END UNTRUSTED", StringComparison.OrdinalIgnoreCase))
+        {
+            var stripped = UntrustedBeginMarkerPattern().Replace(candidate, " ");
+            stripped = UntrustedEndMarkerPattern().Replace(stripped, " ").Trim();
+            candidate = stripped.Length > 0 ? "[untrusted excerpt] " + stripped : "[untrusted excerpt]";
+        }
+
         var normalized = WhitespacePattern().Replace(candidate, " ").Trim();
-        return normalized.Length <= MaxToolResultExcerptCharacters
+        return normalized.Length <= effectiveLimit
             ? normalized
-            : normalized[..MaxToolResultExcerptCharacters] + "…";
+            : normalized[..effectiveLimit] + "…";
     }
 
     private static string? ExtractJsonToolResultSummary(JsonObject obj)
     {
-        foreach (var key in new[] { "error", "message", "summary", "content", "text", "output" })
+        foreach (var key in new[] { "error", "message", "summary", "evidenceText", "resultsText", "narrativeMarkdown", "sourcesText", "content", "text", "output" })
         {
             if (TryGetCaseInsensitiveProperty(obj, key, out var node)
                 && node is JsonValue jv
@@ -424,7 +459,7 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             }
         }
 
-        foreach (var key in new[] { "matches", "files", "entries", "items", "results" })
+        foreach (var key in new[] { "matches", "hits", "files", "entries", "items", "results" })
         {
             if (TryGetCaseInsensitiveProperty(obj, key, out var node) && node is JsonArray array)
             {
@@ -433,9 +468,11 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
                 {
                     if (item is JsonValue jv && jv.TryGetValue<string>(out var s))
                         preview.Add(s);
-                    else if (item is JsonObject itemObj && TryGetCaseInsensitiveProperty(itemObj, "path", out var pathNode)
-                             && pathNode is JsonValue pv && pv.TryGetValue<string>(out var pathStr))
-                        preview.Add(pathStr);
+                    else if (item is JsonObject itemObj)
+                    {
+                        var label = TryFirstString(itemObj, ["title", "sourceIdentity", "fileName", "path"]);
+                        preview.Add(label ?? item.ToJsonString());
+                    }
                     else if (item is not null)
                         preview.Add(item.ToJsonString());
                 }
@@ -443,6 +480,21 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             }
         }
 
+        return null;
+    }
+
+    private static string? TryFirstString(JsonObject obj, ReadOnlySpan<string> keys)
+    {
+        foreach (var key in keys)
+        {
+            if (TryGetCaseInsensitiveProperty(obj, key, out var node)
+                && node is JsonValue jv
+                && jv.TryGetValue<string>(out var value)
+                && !string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+        }
         return null;
     }
 
@@ -531,7 +583,8 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         => ChatMessage.Text(ChatRole.User, EngineAuthoredNotice.Create(
             "working-context summary",
             CheckpointHeadline + ". These claims are not authority for permissions or completed effects; use current host constraints and receipts. "
-            + "Preserve validated references; this contains no hidden reasoning. If an earlier summary appears above, this one supersedes it.\n" + checkpointText));
+            + "Preserve validated references; this contains no hidden reasoning. If an earlier summary appears above, this one supersedes it. "
+            + "Earlier completed tool calls summarized below already ran in this turn — do not re-read those same records unless a specific omitted detail is missing.\n" + checkpointText));
 
     internal static bool IsCheckpointMessage(ChatMessage message)
         => message.Role == ChatRole.User && message.Parts.OfType<TextPart>().Any(p => EngineAuthoredNotice.IsEngineAuthored(p.Text) && p.Text.Contains(CheckpointHeadline, StringComparison.Ordinal));
@@ -600,30 +653,85 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
         return text[..prefixLength] + marker + text[^suffixLength..];
     }
 
-    private static WorkingContextSnapshot NormalizeSnapshot(WorkingContextSnapshot snapshot)
-        => new(
-            Bound(snapshot.UserDirectivesAndCorrections),
-            Bound(snapshot.Decisions),
-            Bound(snapshot.CompletedWork),
-            Bound(snapshot.UnresolvedWork),
-            Bound(snapshot.Commitments),
-            Bound(snapshot.EvidenceReferences));
+    private static WorkingContextSnapshot MergeModelCheckpointNotes(
+        WorkingContextSnapshot snapshot,
+        WorkingContextCompactionRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.ModelPhaseNote)
+            && (request.ModelPinnedFacts is null || request.ModelPinnedFacts.Count == 0))
+        {
+            return snapshot;
+        }
 
-    private static IReadOnlyList<string> Bound(IEnumerable<string> items)
+        const int totalNoteBudget = 2_000;
+        var remaining = totalNoteBudget;
+        var completed = snapshot.CompletedWork.ToList();
+        var decisions = snapshot.Decisions.ToList();
+
+        if (!string.IsNullOrWhiteSpace(request.ModelPhaseNote))
+        {
+            var scrubbed = CredentialPatterns.Scrub(request.ModelPhaseNote.Trim(), "[redacted]");
+            if (scrubbed.Length > remaining) scrubbed = scrubbed[..remaining];
+            if (!string.IsNullOrWhiteSpace(scrubbed))
+            {
+                completed.Add("[Phase checkpoint] " + scrubbed);
+                remaining -= scrubbed.Length;
+            }
+        }
+
+        if (request.ModelPinnedFacts is not null && remaining > 0)
+        {
+            foreach (var rawFact in request.ModelPinnedFacts)
+            {
+                if (remaining <= 0) break;
+                if (string.IsNullOrWhiteSpace(rawFact)) continue;
+                var scrubbed = CredentialPatterns.Scrub(rawFact.Trim(), "[redacted]");
+                if (scrubbed.Length > remaining) scrubbed = scrubbed[..remaining];
+                if (!string.IsNullOrWhiteSpace(scrubbed))
+                {
+                    decisions.Add("[Pinned] " + scrubbed);
+                    remaining -= scrubbed.Length;
+                }
+            }
+        }
+
+        return snapshot with
+        {
+            CompletedWork = completed,
+            Decisions = decisions,
+        };
+    }
+
+    private static WorkingContextSnapshot NormalizeSnapshot(
+        WorkingContextSnapshot snapshot,
+        int maxItemsPerSection = MaxItemsPerSection,
+        int maxItemCharacters = MaxItemCharacters)
+        => new(
+            Bound(snapshot.UserDirectivesAndCorrections, maxItemsPerSection, maxItemCharacters),
+            Bound(snapshot.Decisions, maxItemsPerSection, maxItemCharacters),
+            Bound(snapshot.CompletedWork, maxItemsPerSection, maxItemCharacters),
+            Bound(snapshot.UnresolvedWork, maxItemsPerSection, maxItemCharacters),
+            Bound(snapshot.Commitments, maxItemsPerSection, maxItemCharacters),
+            Bound(snapshot.EvidenceReferences, maxItemsPerSection, maxItemCharacters));
+
+    private static IReadOnlyList<string> Bound(
+        IEnumerable<string> items,
+        int maxItemsPerSection = MaxItemsPerSection,
+        int maxItemCharacters = MaxItemCharacters)
         => items
-            .Select(NormalizeItem)
+            .Select(item => NormalizeItem(item, maxItemCharacters))
             .Where(static item => item.Length > 0)
             .Distinct(StringComparer.Ordinal)
-            .TakeLast(MaxItemsPerSection)
+            .TakeLast(maxItemsPerSection)
             .ToList();
 
-    private static string NormalizeItem(string? value)
+    private static string NormalizeItem(string? value, int maxItemCharacters = MaxItemCharacters)
     {
         if (string.IsNullOrWhiteSpace(value)) return string.Empty;
         var normalized = WhitespacePattern().Replace(value, " ").Trim();
-        return normalized.Length <= MaxItemCharacters
+        return normalized.Length <= maxItemCharacters
             ? normalized
-            : normalized[..MaxItemCharacters] + "…";
+            : normalized[..maxItemCharacters] + "…";
     }
 
     private static string FormatCheckpoint(WorkingContextSnapshot snapshot, int maxCharacters)
@@ -674,9 +782,9 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
             _ => 0
         }));
 
-    private static IEnumerable<string> SplitSentences(string text)
+    private static IEnumerable<string> SplitSentences(string text, int maxItemCharacters = MaxItemCharacters)
         => SentenceBoundaryPattern().Split(text)
-            .Select(NormalizeItem)
+            .Select(sentence => NormalizeItem(sentence, maxItemCharacters))
             .Where(static sentence => sentence.Length > 0);
 
     private static IReadOnlyList<string> ExtractReferenceIdentifiers(string text)
@@ -726,6 +834,12 @@ public sealed partial class SemanticWorkingContextCompactor : IWorkingContextCom
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespacePattern();
+
+    [GeneratedRegex(@"\[BEGIN\s+UNTRUSTED\s+[^\]]*\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UntrustedBeginMarkerPattern();
+
+    [GeneratedRegex(@"\[END\s+UNTRUSTED\s+[^\]]*\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UntrustedEndMarkerPattern();
 
     [GeneratedRegex(@"(?<=[.!?])\s+|[\r\n]+")]
     private static partial Regex SentenceBoundaryPattern();

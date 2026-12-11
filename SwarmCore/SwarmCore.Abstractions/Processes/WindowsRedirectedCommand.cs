@@ -7,16 +7,40 @@ using Microsoft.Win32.SafeHandles;
 
 namespace SwarmCore.Abstractions.Processes;
 
+/// <summary>A suspended, process-tree-contained command with closed stdin and a private merged output pipe.</summary>
+public interface IContainedRedirectedCommand : IDisposable
+{
+    Stream Output { get; }
+    int ExitCode { get; }
+    void Resume();
+    Task WaitForExitAsync(CancellationToken ct = default);
+    void StopTree();
+}
+
+/// <summary>Creates a platform-appropriate <see cref="IContainedRedirectedCommand"/>.</summary>
+public static class ContainedRedirectedCommand
+{
+    public static IContainedRedirectedCommand Create(ProcessStartInfo start, string workload, ILogger logger)
+    {
+        if (OperatingSystem.IsWindows()) return WindowsRedirectedCommand.Create(start, workload, logger);
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) return DarwinRedirectedCommand.Create(start, workload, logger);
+        throw new PlatformNotSupportedException("This host cannot contain task commands.");
+    }
+}
+
 /// <summary>A suspended command in its kill-on-close job, with closed stdin and a private merged output pipe.</summary>
-public sealed class WindowsRedirectedCommand : IDisposable
+public sealed class WindowsRedirectedCommand : IContainedRedirectedCommand
 {
     private readonly SafeFileHandle _thread;
     private readonly ChildProcessLifetimeContainment _containment;
     public Process Process { get; }
     public Stream Output { get; }
+    public int ExitCode => Process.ExitCode;
 
     private WindowsRedirectedCommand(Process process, SafeFileHandle thread, ChildProcessLifetimeContainment containment, Stream output)
         => (Process, _thread, _containment, Output) = (process, thread, containment, output);
+
+    public Task WaitForExitAsync(CancellationToken ct = default) => Process.WaitForExitAsync(ct);
 
     public static WindowsRedirectedCommand Create(ProcessStartInfo start, string workload, ILogger logger)
     {

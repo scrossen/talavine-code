@@ -201,8 +201,19 @@ public sealed partial class NativeProcessHeartbeatMonitor : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { _cts.Cancel(); } catch { /* best effort */ }
-        try { _loop.Wait(TimeSpan.FromMilliseconds(250)); } catch { /* best effort */ }
-        _cts.Dispose();
+        var completed = false;
+        try { completed = _loop.Wait(TimeSpan.FromMilliseconds(250)); } catch { completed = _loop.IsCompleted; }
+        if (completed)
+        {
+            _cts.Dispose();
+        }
+        else
+        {
+            _ = _loop.ContinueWith(_ =>
+            {
+                try { _cts.Dispose(); } catch { /* best effort */ }
+            }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
     }
 
     internal static NativeProcessNode? SelectActiveDescendant(IReadOnlyList<NativeProcessNode> descendants, int rootPid)
@@ -596,9 +607,11 @@ public sealed partial class NativeProcessHeartbeatMonitor : IDisposable
                 if (proc.ExitCode != 0) return null;
                 return ParseUnixPsOutput(output, rootPid);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                try { await Task.WhenAll(outputTask, errorTask).WaitAsync(TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false); } catch { /* observed */ }
+                if (ct.IsCancellationRequested) throw;
                 return null;
             }
         }

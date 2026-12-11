@@ -74,6 +74,48 @@ window.swarmcode = window.swarmcode || {};
         if (activityHandler) activityEvents.forEach(function (name) { document.removeEventListener(name, activityHandler, { capture: true }); });
         activityHandler = null;
     };
+
+    sc.copyText = async function (text) {
+        var value = text == null ? "" : String(text);
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(value);
+                return true;
+            }
+        } catch { /* fall through to textarea copy */ }
+        try {
+            var ta = document.createElement("textarea");
+            ta.value = value;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            var ok = document.execCommand("copy");
+            ta.remove();
+            return !!ok;
+        } catch {
+            return false;
+        }
+    };
+
+    sc.downloadTextFile = function (fileName, content, mimeType) {
+        try {
+            var blob = new Blob([content == null ? "" : String(content)], { type: mimeType || "application/json;charset=utf-8" });
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement("a");
+            link.href = url;
+            link.download = fileName || "crystal.json";
+            link.style.display = "none";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+            return true;
+        } catch {
+            return false;
+        }
+    };
 })(window.swarmcode);
 
 (function (sc) {

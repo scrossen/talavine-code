@@ -27,6 +27,38 @@ public sealed class ChildProcessExecutionGate
     private int _foregroundPending;
     private CancellationTokenSource? _backgroundPreempt;
 
+    /// <summary>True when at least one foreground turn or invocation is active or queued.</summary>
+    public bool HasForegroundWork
+    {
+        get
+        {
+            lock (_priorityLock)
+            {
+                return _foregroundPending > 0;
+            }
+        }
+    }
+
+    /// <summary>Completes once no user-waiting foreground turn or invocation is pending or active.</summary>
+    public Task WaitForForegroundIdleAsync(CancellationToken ct = default)
+    {
+        Task drained;
+        lock (_priorityLock) drained = _foregroundDrained.Task;
+        return drained.WaitAsync(ct);
+    }
+
+    /// <summary>
+    /// Reserves foreground priority across an entire user-waiting agent turn
+    /// (including tool calls between LLM invocations) so background work cannot
+    /// steal the serialized child-process slot during brief inter-call gaps.
+    /// </summary>
+    public IDisposable ReserveForegroundTurn()
+    {
+        AddForegroundPending();
+        PreemptCurrentBackground();
+        return new ForegroundTurnReservation(this);
+    }
+
     /// <summary>
     /// Waits for the single execution slot. Dispose the returned lease once the
     /// child has exited and been reaped.
@@ -38,16 +70,7 @@ public sealed class ChildProcessExecutionGate
         ct.ThrowIfCancellationRequested();
         if (foreground)
         {
-            lock (_priorityLock)
-            {
-                if (_foregroundPending == 0)
-                {
-                    _foregroundDrained = new TaskCompletionSource(
-                        TaskCreationOptions.RunContinuationsAsynchronously);
-                }
-
-                _foregroundPending++;
-            }
+            AddForegroundPending();
 
             // Waiting politely behind a background probe costs a user-visible
             // turn that probe's whole timeout plus the kill/wait that follows.
@@ -133,6 +156,20 @@ public sealed class ChildProcessExecutionGate
         }
     }
 
+    private void AddForegroundPending()
+    {
+        lock (_priorityLock)
+        {
+            if (_foregroundPending == 0)
+            {
+                _foregroundDrained = new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            _foregroundPending++;
+        }
+    }
+
     private void ReleaseForegroundPending()
     {
         TaskCompletionSource? drained = null;
@@ -150,6 +187,16 @@ public sealed class ChildProcessExecutionGate
         }
 
         drained?.TrySetResult();
+    }
+
+    private sealed class ForegroundTurnReservation(ChildProcessExecutionGate owner) : IDisposable
+    {
+        private ChildProcessExecutionGate? _owner = owner;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _owner, null)?.ReleaseForegroundPending();
+        }
     }
 
     private static TaskCompletionSource CompletedSource()

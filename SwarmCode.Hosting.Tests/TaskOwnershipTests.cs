@@ -232,7 +232,7 @@ public sealed class TaskOwnershipTests : TempDirTest
         await cli.SelectTaskAsync("original");
         var shells = services.GetRequiredService<BackgroundShellManager>();
         Assert.Throws<BackgroundShellOwnershipUnavailableException>(() => BackgroundShellOwnership.RequireProcessTreeContainment(false));
-        if (!OperatingSystem.IsWindows())
+        if (!BackgroundShellOwnership.IsProcessTreeContainmentSupported)
         {
             await Assert.ThrowsAsync<BackgroundShellOwnershipUnavailableException>(() => shells.StartAsync("original", "echo late > late.txt", Tmp));
             Assert.False(File.Exists(Path.Combine(Tmp, "late.txt")));

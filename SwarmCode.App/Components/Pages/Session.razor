@@ -94,6 +94,7 @@ else
     var routePreferenceBusy = _routePreferenceSaves.Contains(SessionId);
     var useGoalState = _runner.IsGoalJob || _runner.HasUnfinishedGoal;
     var activity = SessionActivityView.Create(_runner.IsRunning, _runner.JobState, _runner.Goal, _runner.Entries, _localRuntimeStatus, _runner.Phase, useGoalState, plan: _runner.Plan, jobStartedUtc: _runner.JobStartedUtc, focus: _runner.LiveFocus, heartbeat: _runner.LiveHeartbeat, heartbeatAtUtc: _runner.LiveHeartbeatAtUtc, lastProgressEventUtc: _runner.LastProgressEventUtc);
+    var displayPlan = _runner.Plan.ForDisplay(_runner.IsRunning, _runner.JobStartedUtc, isAssistanceStage: activity.State is "Reviewing" or "Getting opinions" or "Addressing review");
     <div class="sess-page @(_showChanges ? "sess-page--changes" : "")" tabindex="-1" @onkeydown="OnPageKeyDown">
         <div class="sess-main">
             <SessionHeader Title="@_session.Title"
@@ -197,7 +198,7 @@ else
             @if (pinActivity)
             {
             <SessionActivity Activity="activity"
-                             Plan="_runner.Plan"
+                             Plan="displayPlan"
                              LiveFiles="_runner.LiveFiles"
                              CompletedTools="_runner.CompletedToolCalls"
                              ModelName="@(_runner.ActivePhaseModel ?? _runner.LiveModelDisplay ?? _model)"
@@ -241,7 +242,7 @@ else
                         <SessionActivity Inline="true"
                                          ShowUpdatePreview="useGoalState"
                                          Activity="activity"
-                                         Plan="_runner.Plan"
+                                         Plan="displayPlan"
                                          LiveFiles="_runner.LiveFiles"
                                          CompletedTools="_runner.CompletedToolCalls"
                                          ModelName="@(_runner.ActivePhaseModel ?? _runner.LiveModelDisplay ?? _model)"
@@ -271,6 +272,7 @@ else
                     var afterResultActions = AfterResultActions.ToArray();
                     var showJobStatusBar = _runner.JobState != "Idle"
                         || (_runner.Entries.Count > 0 && afterResultActions.Length > 0)
+                        || (_runner.Entries.Count > 0 && !_runner.IsRunning)
                         || (HasProceduresTrigger && !_runner.IsRunning);
                 }
                 @if (showJobStatusBar)
@@ -313,6 +315,17 @@ else
                         {
                             <button type="button" class="sess-btn" title="Open the live app preview" @onclick="TogglePreviewFromHostAsync">Preview</button>
                         }
+                        @if (_runner.Entries.Count > 0 && !_runner.IsRunning)
+                        {
+                            <button type="button"
+                                    class="sess-btn"
+                                    data-session-turn-into-crystal
+                                    disabled="@_distillBusy"
+                                    title="Distill this chat into a reusable Crystal (0 tokens for deterministic parts, LLM judgment where needed)"
+                                    @onclick="() => DistillSessionToCrystalAsync()">
+                                @(_distillBusy ? "Distilling…" : "Turn into Crystal")
+                            </button>
+                        }
                         @if (HasProceduresTrigger && !_runner.IsRunning)
                         {
                             var procCount = _savedProcedures.Count + _savedCrystals.Count + _crystalProposals.Count;
@@ -348,14 +361,24 @@ else
                                            OnStop="StopProcedureExecution"
                                            OnClose="CloseProceduresPanel" />
                 }
+                @if (_distillDraft is not null)
+                {
+                    <CrystalDistillCard Draft="_distillDraft"
+                                        RepositoryRoot="@(_session?.RepositoryRoot ?? App.RepositoryRoot)"
+                                        Busy="_distillBusy"
+                                        Error="@_distillError"
+                                        OnSave="SaveDistilledCrystalAsync"
+                                        OnDiscard="DiscardDistilledCrystal" />
+                }
                 @if (_sessionActionRun is not null)
                 {
-                    <ActionRunCard Run="_sessionActionRun"
-                                   OnStop="StopSessionActionAsync"
-                                   OnFixWithAgent="FixSessionActionWithAgentAsync"
-                                   OnApproveAndRun="ApproveAndRunSessionActionAsync"
-                                   OnSubmitInputs="SubmitSessionActionInputsAsync"
-                                   OnDismiss="DismissSessionActionRun" />
+                    <CrystalRunCard Run="_sessionActionRun"
+                                    OnStop="StopSessionActionAsync"
+                                    OnFixWithAgent="FixSessionActionWithAgentAsync"
+                                    OnApproveAndRun="ApproveAndRunSessionActionAsync"
+                                    OnSubmitInputs="SubmitSessionActionInputsAsync"
+                                    OnContinueInChat="ContinueSessionWithEvidenceAsync"
+                                    OnDismiss="DismissSessionActionRun" />
                 }
                 @if (!_runner.IsGoalJob && _runner.Acceptance is { } acceptance)
                 {
@@ -372,7 +395,7 @@ else
                         ReadReport="_runner.ReadTestReportAsync" ReadCommandOutput="_runner.ReadTestCommandOutputAsync"
                         RefreshToken="_refreshToken" />
                 }
-                <PlanChecklist Plan="@(showActivity && proposalId is null ? SwarmCore.Coding.Planning.ConversationPlan.Empty : _runner.Plan)" AwaitingApproval="@(proposalId is not null)" ApprovalDisabled="DestinationDeliveryBlocked" OnApprove="() => ApprovePlanAsync(proposalId)" />
+                <PlanChecklist Plan="@(showActivity && proposalId is null ? SwarmCore.Coding.Planning.ConversationPlan.Empty : displayPlan)" AwaitingApproval="@(proposalId is not null)" ApprovalDisabled="DestinationDeliveryBlocked" OnApprove="() => ApprovePlanAsync(proposalId)" />
                 <LocalRuntimeQueue @key="SessionId" OwnerId="@SessionId" IsRunning="_runner.IsRunning"
                     ReadQueue="_runner.ReadLocalRuntimeQueueAsync" OnStop="StopAsync" OnChooseModel="OpenRuntimeModelChoicesAsync"
                     OnStatusChanged="status => _localRuntimeStatus = status" />

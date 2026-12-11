@@ -35,8 +35,62 @@ public sealed record ChatNoticeAction(string Label, EventCallback OnClick)
 /// <summary>A slash command offered by <c>ChatComposer</c>. Name may be given with or without the leading slash.</summary>
 public sealed record SlashCommand(string Name, string Description);
 
-/// <summary>Raised by <c>ChatHistoryDrawer</c> when the user renames a conversation.</summary>
+/// <summary>Raised by <c>ChatHistoryDrawer</c> and <c>ChatHistorySidebar</c> when the user renames a conversation.</summary>
 public sealed record ConversationRenameRequest(string ConversationId, string Title);
+
+/// <summary>How <c>ChatHistorySidebar</c> groups and orders its rows.</summary>
+public enum ChatHistoryGroupingMode
+{
+    DateBuckets,
+    PinnedAndRecent,
+    ExplicitGroups,
+    Flat,
+    Tree,
+}
+
+/// <summary>Host-neutral row model for <c>ChatHistorySidebar</c>.</summary>
+public sealed record ChatHistoryItem(string Id, string Title, DateTime LastActivityUtc)
+{
+    public bool IsPinned { get; init; }
+    public DateTime? PinnedUtc { get; init; }
+    public string? Subtitle { get; init; }
+    public string? Preview { get; init; }
+    public string? GroupLabel { get; init; }
+    public string? Href { get; init; }
+    public bool IsRunning { get; init; }
+    public bool NeedsAttention { get; init; }
+    public bool CanPin { get; init; } = true;
+    public bool CanRename { get; init; } = true;
+    public bool CanDelete { get; init; } = true;
+    public int Depth { get; init; }
+    public bool HasChildren { get; init; }
+    public bool IsCollapsed { get; init; }
+    public int ChildCount { get; init; }
+    public string? BadgeText { get; init; }
+    public bool BadgeAccent { get; init; }
+    public string? SecondaryBadgeText { get; init; }
+    public string? DeleteTooltip { get; init; }
+}
+
+/// <summary>Shared timestamp formatting for <c>ChatHistorySidebar</c> hosts.</summary>
+public static class ChatHistoryFormatting
+{
+    public static string CompactRelativeTime(DateTime utc, DateTime? nowUtc = null)
+    {
+        var now = nowUtc ?? DateTime.UtcNow;
+        var elapsed = now - utc;
+        if (elapsed < TimeSpan.FromMinutes(1)) return "now";
+        if (elapsed < TimeSpan.FromHours(1)) return $"{(int)elapsed.TotalMinutes}m";
+        if (elapsed < TimeSpan.FromDays(1)) return $"{(int)elapsed.TotalHours}h";
+        if (elapsed < TimeSpan.FromDays(7)) return $"{(int)elapsed.TotalDays}d";
+        var local = utc.ToLocalTime();
+        var localNow = now.ToLocalTime();
+        return local.Year == localNow.Year ? local.ToString("MMM d") : local.ToString("MMM d, yyyy");
+    }
+
+    public static string FullTime(DateTime utc)
+        => utc.ToLocalTime().ToString("MMM d, yyyy · h:mm tt");
+}
 
 /// <summary>Derives the one-line summary and pretty-printed JSON shown by <c>ToolCallCard</c>.</summary>
 public static partial class ToolCallSummary

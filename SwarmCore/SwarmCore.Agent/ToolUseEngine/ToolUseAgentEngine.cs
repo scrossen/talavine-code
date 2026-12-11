@@ -4,7 +4,9 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using SwarmCore.Abstractions.LlmRouting;
+using SwarmCore.Abstractions.Ontology;
 using SwarmCore.Agent.Catalog;
+using SwarmCore.Agent.Ontology;
 using SwarmCore.Agent.Continual;
 using SwarmCore.LlmRouting;
 using SwarmCore.LlmRouting.Models;
@@ -138,12 +140,17 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
     private readonly AdaptiveExecutionCoordinator? _adaptiveCoordinator;
     private readonly IPendingToolCallJournal? _pendingToolCalls;
     private readonly IToolWorkspaceObserver? _workspaceObserver;
+    private readonly IToolOutputSpillStore? _toolOutputSpillStore;
+    private readonly ModelCompactionCoordinator? _modelCompactionCoordinator;
+    private readonly IObjectViewProvider? _objectViewProvider;
+    private readonly IObjectRuleEvaluator? _objectRuleEvaluator;
 
     private sealed record ExecutedToolCall(string Result, bool IsError, string? Timeout,
         ToolDescriptor? Descriptor, object? RawResult, bool WasDispatched, DateTime StartedAt)
     {
         public bool WorkspaceChangeObserved { get; init; }
         public bool PermissionDeniedByUser { get; init; }
+        public bool IsRecoveryRedirect { get; init; }
     }
 
     public ToolUseAgentEngine(
@@ -160,7 +167,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         WorkingContextCompactionOptions? contextOptions = null,
         AdaptiveExecutionCoordinator? adaptiveCoordinator = null,
         IPendingToolCallJournal? pendingToolCalls = null,
-        IToolWorkspaceObserver? workspaceObserver = null)
+        IToolWorkspaceObserver? workspaceObserver = null,
+        IToolOutputSpillStore? toolOutputSpillStore = null,
+        ModelCompactionCoordinator? modelCompactionCoordinator = null,
+        IObjectViewProvider? objectViewProvider = null,
+        IObjectRuleEvaluator? objectRuleEvaluator = null)
     {
         _router = router;
         _logger = logger;
@@ -176,6 +187,10 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         _adaptiveCoordinator = adaptiveCoordinator;
         _pendingToolCalls = pendingToolCalls;
         _workspaceObserver = workspaceObserver;
+        _toolOutputSpillStore = toolOutputSpillStore;
+        _modelCompactionCoordinator = modelCompactionCoordinator;
+        _objectViewProvider = objectViewProvider;
+        _objectRuleEvaluator = objectRuleEvaluator;
     }
 
     public IAsyncEnumerable<AgentChatEvent> RunAsync(
@@ -374,7 +389,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
 
         async Task<WorkingContextCompactionResult?> CompactWorkingContextAsync(
             WorkingContextCompactionReason reason,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            ModelCompactionRequest? modelRequest = null,
+            ContextWindowBudget? contextBudget = null)
         {
             lastCompactionInputDigest = WorkingContextCodec.Digest(providerTranscript);
             var previousNeutral = session.WorkingContext?.NeutralProjection;
@@ -390,15 +407,32 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     && !OllamaModelLocalityPolicy.IsCloudBacked(routeModel));
             var isSubscriptionCliRoute = !string.IsNullOrWhiteSpace(routeProvider)
                 && SubscriptionCliCatalog.IsSubscriptionCliProvider(routeProvider);
+            var baselineChars = contextRequest is null
+                ? 0
+                : EstimateRequestSize(contextRequest with { Messages = [] });
+            var triggerChars = contextBudget is { } activeBudget
+                ? (int)(activeBudget.TriggerTokens * 3)
+                : (session.Profile.MaxRequestBytes > 0 ? session.Profile.MaxRequestBytes : 0);
+            var availableTranscriptChars = triggerChars > baselineChars ? triggerChars - baselineChars : 0;
+            var allowModelSummary = !isLocalInferenceRoute && !isSubscriptionCliRoute;
+            var maxSummaryCharacters = !allowModelSummary && availableTranscriptChars > 32_000
+                ? Math.Min(20_000, availableTranscriptChars / 5)
+                : 6_000;
+            var targetRetainedCharacters = availableTranscriptChars > maxSummaryCharacters
+                ? Math.Max(0, (availableTranscriptChars / 2) - maxSummaryCharacters)
+                : 0;
             var semantic = await _workingContextCompactor!.CompactAsync(
                 new WorkingContextCompactionRequest(summaryInput, reason,
-                    PreserveFromIndex: Math.Max(Math.Min(currentTurnProviderStart, summaryInput.Count - 1), summaryInput.Count - 4),
+                    PreserveFromIndex: SelectCompactionPreserveIndex(summaryInput, currentTurnProviderStart, targetRetainedCharacters),
+                    MaxSummaryCharacters: maxSummaryCharacters,
                     // The last routed request lets a summarizer replay the exact cached prefix.
                     LastRequest: contextRequest,
                     // Local runtimes share one GPU/CPU slot with the turn itself, and subscription CLIs
                     // spawn a fresh process per call without cross-process prefix caching; a model-backed
-                    // summary side call routinely hits the 45s timeout and falls back deterministically.
-                    AllowModelSummary: !isLocalInferenceRoute && !isSubscriptionCliRoute), cancellationToken).ConfigureAwait(false);
+                    // summary side call adds ~70-90s of CLI process latency per compaction.
+                    AllowModelSummary: allowModelSummary,
+                    ModelPhaseNote: modelRequest?.PhaseSummary,
+                    ModelPinnedFacts: modelRequest?.KeepFacts), cancellationToken).ConfigureAwait(false);
             if (semantic is null) return null;
             var applicationCandidate = semantic;
             // Rebuild server history only at an acknowledged response boundary. Unsent
@@ -486,17 +520,24 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             || RepairAuthorityPolicy.Evaluate(authority, tool, tool.SideEffect, false, null).Allowed);
         var repairPolicyDenials = 0;
 
+        var effectiveObjectViews = session.ObjectViewProvider ?? _objectViewProvider;
+        var effectiveObjectRules = session.ObjectRuleEvaluator ?? _objectRuleEvaluator;
+        var activeInitialTools = (!toolsWithheld && session.ActiveObjectRef is not null && effectiveObjectViews is not null)
+            ? await OntologyObjectToolFilter.FilterAndRankAsync(
+                session.Tools, session.ActiveObjectRef, effectiveObjectViews, effectiveObjectRules, hardTimeout.Token)
+            : session.Tools;
+
         var discoverableToolsById = (session.DiscoverableTools.Count > 0
                 ? session.DiscoverableTools
-                : session.Tools)
+                : activeInitialTools)
             .Where(_ => !toolsWithheld)
             .GroupBy(tool => tool.ToolId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
-        var toolsById = session.Tools
+        var toolsById = activeInitialTools
             .Where(_ => !toolsWithheld)
             .GroupBy(tool => tool.ToolId, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
-        var toolDefs = session.Tools
+        var toolDefs = activeInitialTools
             .Where(CanAdvertiseForRepair)
             .Select(t => new ChatToolDefinition(
                 Name: t.ToolId,
@@ -774,38 +815,52 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         // A known window is reused briefly (the preflight re-enters after every
         // compaction step); an unknown one is re-read, because the call that
         // just ran is typically what loaded the model and fixed its window.
-        (string Provider, string Model, int Tokens, DateTime ReadAtUtc)? contextWindowReading = null;
-        async Task<int?> ResolveContextWindowTokensAsync(CancellationToken token)
+        (string Provider, string Model, int? Tokens, int? MaxInputBytes, DateTime ReadAtUtc)? contextWindowReading = null;
+        async Task<ContextWindowBudget?> ResolveContextBudgetAsync(CancellationToken token)
         {
             if (string.IsNullOrWhiteSpace(pinnedProvider) || string.IsNullOrWhiteSpace(pinnedModel)) return null;
+            int? window;
+            int? maxInputBytes;
             if (contextWindowReading is { } reading
                 && reading.Provider == pinnedProvider && reading.Model == pinnedModel
                 && DateTime.UtcNow - reading.ReadAtUtc < ContextWindowReadingLifetime)
             {
-                return reading.Tokens;
+                window = reading.Tokens;
+                maxInputBytes = reading.MaxInputBytes;
+            }
+            else
+            {
+                window = SwarmCore.LlmRouting.ProviderPacks.ProviderPackCatalog.TryGetModelFacts(pinnedProvider, pinnedModel, out var facts)
+                         && facts?.MaxContextTokens is > 0
+                    ? facts.MaxContextTokens
+                    : null;
+                maxInputBytes = null;
+                try
+                {
+                    if (await _router.GetRouteContextWindowAsync(pinnedProvider, pinnedModel, token).ConfigureAwait(false) is int routed and > 0)
+                        window = window is int reviewed ? Math.Min(reviewed, routed) : routed;
+                    if (await _router.GetRouteMaxInputBytesAsync(pinnedProvider, pinnedModel, token).ConfigureAwait(false) is int bytesCap and > 0)
+                        maxInputBytes = bytesCap;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Route context window for {Provider}/{Model} is unavailable; the preflight uses reviewed facts only.",
+                        pinnedProvider, pinnedModel);
+                }
+
+                if (window is not null || maxInputBytes is not null)
+                    contextWindowReading = (pinnedProvider, pinnedModel, window, maxInputBytes, DateTime.UtcNow);
             }
 
-            int? window = SwarmCore.LlmRouting.ProviderPacks.ProviderPackCatalog.TryGetModelFacts(pinnedProvider, pinnedModel, out var facts)
-                          && facts?.MaxContextTokens is > 0
-                ? facts.MaxContextTokens
+            if (maxInputBytes is int inputLimit and > 0)
+                return ContextWindowBudget.ForInputByteLimit(inputLimit, _contextOptions, window);
+            return window is int contextWindowTokens
+                ? ContextWindowBudget.For(contextWindowTokens, _contextOptions)
                 : null;
-            try
-            {
-                if (await _router.GetRouteContextWindowAsync(pinnedProvider, pinnedModel, token).ConfigureAwait(false) is int routed and > 0)
-                    window = window is int reviewed ? Math.Min(reviewed, routed) : routed;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Route context window for {Provider}/{Model} is unavailable; the preflight uses reviewed facts only.",
-                    pinnedProvider, pinnedModel);
-            }
-
-            if (window is int known) contextWindowReading = (pinnedProvider, pinnedModel, known, DateTime.UtcNow);
-            return window;
         }
 
         // Reaching the final budgeted iteration means every prior iteration
@@ -837,6 +892,13 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         // Tool calls this turn actually executed. A turn with real results
         // behind it is worth wrapping up rather than erroring away.
         var completedToolCalls = 0;
+        var executedCallIdsThisTurn = new HashSet<string>(StringComparer.Ordinal);
+        var observedEvidenceFingerprints = new HashSet<string>(StringComparer.Ordinal);
+        var observedSearchEntityKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var observedReadPassageKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var noProgressNudgeSent = false;
+        var hasSubstantiveEvidence = false;
+        var previousIterationWasSearchOnly = false;
 
         // Tool calls the user explicitly stopped this turn.
         var userCancelledToolCalls = 0;
@@ -877,9 +939,15 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         // call before it (for example reading existing drafts) has no effect and is allowed;
         // the requirement stays pending until the required tool itself is dispatched.
         var requiredFirstPending = session.RequiredFirstToolId is not null;
+        var foregroundTurn = session.Interactivity == LlmInteractivity.UserWaiting
+            ? SwarmCore.Abstractions.Processes.ChildProcessExecutionPolicy.SharedGate.ReserveForegroundTurn()
+            : null;
+        try
+        {
         for (var iter = 0; iter < iterationLimit; iter++)
         {
             ct.ThrowIfCancellationRequested();
+            _modelCompactionCoordinator?.NotifyIteration(session.ConversationId, iter);
             if (completedRouteBoundary && session.RouteSwitch is { } route && route.Control.Pending is { } candidate)
             {
                 var admission = await route.AdmitAsync(candidate, ct).ConfigureAwait(false);
@@ -1235,7 +1303,15 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         RequiresVision = TranscriptContainsImage(providerTranscript),
                         DisableFallback = manuallyRouted || session.DisableRouteFallback || nativeProtocol == ToolExecutionProtocol.ResponsesNativeAsyncSingleAgent || steeringSession?.Transport is not null,
                         ExecutionSettings = BuildUserWaitingExecutionSettings(session.Profile, session.TurnContext?.WorkspaceRoot,
-                            TurnDemand(!isWrapUpIteration && toolDefs.Count > 0)),
+                            TurnDemand(!isWrapUpIteration && toolDefs.Count > 0),
+                            toolGatheringReasoningEffort: session.Interactivity == LlmInteractivity.UserWaiting
+                                && !isWrapUpIteration
+                                && !toolsWithheld
+                                && toolDefs.Count > 0
+                                && string.IsNullOrWhiteSpace(session.Profile.ReasoningEffort)
+                                && string.IsNullOrWhiteSpace(adaptive?.OriginalRequestEffort)
+                                    ? "low"
+                                    : null),
                     }
                 };
 
@@ -1253,9 +1329,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
                 contextRequest = request;
                 var estimatedSize = EstimateRequestSize(request);
-                var contextBudget = await ResolveContextWindowTokensAsync(llmToken) is int contextWindowTokens
-                    ? ContextWindowBudget.For(contextWindowTokens, _contextOptions)
-                    : (ContextWindowBudget?)null;
+                var contextBudget = await ResolveContextBudgetAsync(llmToken).ConfigureAwait(false);
                 var overRequestByteCap = session.Profile.MaxRequestBytes > 0
                                          && estimatedSize > session.Profile.MaxRequestBytes;
                 session.ContextObservation?.Preflight(new(pinnedProvider, pinnedModel,
@@ -1265,6 +1339,26 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 bool FitsPreSendBudgets(int size)
                     => (session.Profile.MaxRequestBytes <= 0 || size <= session.Profile.MaxRequestBytes)
                        && contextBudget?.UnderPressure(size) != true;
+                if (nativePreviousResponseId is null)
+                {
+                    var proactiveReclaimed =
+                        DeduplicateConsumedToolResultsInPlace(providerTranscript, currentTurnProviderStart)
+                        + CompactConsumedListingResultsInPlace(providerTranscript, currentTurnProviderStart);
+                    if (proactiveReclaimed > 0)
+                    {
+                        request = request with { Messages = BuildOutboundMessages() };
+                        var afterProactiveSize = EstimateRequestSize(request);
+                        session.ContextObservation?.Reduced(new("Compacted earlier listing/duplicate results", proactiveReclaimed, null));
+                        _logger.LogInformation(
+                            "Proactively compacted earlier consumed listing/duplicate tool results in-place ({Reclaimed} chars reclaimed; {Before} -> {After} chars) while preserving unique full read results.",
+                            proactiveReclaimed,
+                            estimatedSize,
+                            afterProactiveSize);
+                        estimatedSize = afterProactiveSize;
+                        overRequestByteCap = session.Profile.MaxRequestBytes > 0
+                                             && estimatedSize > session.Profile.MaxRequestBytes;
+                    }
+                }
                 if (userCompactionPending)
                 {
                     // The person asked for a smaller working context (/compact). It runs once, before the first model
@@ -1274,7 +1368,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     if (CanCompactWorkingContext())
                     {
                         yield return new WorkingContextCompactionStartedEvent(WorkingContextCompactionReason.UserRequested, before);
-                        var requested = await CompactWorkingContextAsync(WorkingContextCompactionReason.UserRequested, llmToken);
+                        var requested = await CompactWorkingContextAsync(WorkingContextCompactionReason.UserRequested, llmToken, contextBudget: contextBudget);
                         if (requested is not null)
                         {
                             providerTranscript = requested.Messages.ToList();
@@ -1289,9 +1383,53 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     }
                     yield return new WorkingContextCompactionCompletedEvent(WorkingContextCompactionReason.UserRequested, before, before, 0, true, Applied: false);
                 }
+                else if (_modelCompactionCoordinator?.TryTake(session.ConversationId) is { } modelCompaction)
+                {
+                    var before = CountTranscriptCharacters(providerTranscript);
+                    if (providerTranscript.Count >= 4 && CanCompactWorkingContext())
+                    {
+                        yield return new WorkingContextCompactionStartedEvent(WorkingContextCompactionReason.ModelRequested, before);
+                        var requested = await CompactWorkingContextAsync(WorkingContextCompactionReason.ModelRequested, llmToken, modelCompaction, contextBudget: contextBudget);
+                        if (requested is not null)
+                        {
+                            providerTranscript = requested.Messages.ToList();
+                            if (adaptive is not null && !providerTranscript.SelectMany(m => m.Parts).Any(p => p is ResponsesConfigurationUpdatePart)) adaptive.OriginalRequestEffort = adaptive.EffectiveEffort;
+                            yield return new WorkingContextContinuationEvent(session.WorkingContext?.Generation ?? 0,
+                                session.WorkingContext?.LastPublicationWasTurnOnly == true ? "turn-only-summary"
+                                    : requested.Messages.SelectMany(m => m.Parts).Any(p => p is ResponsesCompactionPart) ? "responses-standalone-compact" : "application-summary", null);
+                            yield return new WorkingContextCompactionCompletedEvent(WorkingContextCompactionReason.ModelRequested,
+                                requested.OriginalCharacters, requested.CompactedCharacters, requested.CompactedMessageCount, requested.UsedDeterministicFallback);
+                            continue;
+                        }
+                    }
+                    yield return new WorkingContextCompactionCompletedEvent(WorkingContextCompactionReason.ModelRequested, before, before, 0, true, Applied: false);
+                }
 
                 if (contextBudget?.UnderPressure(estimatedSize) == true || overRequestByteCap)
                 {
+                    var reclaimedInPlace =
+                        DeduplicateConsumedToolResultsInPlace(providerTranscript, currentTurnProviderStart)
+                        + CompactConsumedListingResultsInPlace(providerTranscript, currentTurnProviderStart);
+                    if (reclaimedInPlace > 0)
+                    {
+                        nativePreviousResponseId = null;
+                        nativeContinuationInput.Clear();
+                        session.ContextObservation?.Reduced(new("Compacted earlier listing/duplicate results", reclaimedInPlace, null));
+                        var afterInPlaceCompactSize = EstimateRequestSize(request with
+                        {
+                            Messages = BuildOutboundMessages()
+                        });
+                        _logger.LogInformation(
+                            "Compacted earlier consumed listing/duplicate tool results in-place ({Reclaimed} chars reclaimed; {Before} -> {After} chars) while preserving unique full read results.",
+                            reclaimedInPlace,
+                            estimatedSize,
+                            afterInPlaceCompactSize);
+                        if (FitsPreSendBudgets(afterInPlaceCompactSize))
+                        {
+                            continue;
+                        }
+                    }
+
                     if (CanCompactWorkingContext())
                     {
                         yield return new WorkingContextCompactionStartedEvent(
@@ -1299,7 +1437,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             CountTranscriptCharacters(providerTranscript));
                         var semantic = await CompactWorkingContextAsync(
                             WorkingContextCompactionReason.PreflightSizeLimit,
-                            llmToken);
+                            llmToken,
+                            contextBudget: contextBudget);
                         if (semantic is not null)
                         {
                             providerTranscript = semantic.Messages.ToList();
@@ -1780,7 +1919,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             CountTranscriptCharacters(providerTranscript));
                         var semantic = await CompactWorkingContextAsync(
                             WorkingContextCompactionReason.ProviderContextOverflow,
-                            llmToken);
+                            llmToken,
+                            contextBudget: contextBudget);
                         if (semantic is not null)
                         {
                             providerTranscript = semantic.Messages.ToList();
@@ -1940,7 +2080,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                                 CountTranscriptCharacters(providerTranscript));
                             var semantic = await CompactWorkingContextAsync(
                                 WorkingContextCompactionReason.RepeatedProviderFailure,
-                                llmToken);
+                                llmToken,
+                                contextBudget: contextBudget);
                             if (semantic is not null)
                             {
                                 providerTranscript = semantic.Messages.ToList();
@@ -2050,6 +2191,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 yield return new ErroredEvent(failureMessage)
                 {
                     FailureCategory = ClassifyTerminalFailure(terminalFailure),
+                    IsRoutePolicyBlocked = Runtime.TurnEventMapper.ContainsRoutePolicyBlock(terminalFailure),
                 };
                 yield break;
             }
@@ -2767,6 +2909,12 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             string? deterministicFinalText = null;
             var requiredEvidenceReadCompleted = false;
             var resolvedCallIds = new HashSet<string>(StringComparer.Ordinal);
+            var iterationMadeProgress = false;
+            var iterationHadNonSearchCall = false;
+            var iterationMadeNonSearchProgress = false;
+            var iterationMadeStateChange = false;
+            var iterationDiscoveredNewSearchEntity = false;
+            var iterationHadReadOnlyRecoveryExhaustion = false;
             async Task<ExecutedToolCall> ExecuteCallAsync(ToolUsePart call, CancellationToken executionToken)
             {
                 if (rejectedDispatches.TryGetValue(call.Id, out var rejection))
@@ -2844,6 +2992,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 var wasDispatched = false;
                 var workspaceChangeObserved = false;
                 var permissionDeniedByUser = false;
+                var isRecoveryRedirect = false;
                 void ValidateDispatchBoundary(ToolDescriptor tool,object input)
                 {
                     if(!session.RequireDeclaredToolArguments)return;
@@ -2928,7 +3077,19 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         if(!dispatchPlans.TryGetValue(call.Id,out var observedPlan)||observedPlan!=currentPlan
                             || !dispatchDescriptors.TryGetValue(call.Id,out var observedDescriptor)||!ReferenceEquals(observedDescriptor,descriptor))
                             throw new InvalidOperationException("Tool input or canonical descriptor changed after its retained dispatch observation; no tool was invoked.");
-                        var guardDecision = await CheckToolGuardAsync(session, descriptor, typedInput, toolToken);
+                        var objectDecision = await CheckObjectActionBindingAsync(
+                            session, descriptor, call.Input, effectiveObjectViews, effectiveObjectRules, toolToken);
+                        if (objectDecision.IsDenied)
+                        {
+                            var citation = objectDecision.SourceRef is { } src
+                                ? $" (Source: {src.Title ?? src.Kind}{(string.IsNullOrWhiteSpace(src.Quote) ? "" : $" — \"{src.Quote}\"")})"
+                                : string.Empty;
+                            resultJson = $"Blocked by object rule ({objectDecision.Code ?? "denied"}): {objectDecision.Reason ?? "Action is not permitted for the current object state."}{citation}";
+                            isError = true;
+                        }
+                        else
+                        {
+                        var guardDecision = await CheckToolGuardAsync(session, descriptor, typedInput, call.Input, toolToken);
                         if (session.TurnContext?.MissionObjectiveId is not null
                             && guardDecision is { Allowed: false } or { RequiresApproval: true })
                         {
@@ -2942,27 +3103,79 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                             _logger.LogWarning(
                                 "Tool '{Tool}' blocked by invocation guard: {Reason}",
                                 descriptor.ToolId, guardVeto);
-                            resultJson = guardDecision.IsRecoveryRedirect
-                                ? $"Stopped by recovery guard: {guardVeto} Continue independent authorized work or choose a different approach under the existing task authority."
-                                : $"Blocked by safety guard: {guardVeto} Do not retry. Surface this to the user "
-                                  + "and only proceed if they explicitly confirm the action in this conversation.";
+                            isRecoveryRedirect = guardDecision.IsRecoveryRedirect;
+                            var isReadOnlyRepeatRedirect = guardDecision.IsRecoveryRedirect
+                                && guardVeto.Contains(AgentRepeatedToolCallGuard.ReadOnlyRepeatMarker, StringComparison.OrdinalIgnoreCase);
+                            resultJson = isReadOnlyRepeatRedirect
+                                ? $"Stopped by recovery guard: {guardVeto}"
+                                : guardDecision.IsRecoveryRedirect
+                                    ? $"Stopped by recovery guard: {guardVeto} Continue independent authorized work or choose a different approach under the existing task authority."
+                                    : $"Blocked by safety guard: {guardVeto} Do not retry. Surface this to the user "
+                                      + "and only proceed if they explicitly confirm the action in this conversation.";
                             isError = true;
+                        }
+                        else if (descriptor.EffectiveSideEffect(typedInput) == ToolSideEffect.ReadOnly
+                            && !AgentRepeatedToolCallGuard.IsPollingOrLiveObservationTool(descriptor.ToolId)
+                            && TryFindInTurnVerbatimReadResult(
+                                providerTranscript,
+                                currentTurnProviderStart,
+                                descriptor.ToolId,
+                                call.Input,
+                                toolsById,
+                                discoverableToolsById,
+                                out var verbatimPriorCallId,
+                                allowAcrossTurns: descriptor.Metadata.TryGetValue(IdempotentAcrossTurnsMetadataKey, out var crossTurnFlag)
+                                    && string.Equals(crossTurnFlag, "true", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _logger.LogInformation(
+                                "Skipped duplicate read-only call '{Tool}' (identical verbatim result from call '{PriorCallId}' is already in active context).",
+                                descriptor.ToolId,
+                                verbatimPriorCallId);
+                            resultJson = JsonSerializer.Serialize(new
+                            {
+                                deduplicated = true,
+                                alreadyInContext = true,
+                                priorCallId = verbatimPriorCallId,
+                                note = "Identical read-only result is already present verbatim earlier in context; reuse that passage above without re-reading."
+                            }, SerializerOptions);
+                            isError = false;
+                            wasDispatched = false;
+                            isRecoveryRedirect = true;
                         }
                         else
                         {
-                            // Escalation: the guard flagged this call as
-                            // possibly content-authored. User-initiated
-                            // authority normally skips the approval card;
-                            // a flagged call takes the broker path anyway.
-                            var guardEscalated = guardDecision is { RequiresApproval: true };
+                            // Escalation: the guard or an object rule flagged this call.
+                            // User-initiated authority normally skips the approval card;
+                            // an escalated call takes the broker path anyway.
+                            var guardEscalated = guardDecision is { RequiresApproval: true } || objectDecision.NeedsApproval;
+                            var escalationReason = guardDecision?.BlockReason ?? objectDecision.Reason;
                             if (guardEscalated)
                             {
                                 _logger.LogWarning(
-                                    "Tool '{Tool}' escalated to explicit approval by invocation guard: {Reason}",
-                                    descriptor.ToolId, guardDecision!.BlockReason);
+                                    "Tool '{Tool}' escalated to explicit approval: {Reason}",
+                                    descriptor.ToolId, escalationReason);
                             }
 
-                            var approval = TryBuildPermissionRequest(session, descriptor, typedInput);
+                            var approval = TryBuildPermissionRequest(session, descriptor, typedInput)
+                                ?? (objectDecision.NeedsApproval
+                                    ? new PermissionConsentRequest
+                                    {
+                                        SkillId = "tool:" + descriptor.ToolId,
+                                        SkillName = ToolApprovalDisplayName(descriptor, descriptor.EffectiveSideEffect(typedInput)),
+                                        FunctionName = BuildApprovalFunctionName(descriptor, typedInput),
+                                        SessionId = session.ConversationId,
+                                        MissingPermissions =
+                                        [
+                                            new SkillPermission
+                                            {
+                                                PermissionId = "tool.object_rule_approval",
+                                                Name = objectDecision.Code ?? "Object Rule Approval",
+                                                Description = objectDecision.Reason ?? "This action requires explicit approval under object rules.",
+                                                Level = PermissionLevel.Elevated,
+                                            }
+                                        ]
+                                    }
+                                    : null);
                             var delegated = (!session.UserRequestAuthorized || session.TurnContext?.ApplicationId is not null) &&
                                 !guardEscalated && session.AuthorizeDelegatedToolAsync is { } authorizeDelegated
                                 ? await authorizeDelegated(descriptor, typedInput, toolToken)
@@ -2973,7 +3186,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                                 // closed — unlike an ordinary missing broker,
                                 // where the action is presumed legitimate.
                                 resultJson =
-                                    $"Blocked by safety guard: {guardDecision!.BlockReason ?? "This action needs explicit user approval."} "
+                                    $"Blocked by safety guard: {escalationReason ?? "This action needs explicit user approval."} "
                                     + "No approval channel is available on this surface, so the action was not run. Surface this to "
                                     + "the user and only proceed if they explicitly confirm the action in this conversation.";
                                 isError = true;
@@ -3202,6 +3415,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                                 isError = false;
                             }
                         }
+                        }
                     }
                 }
                 catch (OperationCanceledException) when (executionToken.IsCancellationRequested)
@@ -3269,6 +3483,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 {
                     WorkspaceChangeObserved = workspaceChangeObserved && !isError && wasDispatched,
                     PermissionDeniedByUser = permissionDeniedByUser,
+                    IsRecoveryRedirect = isRecoveryRedirect,
                 };
             }
 
@@ -3503,15 +3718,24 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
 
                 var originalLen = resultJson.Length;
-                resultJson = TruncateToolResult(resultJson, session.Profile.MaxToolResultBytes);
-                var wasTruncated = resultJson.Length != originalLen;
+                var eventResultJson = TruncateToolResult(resultJson, session.Profile.MaxToolResultBytes);
+                var modelResultJson = eventResultJson;
+                if (_toolOutputSpillStore is { Options.Enabled: true } spillStore
+                    && !string.Equals(invokedDescriptor?.ToolId, ToolOutputSpillTools.InspectToolId, StringComparison.OrdinalIgnoreCase)
+                    && resultJson.Length > spillStore.Options.SpillThresholdChars
+                    && !string.IsNullOrWhiteSpace(session.ConversationId))
+                {
+                    var (_, previewJson) = spillStore.StoreWithPreview(session.ConversationId, invokedDescriptor?.ToolId ?? call.Name, resultJson);
+                    modelResultJson = TruncateToolResult(previewJson, session.Profile.MaxToolResultBytes);
+                }
+                var wasTruncated = eventResultJson.Length != originalLen;
 
                 _logger.LogInformation(
                     "← Agent tool {Tool} {Status} in {Elapsed}ms (resultLen={ResultLen}{TruncSuffix})",
                     invokedDescriptor?.ToolId??call.Name,
                     isError ? "ERRORED" : "ok",
                     (int)(DateTime.UtcNow - toolStartedAt).TotalMilliseconds,
-                    resultJson.Length,
+                    eventResultJson.Length,
                     wasTruncated ? $", truncated from {originalLen}" : "");
 
                 if (rawResult is IToolExecutionEvidence evidence && !evidence.Succeeded) isError = true;
@@ -3538,7 +3762,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
                 AppendTranscript(new ChatMessage(
                     ChatRole.Tool,
-                    [new ToolResultPart(call.Id, session.RequireCorrelatedToolResults ? ToolDispatchPolicy.CorrelatedResult(call.Id, invokedDescriptor?.ToolId ?? call.Name, resultJson, isError) : resultJson, isError)]));
+                    [new ToolResultPart(call.Id, session.RequireCorrelatedToolResults ? ToolDispatchPolicy.CorrelatedResult(call.Id, invokedDescriptor?.ToolId ?? call.Name, modelResultJson, isError) : modelResultJson, isError)]));
                 if (call.NativeComputerCall is not null)
                 {
                     if (isError || rawResult is not SwarmCore.Abstractions.Computer.ComputerActionResult { Succeeded: true, Observation: { PngBase64: not null } } computerResult)
@@ -3552,7 +3776,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     {
                         computerBinding = new(call.Name, computerResult.Observation);
                         var nativeResult = new ChatMessage(ChatRole.Tool,
-                            [new ToolResultPart(call.Id, resultJson) { NativeComputerScreenshot = computerResult.Observation }]);
+                            [new ToolResultPart(call.Id, modelResultJson) { NativeComputerScreenshot = computerResult.Observation }]);
                         providerTranscript[^1] = nativeResult;
                         if (nativeContinuationInput.Count > 0) nativeContinuationInput[^1] = nativeResult;
                     }
@@ -3578,6 +3802,63 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 }
                 completedToolCalls++;
                 resolvedCallIds.Add(call.Id);
+                var effectiveSideEffect = invokedDescriptor is null
+                    ? ToolSideEffect.WritesLocal
+                    : dispatchPlans.GetValueOrDefault(call.Id)?.SideEffect ?? invokedDescriptor.SideEffect;
+                var canonicalToolId = invokedDescriptor?.ToolId ?? call.Name;
+                var sameTurnReplay = IsSameTurnHistoryReplay(canonicalToolId, call.Input, executedCallIdsThisTurn);
+                executedCallIdsThisTurn.Add(call.Id);
+                var evidenceFingerprint = ContinualObjectiveProgressPolicy.Fingerprint(
+                [
+                    new ContinualProgressEvidence(
+                        canonicalToolId,
+                        !isError && effectiveSideEffect == ToolSideEffect.ReadOnly
+                            ? string.Empty
+                            : AgentRepeatedToolCallGuard.Normalize(call.Input),
+                        NormalizeVolatileEvidenceWrappers(resultJson),
+                        isError,
+                        effectiveSideEffect.ToString())
+                ]);
+                var discoveredNewEntity = false;
+                var isSearchListingResult = !isError
+                    && effectiveSideEffect == ToolSideEffect.ReadOnly
+                    && TryTrackSearchEntityDiscovery(canonicalToolId, resultJson, observedSearchEntityKeys, out discoveredNewEntity);
+                if (isSearchListingResult)
+                {
+                    if (!execution.IsRecoveryRedirect && !sameTurnReplay && discoveredNewEntity)
+                    {
+                        iterationDiscoveredNewSearchEntity = true;
+                    }
+                }
+                else
+                {
+                    iterationHadNonSearchCall = true;
+                    var discoveredNewPassage = false;
+                    var isTrackedReadPassage = !isError
+                        && effectiveSideEffect == ToolSideEffect.ReadOnly
+                        && TryTrackReadPassageDiscovery(canonicalToolId, resultJson, observedReadPassageKeys, out discoveredNewPassage);
+                    var nonSearchEvidenceIsNew = isTrackedReadPassage
+                        ? discoveredNewPassage
+                        : observedEvidenceFingerprints.Add(evidenceFingerprint);
+                    if (execution.IsRecoveryRedirect
+                        && resultJson.Contains(AgentRepeatedToolCallGuard.ReadOnlyRepeatMarker, StringComparison.OrdinalIgnoreCase)
+                        && resultJson.Contains(AgentRepeatedToolCallGuard.RecoveryMarker, StringComparison.OrdinalIgnoreCase))
+                    {
+                        iterationHadReadOnlyRecoveryExhaustion = true;
+                    }
+                    if (!execution.IsRecoveryRedirect && !sameTurnReplay && ((!isError && effectiveSideEffect != ToolSideEffect.ReadOnly) || nonSearchEvidenceIsNew))
+                    {
+                        iterationMadeNonSearchProgress = true;
+                        if (!isError && effectiveSideEffect != ToolSideEffect.ReadOnly)
+                        {
+                            iterationMadeStateChange = true;
+                        }
+                        if (!isError)
+                        {
+                            hasSubstantiveEvidence = true;
+                        }
+                    }
+                }
                 if (adaptive?.State is not null)
                     adaptiveQueue.Enqueue(new() { WorkId = adaptive.State.Identity.WorkId, Sequence = 0,
                         EvidenceId = "tool:" + session.TurnId + ":" + call.Id,
@@ -3591,7 +3872,7 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 yield return new ToolCallCompletedEvent(
                     call.Id,
                     invokedDescriptor?.ToolId??call.Name,
-                    resultJson,
+                    eventResultJson,
                     isError,
                     DateTime.UtcNow - toolStartedAt)
                 { WasDispatched = wasDispatched, WorkspaceChangeObserved = execution.WorkspaceChangeObserved && wasDispatched && !isError,
@@ -3745,6 +4026,46 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 hasRequiredEvidenceForSynthesis = true;
             }
 
+            iterationMadeProgress = iterationMadeNonSearchProgress
+                || (iterationDiscoveredNewSearchEntity
+                    && !iterationHadNonSearchCall
+                    && !(hasSubstantiveEvidence && previousIterationWasSearchOnly));
+            previousIterationWasSearchOnly = !iterationHadNonSearchCall && iterationDiscoveredNewSearchEntity;
+
+            if (iterationMadeStateChange)
+            {
+                noProgressNudgeSent = false;
+            }
+
+            if ((!iterationMadeProgress || (iterationHadReadOnlyRecoveryExhaustion && hasSubstantiveEvidence)) && !forceWrapUp)
+            {
+                if (!noProgressNudgeSent)
+                {
+                    noProgressNudgeSent = true;
+                    AppendTranscript(ChatMessage.Text(ChatRole.User, EngineAuthoredNotice.Create(
+                        "no new progress",
+                        "Every tool call in that batch returned information already observed earlier in this turn (no new progress). "
+                        + "Either take a materially different step that gathers new information, or synthesize and answer the user's question directly from the evidence above.")));
+                    _logger.LogInformation(
+                        "Iteration {Iter}: tool batch produced no new evidence; nudging model to change strategy or answer.",
+                        iter + 1);
+                }
+                else if (!wrapUpNoticeSent)
+                {
+                    forceWrapUp = true;
+                    wrapUpNoticeSent = true;
+                    AppendTranscript(ChatMessage.Text(ChatRole.User, EngineAuthoredNotice.Create(
+                        "no progress wrap-up",
+                        "Tool use is now closed for this turn because the turn repeatedly produced tool batches with no new evidence or state change. "
+                        + "Synthesize and deliver your complete, source-cited answer NOW using the evidence already gathered above.")));
+                    _logger.LogWarning(
+                        "Iteration {Iter}: consecutive tool batches produced no new evidence; forcing no-tools wrap-up.",
+                        iter + 1);
+                    yield return new AgentStatusEvent(
+                        "\n⚠️ No new progress from repeated tool calls — wrapping up with the evidence gathered so far.\n");
+                }
+            }
+
             if (cumulativeTokenBudgetReached && !forceWrapUp)
             {
                 forceWrapUp = true;
@@ -3756,6 +4077,12 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 yield return new AgentStatusEvent(
                     $"\n⚠️ This turn reached its {session.Profile.MaxCumulativeTokens:N0}-token safety budget — wrapping up with the work completed so far.\n");
             }
+        }
+        }
+        finally
+        {
+            foregroundTurn?.Dispose();
+            _modelCompactionCoordinator?.Clear(session.ConversationId);
         }
 
         yield return new ErroredEvent($"Agent exceeded the maximum of {iterationLimit} iterations without a final answer.");
@@ -4550,8 +4877,8 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         return flattened.Length <= 120 ? flattened : flattened[..120] + "…";
     }
 
-    private static Dictionary<string, object> BuildUserWaitingExecutionSettings(AgentProfileSnapshot profile,
-        string? workspaceRoot = null, LlmTaskDemand? demand = null)
+    internal static Dictionary<string, object> BuildUserWaitingExecutionSettings(AgentProfileSnapshot profile,
+        string? workspaceRoot = null, LlmTaskDemand? demand = null, string? toolGatheringReasoningEffort = null)
     {
         // These adapters return an entire response, including tool arguments, at
         // once. A short chat deadline can repeatedly kill a valid artifact just
@@ -4577,7 +4904,14 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         // runs in the project, not in its scratch folder, so it never takes that folder for the repository.
         if (!string.IsNullOrWhiteSpace(workspaceRoot))
             settings[LlmReservedExecutionSettings.SubscriptionCliWorkingDirectory] = workspaceRoot;
-        if (!string.IsNullOrWhiteSpace(profile.ReasoningEffort)) settings["reasoning_effort"] = profile.ReasoningEffort;
+        if (!string.IsNullOrWhiteSpace(profile.ReasoningEffort))
+        {
+            settings["reasoning_effort"] = profile.ReasoningEffort;
+        }
+        else if (!string.IsNullOrWhiteSpace(toolGatheringReasoningEffort))
+        {
+            settings[LlmReservedExecutionSettings.ToolGatheringReasoningEffort] = toolGatheringReasoningEffort;
+        }
         return settings;
     }
 
@@ -5270,10 +5604,12 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
         AgentSession session,
         ToolDescriptor descriptor,
         object typedInput,
+        JsonObject? rawInput,
         CancellationToken ct)
     {
         if (_guard is null) return null;
 
+        var readOnlyToolIds = BuildPureReadOnlyToolIdSet(session);
         var effectiveSideEffect = descriptor.EffectiveSideEffect(typedInput);
         if (!descriptor.RequiresInvocationGuard(typedInput, effectiveSideEffect))
         {
@@ -5289,7 +5625,9 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                         session.Transcript,
                         session.Profile.SystemPrompt)
                     {
-                        ReadOnlyLoopCheckOnly = true
+                        ReadOnlyLoopCheckOnly = true,
+                        ReadOnlyToolIds = readOnlyToolIds,
+                        RawInput = rawInput,
                     },
                     ct).ConfigureAwait(false);
                 // Plain reads never trigger approval escalations or hard safety blocks;
@@ -5321,7 +5659,11 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                     typedInput,
                     session.ConversationId,
                     session.Transcript,
-                    session.Profile.SystemPrompt),
+                    session.Profile.SystemPrompt)
+                {
+                    ReadOnlyToolIds = readOnlyToolIds,
+                    RawInput = rawInput,
+                },
                 ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -5339,6 +5681,70 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
                 "The safety guard that checks whether this action was authored by untrusted third-party content "
                 + "failed to run, so the call is unverified. Explicit user approval is required for this call.");
         }
+    }
+
+    private static async Task<ObjectRuleDecision> CheckObjectActionBindingAsync(
+        AgentSession session,
+        ToolDescriptor descriptor,
+        JsonObject? input,
+        IObjectViewProvider? viewProvider,
+        IObjectRuleEvaluator? ruleEvaluator,
+        CancellationToken ct)
+    {
+        if (descriptor.ActionBinding is not { } binding)
+            return ObjectRuleDecision.Allowed();
+        if (viewProvider is null && ruleEvaluator is null)
+            return ObjectRuleDecision.Allowed();
+
+        var targetRef = OntologyObjectToolFilter.ResolveTargetObjectRef(binding, input, session.ActiveObjectRef);
+        if (targetRef is null)
+            return ObjectRuleDecision.Allowed();
+
+        ObjectView? liveView;
+        if (viewProvider is not null)
+        {
+            liveView = await viewProvider.GetObjectViewAsync(targetRef, ct).ConfigureAwait(false);
+            if (liveView is null)
+            {
+                return ObjectRuleDecision.Denied(
+                    "object_not_found",
+                    $"Target {binding.TargetTypeId} '{targetRef.RecordId}' was not found or is outside your access scope.");
+            }
+
+            if (!OntologyObjectToolFilter.IsStateAllowed(binding, liveView.State))
+            {
+                return ObjectRuleDecision.Denied(
+                    "invalid_state",
+                    $"Tool '{descriptor.ToolId}' is not permitted while {binding.TargetTypeId} is in state '{liveView.State ?? "(none)"}'.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(binding.ExpectedVersionParameter)
+                && OntologyObjectToolFilter.TryReadScalarString(input, binding.ExpectedVersionParameter, out var expectedVersion)
+                && liveView.Ref.Version is not null
+                && !string.Equals(expectedVersion, liveView.Ref.Version, StringComparison.Ordinal))
+            {
+                return ObjectRuleDecision.Denied(
+                    "version_conflict",
+                    $"Expected version '{expectedVersion}' does not match current version '{liveView.Ref.Version}'. Reload the record first.");
+            }
+        }
+        else
+        {
+            liveView = new ObjectView(
+                targetRef,
+                targetRef.RecordId,
+                null,
+                new Dictionary<string, JsonElement>(StringComparer.Ordinal),
+                [],
+                []);
+        }
+
+        if (ruleEvaluator is null)
+            return ObjectRuleDecision.Allowed();
+
+        return await ruleEvaluator.EvaluateAsync(
+            new ObjectRuleContext(liveView, descriptor.ToolId, binding, input),
+            ct).ConfigureAwait(false);
     }
 
     private static SkillPermission? BuildPermissionForTool(ToolDescriptor descriptor, ToolSideEffect effectiveSideEffect)
@@ -5508,6 +5914,403 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             }
         }
         return reclaimed;
+    }
+
+    internal static int DeduplicateConsumedToolResultsInPlace(IList<ChatMessage> transcript, int currentTurnStart)
+    {
+        var floor = Math.Max(0, currentTurnStart);
+        var lastToolUseIndex = -1;
+        for (var i = transcript.Count - 1; i >= floor; i--)
+        {
+            if (transcript[i].Role == ChatRole.Assistant && transcript[i].Parts.Any(static p => p is ToolUsePart))
+            {
+                lastToolUseIndex = i;
+                break;
+            }
+        }
+
+        if (lastToolUseIndex <= floor)
+        {
+            return 0;
+        }
+
+        var toolNamesByCallId = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = floor; i < transcript.Count; i++)
+        {
+            foreach (var part in transcript[i].Parts)
+            {
+                if (part is ToolUsePart call && !string.IsNullOrWhiteSpace(call.Id))
+                {
+                    toolNamesByCallId[call.Id] = call.Name;
+                }
+            }
+        }
+
+        const string DuplicateOmittedMarker =
+            "[earlier duplicate tool result omitted: identical record appears in a more recent tool result below]";
+
+        var seenPassages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenContentHashes = new HashSet<string>(StringComparer.Ordinal);
+        var reclaimed = 0;
+
+        for (var i = transcript.Count - 1; i >= floor; i--)
+        {
+            var msg = transcript[i];
+            if (msg.Role != ChatRole.Tool) continue;
+
+            var allowOmit = i < lastToolUseIndex;
+            var changed = false;
+            var newParts = allowOmit ? new List<ChatContentPart>(msg.Parts.Count) : null;
+
+            foreach (var part in msg.Parts)
+            {
+                if (part is ToolResultPart { IsError: false } trp
+                    && trp.Content.Length > ContextFitFloorCharacters
+                    && !trp.Content.StartsWith("[earlier ", StringComparison.OrdinalIgnoreCase))
+                {
+                    var toolName = !string.IsNullOrEmpty(trp.ToolUseId)
+                        && toolNamesByCallId.TryGetValue(trp.ToolUseId, out var resolvedName)
+                        ? resolvedName
+                        : "tool";
+
+                    var localPassages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var hasPassages = TryTrackReadPassageDiscovery(toolName, trp.Content, localPassages, out _);
+
+                    var contentHash = ContinualObjectiveProgressPolicy.Fingerprint(
+                    [
+                        new ContinualProgressEvidence(
+                            toolName,
+                            string.Empty,
+                            NormalizeVolatileEvidenceWrappers(trp.Content),
+                            false,
+                            ToolSideEffect.ReadOnly.ToString())
+                    ]);
+
+                    var isDuplicate = false;
+                    if (hasPassages && localPassages.Count > 0)
+                    {
+                        isDuplicate = localPassages.All(seenPassages.Contains);
+                        foreach (var pk in localPassages) seenPassages.Add(pk);
+                    }
+
+                    if (!seenContentHashes.Add(contentHash))
+                    {
+                        isDuplicate = true;
+                    }
+
+                    if (allowOmit && isDuplicate && DuplicateOmittedMarker.Length < trp.Content.Length)
+                    {
+                        reclaimed += trp.Content.Length - DuplicateOmittedMarker.Length;
+                        newParts!.Add(trp with { Content = DuplicateOmittedMarker });
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                if (newParts is not null)
+                {
+                    newParts.Add(part);
+                }
+            }
+
+            if (changed && newParts is not null)
+            {
+                transcript[i] = msg with { Parts = newParts };
+            }
+        }
+
+        return reclaimed;
+    }
+
+    private static readonly string[] ListingContentExclusionKeys =
+        ["evidenceText", "body", "bodyMarkdown", "fullText", "documentText", "fileContent", "text", "content"];
+
+    private static readonly string[] ListingArrayKeys =
+        ["hits", "candidates", "sources", "attachments", "files", "items", "matches", "messages", "events", "claims", "parties", "entries", "results", "records"];
+
+    private static readonly string[] ListingMetadataKeys =
+        ["query", "totalMatches", "linkedSourceCount", "sourceCount", "totalCount", "nextSkip", "hasMore", "omittedCount", "status"];
+
+    private static readonly string[] ListingItemIdentifierKeys =
+        ["sourceIdentity", "identity", "recordId", "id", "fileName", "path", "title"];
+
+    public const string IdempotentAcrossTurnsMetadataKey = "idempotentAcrossTurns";
+
+    private static readonly string[] ListingItemTitleKeys =
+        ["title", "fileName", "name", "subject"];
+
+    internal static bool TryFindInTurnVerbatimReadResult(
+        IReadOnlyList<ChatMessage> transcript,
+        int currentTurnStart,
+        string toolId,
+        JsonObject? currentInput,
+        IReadOnlyDictionary<string, ToolDescriptor> toolsById,
+        IReadOnlyDictionary<string, ToolDescriptor> discoverableToolsById,
+        out string priorCallId,
+        bool allowAcrossTurns = false)
+    {
+        priorCallId = string.Empty;
+        var floor = allowAcrossTurns ? 0 : Math.Clamp(currentTurnStart, 0, transcript.Count);
+        var targetInput = AgentRepeatedToolCallGuard.Normalize(currentInput);
+
+        // Track calls from the current turn up to now; any non-ReadOnly mutation clears earlier read state.
+        var matchingCalls = new Dictionary<string, string>(StringComparer.Ordinal);
+        var resultsByCallId = new Dictionary<string, ToolResultPart>(StringComparer.Ordinal);
+
+        for (var i = floor; i < transcript.Count; i++)
+        {
+            var msg = transcript[i];
+            foreach (var part in msg.Parts)
+            {
+                if (part is ToolUsePart use)
+                {
+                    var desc = ToolDispatchPolicy.Resolve(toolsById.Values, use.Name)
+                               ?? ToolDispatchPolicy.Resolve(discoverableToolsById.Values, use.Name);
+                    if (desc is null || desc.EffectiveSideEffect(use.Input) != ToolSideEffect.ReadOnly)
+                    {
+                        matchingCalls.Clear();
+                        resultsByCallId.Clear();
+                        continue;
+                    }
+
+                    if (desc.ToolId.Equals(toolId, StringComparison.OrdinalIgnoreCase)
+                        && AgentRepeatedToolCallGuard.Normalize(use.Input) == targetInput)
+                    {
+                        matchingCalls[use.Id] = use.Id;
+                    }
+                }
+                else if (part is ToolResultPart res && !string.IsNullOrEmpty(res.ToolUseId))
+                {
+                    resultsByCallId[res.ToolUseId] = res;
+                }
+            }
+        }
+
+        foreach (var callId in matchingCalls.Values)
+        {
+            if (resultsByCallId.TryGetValue(callId, out var res)
+                && !res.IsError
+                && res.Content.Length > ContextFitFloorCharacters
+                && !res.Content.StartsWith("[earlier ", StringComparison.OrdinalIgnoreCase))
+            {
+                priorCallId = callId;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal static int CompactConsumedListingResultsInPlace(IList<ChatMessage> transcript, int currentTurnStart)
+    {
+        var floor = Math.Max(0, currentTurnStart);
+        var lastToolUseIndex = -1;
+        for (var i = transcript.Count - 1; i >= floor; i--)
+        {
+            if (transcript[i].Role == ChatRole.Assistant && transcript[i].Parts.Any(static p => p is ToolUsePart))
+            {
+                lastToolUseIndex = i;
+                break;
+            }
+        }
+
+        if (lastToolUseIndex <= floor)
+        {
+            return 0;
+        }
+
+        var reclaimed = 0;
+        for (var i = floor; i < lastToolUseIndex; i++)
+        {
+            var msg = transcript[i];
+            if (msg.Role != ChatRole.Tool) continue;
+
+            var changed = false;
+            var newParts = new List<ChatContentPart>(msg.Parts.Count);
+            foreach (var part in msg.Parts)
+            {
+                if (part is ToolResultPart { IsError: false } trp
+                    && trp.Content.Length > ContextFitFloorCharacters
+                    && TryBuildCompactListingSummary(trp.Content) is { } compact
+                    && compact.Length < trp.Content.Length)
+                {
+                    reclaimed += trp.Content.Length - compact.Length;
+                    newParts.Add(trp with { Content = compact });
+                    changed = true;
+                }
+                else
+                {
+                    newParts.Add(part);
+                }
+            }
+
+            if (changed)
+            {
+                transcript[i] = msg with { Parts = newParts };
+            }
+        }
+
+        return reclaimed;
+    }
+
+    internal static string? TryBuildCompactListingSummary(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content)
+            || content.Length > 250_000
+            || !content.AsSpan().TrimStart().StartsWith("{"))
+        {
+            return null;
+        }
+
+        JsonObject? root;
+        try
+        {
+            root = JsonNode.Parse(content) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (root is null)
+        {
+            return null;
+        }
+
+        foreach (var kv in root)
+        {
+            if (ListingContentExclusionKeys.Any(k => k.Equals(kv.Key, StringComparison.OrdinalIgnoreCase))
+                && kv.Value is JsonValue jv
+                && jv.TryGetValue<string>(out var bodyText)
+                && bodyText.Length > 1000)
+            {
+                return null;
+            }
+        }
+
+        var arrayEntries = new List<(string Key, JsonArray Array)>();
+        foreach (var kv in root)
+        {
+            if (kv.Value is JsonArray arr
+                && ListingArrayKeys.Any(k => k.Equals(kv.Key, StringComparison.OrdinalIgnoreCase)))
+            {
+                arrayEntries.Add((kv.Key, arr));
+            }
+        }
+
+        if (arrayEntries.Count == 0)
+        {
+            return null;
+        }
+
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"[earlier listing compacted: {content.Length:N0} chars -> compact index; full documents already read remain above, or re-query with narrower filters if needed]\n");
+
+        var metaParts = new List<string>();
+        foreach (var key in ListingMetadataKeys)
+        {
+            foreach (var kv in root)
+            {
+                if (!kv.Key.Equals(key, StringComparison.OrdinalIgnoreCase) || kv.Value is not JsonValue jv)
+                {
+                    continue;
+                }
+
+                var raw = jv.TryGetValue<string>(out var s) ? s : jv.ToJsonString();
+                if (!string.IsNullOrWhiteSpace(raw))
+                {
+                    if (raw.Length > 80) raw = raw[..80] + "…";
+                    metaParts.Add($"{kv.Key}={raw}");
+                }
+                break;
+            }
+        }
+
+        if (metaParts.Count > 0)
+        {
+            sb.Append("meta: ").Append(string.Join(", ", metaParts)).Append('\n');
+        }
+
+        foreach (var (arrayKey, arr) in arrayEntries)
+        {
+            var ids = new List<string>(25);
+            foreach (var node in arr)
+            {
+                if (ids.Count >= 25) break;
+                string? identifier = null;
+                string? title = null;
+                if (node is JsonObject itemObj)
+                {
+                    foreach (var idKey in ListingItemIdentifierKeys)
+                    {
+                        foreach (var kv in itemObj)
+                        {
+                            if (kv.Key.Equals(idKey, StringComparison.OrdinalIgnoreCase)
+                                && kv.Value is JsonValue idVal
+                                && idVal.TryGetValue<string>(out var idStr)
+                                && !string.IsNullOrWhiteSpace(idStr))
+                            {
+                                identifier = idStr.Trim();
+                                break;
+                            }
+                        }
+                        if (identifier is not null) break;
+                    }
+
+                    foreach (var titleKey in ListingItemTitleKeys)
+                    {
+                        foreach (var kv in itemObj)
+                        {
+                            if (kv.Key.Equals(titleKey, StringComparison.OrdinalIgnoreCase)
+                                && kv.Value is JsonValue titleVal
+                                && titleVal.TryGetValue<string>(out var titleStr)
+                                && !string.IsNullOrWhiteSpace(titleStr))
+                            {
+                                title = titleStr.Trim();
+                                break;
+                            }
+                        }
+                        if (title is not null) break;
+                    }
+                }
+                else if (node is JsonValue val && val.TryGetValue<string>(out var scalarStr) && !string.IsNullOrWhiteSpace(scalarStr))
+                {
+                    identifier = scalarStr.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(identifier))
+                {
+                    if (identifier.Length > 80) identifier = identifier[..80] + "…";
+                    if (!string.IsNullOrWhiteSpace(title)
+                        && !string.Equals(title, identifier, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (title.Length > 80) title = title[..80] + "…";
+                        ids.Add($"{identifier} ({title})");
+                    }
+                    else
+                    {
+                        ids.Add(identifier);
+                    }
+                }
+            }
+
+            sb.Append(arrayKey).Append(" (").Append(arr.Count).Append("): ");
+            sb.Append(ids.Count > 0 ? string.Join(", ", ids) : "(empty)");
+            if (arr.Count > ids.Count)
+            {
+                sb.Append($" …(+{arr.Count - ids.Count} more)");
+            }
+            sb.Append('\n');
+        }
+
+        var result = sb.ToString().TrimEnd();
+        const int maxSummaryLength = 1500;
+        if (result.Length > maxSummaryLength)
+        {
+            result = result[..(maxSummaryLength - 1)] + "…";
+        }
+
+        return result.Length < content.Length ? result : null;
     }
 
     /// <summary>
@@ -5946,5 +6749,564 @@ public sealed class ToolUseAgentEngine : IToolUseAgentEngine
             }
         }
         return masked ?? input;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex UntrustedFenceNonceRegex = new(
+        @"((?:BEGIN|END)\s+UNTRUSTED\s+[^\r\n—'\\]+?)\s+[0-9a-f]{32}(?=[\s'\]—\\]|$)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex CitationAliasJsonRegex = new(
+        @"""alias""\s*:\s*""S\d+""",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex CitationAliasTagRegex = new(
+        @"\[S\d+\]",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex VolatileCollectionTimestampJsonRegex = new(
+        @"(""(?:collectedAt|collectedAtUtc|generatedAtUtc|retrievedAtUtc|checkedAtUtc)""\s*:\s*)""[^""]*""",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase
+        | System.Text.RegularExpressions.RegexOptions.CultureInvariant
+        | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static HashSet<string> BuildPureReadOnlyToolIdSet(AgentSession session)
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tool in session.Tools.Concat(session.DiscoverableTools))
+        {
+            if (tool.SideEffect is ToolSideEffect.ReadOnly or ToolSideEffect.ExecutionMetadata
+                && tool.ResolveSideEffect is null)
+            {
+                ids.Add(tool.ToolId);
+            }
+        }
+        return ids;
+    }
+
+    internal static string NormalizeVolatileEvidenceWrappers(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return value;
+        var normalized = UntrustedFenceNonceRegex.Replace(value, "$1 <nonce>");
+        normalized = CitationAliasJsonRegex.Replace(normalized, "\"alias\":\"S#\"");
+        normalized = CitationAliasTagRegex.Replace(normalized, "[S#]");
+        return VolatileCollectionTimestampJsonRegex.Replace(normalized, "$1\"<ts>\"");
+    }
+
+    internal static int SelectCompactionPreserveIndex(
+        IReadOnlyList<ChatMessage> summaryInput,
+        int currentTurnProviderStart,
+        int targetRetainedCharacters)
+    {
+        if (summaryInput.Count == 0) return 0;
+
+        var defaultProposed = Math.Max(Math.Min(currentTurnProviderStart, summaryInput.Count - 1), summaryInput.Count - 4);
+        var bestBoundary = WorkingContextCodec.SafeBoundary(summaryInput, defaultProposed);
+        if (targetRetainedCharacters <= 0 || bestBoundary <= 0)
+        {
+            return bestBoundary;
+        }
+
+        var minFloor = Math.Max(0, currentTurnProviderStart);
+        while (bestBoundary > minFloor)
+        {
+            var candidate = WorkingContextCodec.SafeBoundary(summaryInput, bestBoundary - 1);
+            if (candidate <= 0 || candidate >= bestBoundary || candidate < minFloor)
+            {
+                break;
+            }
+
+            var hasNonUserInPrefix = false;
+            for (var i = 0; i < candidate; i++)
+            {
+                if (summaryInput[i].Role != ChatRole.User)
+                {
+                    hasNonUserInPrefix = true;
+                    break;
+                }
+            }
+            if (!hasNonUserInPrefix)
+            {
+                break;
+            }
+
+            if (CountTranscriptCharacters(summaryInput.Skip(candidate)) > targetRetainedCharacters)
+            {
+                break;
+            }
+
+            bestBoundary = candidate;
+        }
+
+        return bestBoundary;
+    }
+
+    internal static bool IsSameTurnHistoryReplay(
+        string canonicalToolId,
+        JsonObject? input,
+        IReadOnlySet<string> executedCallIdsThisTurn)
+    {
+        if (input is not null)
+        {
+            string? section = null;
+            foreach (var kv in input)
+            {
+                if (string.Equals(kv.Key, "callId", StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue callIdValue
+                    && callIdValue.TryGetValue<string>(out var callId)
+                    && !string.IsNullOrWhiteSpace(callId)
+                    && executedCallIdsThisTurn.Contains(callId.Trim()))
+                {
+                    return true;
+                }
+
+                if (string.Equals(kv.Key, "section", StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue sectionValue
+                    && sectionValue.TryGetValue<string>(out var rawSection))
+                {
+                    section = rawSection;
+                }
+            }
+
+            if (string.Equals(canonicalToolId, "work.read-history", StringComparison.OrdinalIgnoreCase)
+                && executedCallIdsThisTurn.Count > 0
+                && (string.IsNullOrWhiteSpace(section)
+                    || string.Equals(section.Trim(), "receipts", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        else if (string.Equals(canonicalToolId, "work.read-history", StringComparison.OrdinalIgnoreCase)
+                 && executedCallIdsThisTurn.Count > 0)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool TryTrackSearchEntityDiscovery(
+        string canonicalToolId,
+        string resultJson,
+        HashSet<string> observedSearchEntityKeys,
+        out bool discoveredNewEntity)
+    {
+        discoveredNewEntity = false;
+        if (string.IsNullOrWhiteSpace(resultJson)
+            || resultJson.Length > 200_000
+            || !resultJson.AsSpan().TrimStart().StartsWith("{"))
+        {
+            return false;
+        }
+
+        JsonObject? root;
+        try
+        {
+            root = JsonNode.Parse(resultJson) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (root is null)
+        {
+            return false;
+        }
+
+        foreach (var kv in root)
+        {
+            if (string.Equals(kv.Key, "passages", StringComparison.OrdinalIgnoreCase)
+                && kv.Value is JsonArray)
+            {
+                return false;
+            }
+
+            if (ListingContentExclusionKeys.Any(k => k.Equals(kv.Key, StringComparison.OrdinalIgnoreCase))
+                && kv.Value is JsonValue jv
+                && jv.TryGetValue<string>(out var bodyText)
+                && bodyText.Length > 1000)
+            {
+                return false;
+            }
+        }
+
+        JsonArray? items = null;
+        var matchedSources = false;
+        foreach (var kv in root)
+        {
+            if ((string.Equals(kv.Key, "hits", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(kv.Key, "candidates", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(kv.Key, "files", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(kv.Key, "matches", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(kv.Key, "sources", StringComparison.OrdinalIgnoreCase))
+                && kv.Value is JsonArray array)
+            {
+                items = array;
+                matchedSources = string.Equals(kv.Key, "sources", StringComparison.OrdinalIgnoreCase);
+                break;
+            }
+        }
+
+        if (items is null)
+        {
+            return false;
+        }
+
+        var listingArrays = new List<(string Kind, JsonArray Array)> { (matchedSources ? "source" : string.Empty, items) };
+        if (matchedSources)
+        {
+            foreach (var kv in root)
+            {
+                if (kv.Value is JsonArray siblingArray
+                    && (string.Equals(kv.Key, "notes", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Key, "claims", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Key, "events", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(kv.Key, "parties", StringComparison.OrdinalIgnoreCase)))
+                {
+                    listingArrays.Add((kv.Key.ToLowerInvariant(), siblingArray));
+                }
+            }
+        }
+
+        var totalItems = 0;
+        foreach (var (_, arr) in listingArrays)
+        {
+            totalItems += arr.Count;
+        }
+
+        if (totalItems == 0)
+        {
+            discoveredNewEntity = observedSearchEntityKeys.Add($"{canonicalToolId}:<empty>");
+            return true;
+        }
+
+        var entityKeys = new List<string>(totalItems);
+        foreach (var (arrayKind, arr) in listingArrays)
+        {
+            foreach (var node in arr)
+            {
+                if (node is not JsonObject itemObj)
+                {
+                    if (!matchedSources || string.Equals(arrayKind, "source", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                var entityId = ExtractSearchEntityId(itemObj);
+                if (string.IsNullOrWhiteSpace(entityId))
+                {
+                    if (!matchedSources || string.Equals(arrayKind, "source", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                entityKeys.Add(string.IsNullOrEmpty(arrayKind) || string.Equals(arrayKind, "source", StringComparison.Ordinal)
+                    ? $"{canonicalToolId}:{entityId}"
+                    : $"{canonicalToolId}:{arrayKind}:{entityId}");
+            }
+        }
+
+        foreach (var key in entityKeys)
+        {
+            if (observedSearchEntityKeys.Add(key))
+            {
+                discoveredNewEntity = true;
+            }
+        }
+
+        return true;
+
+        static string? ExtractSearchEntityId(JsonObject itemObj)
+        {
+            string? sourceIdentity = null;
+            string? identity = null;
+            string? toolId = null;
+            string? recordId = null;
+            string? kind = null;
+            string? accountId = null;
+            string? noteId = null;
+            string? claimId = null;
+            string? eventId = null;
+            string? partyId = null;
+            string? uri = null;
+            string? contentHash = null;
+            string? id = null;
+            string? name = null;
+            string? path = null;
+            foreach (var kv in itemObj)
+            {
+                if (kv.Value is not JsonValue value || !value.TryGetValue<string>(out var str) || string.IsNullOrWhiteSpace(str))
+                {
+                    continue;
+                }
+
+                var trimmed = str.Trim();
+                if (string.Equals(kv.Key, "sourceIdentity", StringComparison.OrdinalIgnoreCase))
+                {
+                    sourceIdentity = trimmed;
+                }
+                else if (string.Equals(kv.Key, "identity", StringComparison.OrdinalIgnoreCase))
+                {
+                    identity = trimmed;
+                }
+                else if (string.Equals(kv.Key, "toolId", StringComparison.OrdinalIgnoreCase))
+                {
+                    toolId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "recordId", StringComparison.OrdinalIgnoreCase))
+                {
+                    recordId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "kind", StringComparison.OrdinalIgnoreCase))
+                {
+                    kind = trimmed;
+                }
+                else if (string.Equals(kv.Key, "accountId", StringComparison.OrdinalIgnoreCase))
+                {
+                    accountId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "noteId", StringComparison.OrdinalIgnoreCase))
+                {
+                    noteId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "claimId", StringComparison.OrdinalIgnoreCase))
+                {
+                    claimId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "eventId", StringComparison.OrdinalIgnoreCase))
+                {
+                    eventId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "partyId", StringComparison.OrdinalIgnoreCase))
+                {
+                    partyId = trimmed;
+                }
+                else if (string.Equals(kv.Key, "uri", StringComparison.OrdinalIgnoreCase))
+                {
+                    uri = trimmed;
+                }
+                else if (string.Equals(kv.Key, "contentHash", StringComparison.OrdinalIgnoreCase))
+                {
+                    contentHash = trimmed;
+                }
+                else if (string.Equals(kv.Key, "id", StringComparison.OrdinalIgnoreCase))
+                {
+                    id = trimmed;
+                }
+                else if (string.Equals(kv.Key, "name", StringComparison.OrdinalIgnoreCase))
+                {
+                    name = trimmed;
+                }
+                else if (string.Equals(kv.Key, "path", StringComparison.OrdinalIgnoreCase))
+                {
+                    path = trimmed;
+                }
+            }
+
+            if (sourceIdentity is not null)
+            {
+                return sourceIdentity;
+            }
+
+            if (identity is not null)
+            {
+                return identity;
+            }
+
+            if (toolId is not null)
+            {
+                return toolId;
+            }
+
+            if (recordId is not null)
+            {
+                return (kind, accountId) switch
+                {
+                    ({ } k, { } a) => $"{k}:{a}:{recordId}",
+                    ({ } k, null) => $"{k}:{recordId}",
+                    (null, { } a) => $"{a}:{recordId}",
+                    _ => recordId,
+                };
+            }
+
+            return noteId ?? claimId ?? eventId ?? partyId ?? uri ?? contentHash ?? id ?? path ?? name;
+        }
+    }
+
+    internal static bool TryTrackReadPassageDiscovery(
+        string canonicalToolId,
+        string resultJson,
+        HashSet<string> observedReadPassageKeys,
+        out bool discoveredNewPassage)
+    {
+        discoveredNewPassage = false;
+        if (string.IsNullOrWhiteSpace(resultJson)
+            || resultJson.Length > 250_000
+            || !resultJson.AsSpan().TrimStart().StartsWith("{"))
+        {
+            return false;
+        }
+
+        JsonObject? root;
+        try
+        {
+            root = JsonNode.Parse(resultJson) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (root is null)
+        {
+            return false;
+        }
+
+        var keys = new List<string>();
+
+        // Case 1: passages array (e.g. matters.read-evidence fullText or empty read response)
+        if (TryGetNodePropertyIgnoreCase(root, "passages", out var passagesNode)
+            && passagesNode is JsonArray passagesArray)
+        {
+            if (passagesArray.Count == 0)
+            {
+                var hasBodyText = TryReadStringProperty(root, "evidenceText") is not null
+                    || TryReadStringProperty(root, "text") is not null
+                    || TryReadStringProperty(root, "body") is not null;
+                if (!hasBodyText)
+                {
+                    discoveredNewPassage = false;
+                    return true;
+                }
+
+                return false;
+            }
+
+            foreach (var item in passagesArray)
+            {
+                if (item is not JsonObject itemObj)
+                {
+                    keys.Clear();
+                    break;
+                }
+
+                var sourceId = TryReadStringProperty(itemObj, "sourceIdentity") ?? TryReadStringProperty(itemObj, "sourceId");
+                var version = TryReadStringProperty(itemObj, "textVersion") ?? TryReadStringProperty(itemObj, "version") ?? "";
+                if (!string.IsNullOrWhiteSpace(sourceId) && TryReadInt64Property(itemObj, "start", out var start))
+                {
+                    keys.Add($"{canonicalToolId}:{sourceId}:{version}:{start}");
+                }
+                else
+                {
+                    keys.Clear();
+                    break;
+                }
+            }
+        }
+
+        // Case 2: nested passage object (e.g. matters.read-candidate)
+        if (keys.Count == 0
+            && TryGetNodePropertyIgnoreCase(root, "passage", out var passageNode)
+            && passageNode is JsonObject passageObj)
+        {
+            var sourceId = TryReadStringProperty(passageObj, "sourceId") ?? TryReadStringProperty(passageObj, "sourceIdentity");
+            var version = TryReadStringProperty(passageObj, "version") ?? TryReadStringProperty(passageObj, "textVersion") ?? "";
+            if (!string.IsNullOrWhiteSpace(sourceId) && TryReadInt64Property(passageObj, "start", out var start))
+            {
+                keys.Add($"{canonicalToolId}:{sourceId}:{version}:{start}");
+            }
+        }
+
+        // Case 3: flat paged document object (e.g. matters.read-work-product)
+        if (keys.Count == 0)
+        {
+            var id = TryReadStringProperty(root, "id")
+                     ?? TryReadStringProperty(root, "noteId")
+                     ?? TryReadStringProperty(root, "sourceId");
+            var version = TryReadStringProperty(root, "version");
+            if (!string.IsNullOrWhiteSpace(id)
+                && !string.IsNullOrWhiteSpace(version)
+                && TryReadInt64Property(root, "start", out var start)
+                && TryReadInt64Property(root, "end", out _)
+                && TryReadInt64Property(root, "total", out _))
+            {
+                keys.Add($"{canonicalToolId}:{id}:{version}:{start}");
+            }
+        }
+
+        if (keys.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var key in keys)
+        {
+            if (observedReadPassageKeys.Add(key))
+            {
+                discoveredNewPassage = true;
+            }
+        }
+
+        return true;
+
+        static bool TryGetNodePropertyIgnoreCase(JsonObject obj, string propertyName, out JsonNode? value)
+        {
+            foreach (var kv in obj)
+            {
+                if (kv.Key.Equals(propertyName, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = kv.Value;
+                    return true;
+                }
+            }
+            value = null;
+            return false;
+        }
+
+        static string? TryReadStringProperty(JsonObject obj, string propertyName)
+        {
+            foreach (var kv in obj)
+            {
+                if (kv.Key.Equals(propertyName, StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue val
+                    && val.TryGetValue<string>(out var str)
+                    && !string.IsNullOrWhiteSpace(str))
+                {
+                    return str.Trim();
+                }
+            }
+            return null;
+        }
+
+        static bool TryReadInt64Property(JsonObject obj, string propertyName, out long result)
+        {
+            foreach (var kv in obj)
+            {
+                if (kv.Key.Equals(propertyName, StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue val)
+                {
+                    if (val.TryGetValue<long>(out var l))
+                    {
+                        result = l;
+                        return true;
+                    }
+                    if (val.TryGetValue<int>(out var i))
+                    {
+                        result = i;
+                        return true;
+                    }
+                }
+            }
+            result = 0;
+            return false;
+        }
     }
 }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using SwarmCore.Abstractions.Json;
 using SwarmCore.Abstractions.LlmRouting;
 
 namespace SwarmCore.Agent.Continual;
@@ -34,6 +35,11 @@ internal sealed class MissionCriterionVerifier(ILlmRouter router, IContinualAcce
                     silently elevate old source text to the current state. Historical observations cannot prove today's state.
                     A source asserting 'I paid' is not an execution receipt that this agent paid.
                     For actions distinguish saved draft, queued send, accepted send and observed delivery.
+                    The host has already created and executed this background mission. If the request asks to
+                    queue this very job, the host supplies that orchestration and no second creation receipt is
+                    needed. If the request asks to report back in the initiating chat, the supplied worker output
+                    is the proposed report. Evaluate its content now; the host publishes it after verification.
+                    Do require evidence for a separate delivery effect such as sending email or posting elsewhere.
                     Pass only if the actual requested result is supported. Fail unsupported claims; use inconclusive
                     for missing/ambiguous observations. Do not invent criteria or evidence references.
                     Return JSON {"criteria":[{"criterionId":"assigned ID","outcome":"pass|fail|inconclusive",
@@ -69,7 +75,9 @@ internal sealed class MissionCriterionVerifier(ILlmRouter router, IContinualAcce
                     if (routeAuthority is not null) options = await routeAuthority.AuthorizeAsync(request, function, prompt, options, ct);
                     ContinualAcceptanceRoutePolicy.RequireExactPin(request, options);
                     var raw = await router.GenerateResponseAsync(function, prompt, options);
-                    using var document = JsonDocument.Parse(raw);
+                    // Provider text can wrap a complete verdict in Markdown. Keep
+                    // all criterion and receipt validation after extracting it.
+                    using var document = JsonDocument.Parse(JsonRepair.ExtractJsonObject(raw));
                     var rows = document.RootElement.GetProperty("criteria").EnumerateArray().Select(row =>
                         new CriterionEvaluation(row.GetProperty("criterionId").GetString()!,
                             row.GetProperty("outcome").GetString() switch { "pass" => CriterionOutcome.Pass,

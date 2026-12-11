@@ -185,8 +185,13 @@ public sealed class ModelPanelReviewTests
         Assert.Equal(5, scores["b"]);
         Assert.Equal(1, firsts["a"]);
         // Equal points and firsts: the earlier lane wins.
-        var (_, _, tie) = ModelPanelReviewService.Tally(["x", "y"], [new("j", ["x", "y"], null, [], null), new("k", ["y", "x"], null, [], null)]);
+        ModelPanelJudgment[] ballots = [new("j", ["x", "y"], null, [], null), new("k", ["y", "x"], null, [], null)];
+        var (points, votes, tie) = ModelPanelReviewService.Tally(["x", "y"], ballots);
         Assert.Equal("x", tie);
+        var tiedResult = new ModelPanelReviewResult(true, null, "q", [new("x", "x", "a", false, null, 1),
+            new("y", "y", "b", false, null, 1)], ballots, tie, points, votes, "");
+        Assert.Equal("fallback", tiedResult.Decision);
+        Assert.Contains("after a tied vote", tiedResult.Headline);
     }
 
     [Fact]

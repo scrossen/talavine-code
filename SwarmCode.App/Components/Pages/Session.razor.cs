@@ -52,8 +52,9 @@ public partial class Session
         new("export", "Save this session's transcript as Markdown: /export [file]"),
         new("init", "Write or improve the repository's AGENTS.md"),
         new("agents", "Open the agents this session started"),
-        new("actions", "Open Actions (reusable commands and C# scripts)"),
-        new("action", "Fast-create, edit, or pin an Action in plain English: /action <request>"),
+        new("crystals", "Open Crystals (portable crystal/0.1 workflows, commands, and scripts)"),
+        new("crystal", "Fast-create, edit, or pin a Crystal in plain English: /crystal <request>"),
+        new("crystallize", "Turn this chat into a reusable Crystal: /crystallize [optional hint]"),
         new("schedules", "Open scheduled runs"),
         new("self-improvement", "Open Talavine Code's own defect and feature backlog"),
         new("mcp", "Open the connected data (MCP servers) settings"),
@@ -554,6 +555,11 @@ public partial class Session
             _focusComposerPending = false;
             await FocusComposerAsync();
         }
+        if (_openProjectCommandsPending && _commandStrip is not null)
+        {
+            _openProjectCommandsPending = false;
+            _commandStrip.OpenProjectCommandsFromHost();
+        }
     }
 
     private void OnTurnFinished(TurnResult result)
@@ -563,6 +569,9 @@ public partial class Session
         {
             if (_disposed || _runner?.ConversationId != SessionId) return;
             if (result.WorkspaceChanged) _refreshToken++;
+            App.ActionRunner.ResolveAgentHandoffsForSession(SessionId);
+            if (_sessionActionRun is { Dismissed: true } or { HandedOffToAgent: true })
+                _sessionActionRun = null;
             if (!await RefreshSessionRecordAsync(SessionId)) return;
             _lane = ResolveLane(_session?.LaneName);
             await LoadSessionActionsAsync(_session?.RepositoryRoot ?? App.RepositoryRoot);
@@ -949,6 +958,13 @@ public partial class Session
                 break;
             case "compare":
             case "review":
+                if (ComparisonReplay.TryGetKey(arg, out var replayKey))
+                {
+                    try { AddNote("info", "Saved comparison", await Task.Run(() => ComparisonReplay.ReadAsync(App.Paths, replayKey))); }
+                    catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+                    { AddNote("warn", "Could not open comparison replay.", ex.Message); }
+                    break;
+                }
                 if (Lanes.Count(l => !l.IsNative) < 2) { AddNote("warn", "Comparing models needs at least two API model lanes (native CLI lanes cannot answer a plain prompt). Add provider keys in Settings."); break; }
                 if (_compare is not null) await _compare.OpenAsync(arg);
                 break;
@@ -996,11 +1012,14 @@ public partial class Session
             case "agents":
                 Nav.NavigateTo("/agents");
                 break;
-            case "actions":
-                Nav.NavigateTo("/actions");
+            case "crystals":
+                Nav.NavigateTo("/crystals");
                 break;
-            case "action":
+            case "crystal":
                 await RunFastActionAuthoringAsync(arg);
+                break;
+            case "crystallize":
+                await DistillSessionToCrystalAsync(string.IsNullOrWhiteSpace(arg) ? null : arg);
                 break;
             case "schedules":
                 Nav.NavigateTo("/schedules");
@@ -1432,19 +1451,8 @@ public partial class Session
         try
         {
             StateHasChanged();
-            var result = await Task.Run(() => service.ReviewAsync(new SwarmCore.Coding.Review.ModelPanelReviewRequest(start.Question, ConversationId: sessionId,
+            await Task.Run(() => runner.CompareAsync(new SwarmCore.Coding.Review.ModelPanelReviewRequest(start.Question, ConversationId: sessionId,
                 Models: models, Judge: judge)));
-            if (!IsCurrent()) return;
-
-            var headline = !result.Success ? "The model comparison did not run."
-                : result.Winner is not { } winner ? "The model comparison finished."
-                : result.Debate?.DecidedBy switch
-                {
-                    "consensus" => $"The models agreed: {winner} gave the best answer.",
-                    "judge" => $"The models disagreed; the judge {result.Debate.Judge} picked {winner}.",
-                    _ => $"Model comparison: {winner} gave the best answer.",
-                };
-            AddNote(result.Success ? "info" : "warn", headline, result.Summary);
         }
         catch (Exception ex)
         {

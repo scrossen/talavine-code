@@ -96,6 +96,19 @@ public static class DesktopPlatform
             "dark" => NSAppearance.GetAppearance(NSAppearance.NameDarkAqua),
             _ => null,
         });
+    public static Task<bool> SetClipboardTextAsync(string text) => InvokeAsync(() =>
+    {
+        try
+        {
+            var pasteboard = NSPasteboard.GeneralPasteboard;
+            pasteboard.ClearContents();
+            return pasteboard.SetStringForType(text ?? string.Empty, "public.utf8-plain-text");
+        }
+        catch
+        {
+            return false;
+        }
+    });
 #else
     public static Task ClearAttentionAsync() => Task.CompletedTask;
     public static Task NotifyAttentionAsync(string message) => MainThread.InvokeOnMainThreadAsync(async () =>
@@ -150,6 +163,19 @@ public static class DesktopPlatform
     {
         if (Application.Current is { } app)
             app.UserAppTheme = theme switch { "light" => AppTheme.Light, "dark" => AppTheme.Dark, _ => AppTheme.Unspecified };
+    }
+    public static async Task<bool> SetClipboardTextAsync(string text)
+    {
+        try
+        {
+            await MainThread.InvokeOnMainThreadAsync(() =>
+                Microsoft.Maui.ApplicationModel.DataTransfer.Clipboard.Default.SetTextAsync(text ?? string.Empty)).ConfigureAwait(false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 #endif
 }

@@ -98,6 +98,7 @@ public sealed partial class ProjectCommandDiscovery
             var source = new MetadataSource(sourcePath, selection, candidates, issues);
             if (IsName(name, "package.json")) DiscoverNode(source, capture.Text);
             else if (IsName(name, "pyproject.toml")) DiscoverPython(source, capture.Text);
+            else if (IsSolutionFile(name)) DiscoverDotNetSolution(source, capture.Text, name);
             else DiscoverDotNet(source, capture.Text, name);
         }
 
@@ -139,8 +140,13 @@ public sealed partial class ProjectCommandDiscovery
 
     private static bool IsName(string name, string expected) => name.Equals(expected, PathComparison);
 
+    private static bool IsSolutionFile(string name) =>
+        Path.GetExtension(name).Equals(".sln", StringComparison.OrdinalIgnoreCase)
+        || Path.GetExtension(name).Equals(".slnx", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsMetadataFile(string name) => IsName(name, "package.json") || IsName(name, "pyproject.toml")
-        || Path.GetExtension(name).Equals(".csproj", StringComparison.OrdinalIgnoreCase);
+        || Path.GetExtension(name).Equals(".csproj", StringComparison.OrdinalIgnoreCase)
+        || IsSolutionFile(name);
 
     private static string Hash(IEnumerable<string> fields) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\0', fields))));

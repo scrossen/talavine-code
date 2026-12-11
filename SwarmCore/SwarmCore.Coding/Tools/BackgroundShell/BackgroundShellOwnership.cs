@@ -11,9 +11,12 @@ public sealed class BackgroundShellOwnershipUnavailableException() : InvalidOper
 /// <summary>Exact child-process markers shared only by hosts serving this physical profile and task.</summary>
 public sealed class BackgroundShellOwnership(string profile)
 {
-    public static void RequireProcessTreeContainment(bool hasKillOnCloseJob)
+    public static bool IsProcessTreeContainmentSupported
+        => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst();
+
+    public static void RequireProcessTreeContainment(bool hasProcessTreeContainment)
     {
-        if (!hasKillOnCloseJob) throw new BackgroundShellOwnershipUnavailableException();
+        if (!hasProcessTreeContainment) throw new BackgroundShellOwnershipUnavailableException();
     }
 
     internal string Key(string taskId) => "code-shell-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(profile + "\n" + taskId)));

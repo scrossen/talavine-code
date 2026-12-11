@@ -79,6 +79,9 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<CredentialsListTool>();
         services.TryAddSingleton<ModelCapabilityTools>();
         services.TryAddSingleton<ModelVisionRecovery>();
+        services.TryAddSingleton<ISpecialistModelResolver, NoSpecialistModelResolver>();
+        services.TryAddSingleton<SpecialistModelTool>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IAgentTurnToolFilter, SpecialistModelToolFilter>());
         services.TryAddSingleton<HarnessDeclineTool>();
         services.TryAddSingleton<NotebookReadTool>();
         services.TryAddSingleton<ReadJsonTool>();
@@ -180,6 +183,9 @@ public static class ServiceCollectionExtensions
         if (router?.ImplementationType == typeof(NoopAgentToolRouter)) services.Remove(router);
         services.TryAddSingleton<IAgentToolRouter, CodingInitialToolRouter>();
         services.TryAddSingleton<CallableToolDiscovery>();
+        services.TryAddSingleton<SwarmCore.Agent.ToolUseEngine.IToolOutputSpillStore>(_ =>
+            new SwarmCore.Agent.ToolUseEngine.InMemoryToolOutputSpillStore(
+                new SwarmCore.Agent.ToolUseEngine.ToolOutputSpillOptions { Enabled = true }));
         services.AddSwarmCoreCodingHarness(configureCoding, configureLanes);
 
         // One repository per SwarmCode process: it is the configured sandbox root for work outside a

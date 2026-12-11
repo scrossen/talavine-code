@@ -165,4 +165,12 @@ public sealed class AgentSession
     /// its complexity). The engine adds the context the turn needs.
     /// </summary>
     public LlmTaskDemand? RoutingDemand { get; init; }
+
+    public SwarmCore.Abstractions.Ontology.ObjectRef? ActiveObjectRef { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.Abstractions.Ontology.IObjectViewProvider? ObjectViewProvider { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SwarmCore.Abstractions.Ontology.IObjectRuleEvaluator? ObjectRuleEvaluator { get; init; }
 }

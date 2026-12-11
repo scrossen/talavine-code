@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\SwarmCore\SwarmCore.Coding\SwarmCore.Coding.csproj" />
+    <ProjectReference Include="..\SwarmCore\SwarmCore.Diagnostics\SwarmCore.Diagnostics.csproj" />
     <ProjectReference Include="..\SwarmCore\SwarmCore.LlmRouting\SwarmCore.LlmRouting.csproj" />
     <ProjectReference Include="..\SwarmCore\SwarmCore.Secrets\SwarmCore.Secrets.csproj" />
     <ProjectReference Include="..\SwarmCore\SwarmCore.PersonalMemory\SwarmCore.PersonalMemory.csproj" />

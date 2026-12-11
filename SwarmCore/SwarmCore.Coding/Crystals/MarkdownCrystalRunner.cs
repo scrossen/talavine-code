@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Text.Json;
+using SwarmCore.Abstractions.Processes;
 using SwarmCore.Abstractions.Security;
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Coding.Permissions;
@@ -20,6 +21,7 @@ namespace SwarmCore.Coding.Crystals;
 public sealed partial class MarkdownCrystalRunner
 {
     private const long MaxReadFileBytes = 512 * 1024;
+    private const int MaxProcessOutputChars = 256 * 1024;
     private const int MaxListEntries = 200;
     private const string RedactedMarker = "[redacted]";
     private static readonly TimeSpan TimestampFreshnessTolerance = TimeSpan.FromMilliseconds(50);
@@ -31,11 +33,6 @@ public sealed partial class MarkdownCrystalRunner
         "status", "log", "diff", "show", "rev-parse", "describe", "ls-files", "ls-tree",
         "blame", "shortlog", "rev-list", "merge-base", "cat-file", "diff-tree",
         "for-each-ref", "name-rev", "symbolic-ref", "grep", "check-ignore", "version",
-    };
-
-    private static readonly HashSet<string> GitOptionsTakingValue = new(StringComparer.Ordinal)
-    {
-        "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path",
     };
 
     private readonly IMarkdownCrystalStore _store;
@@ -1401,7 +1398,7 @@ public sealed partial class MarkdownCrystalRunner
                     .Select(a => SubstituteInputs(a, resolvedInputs))
                     .ToArray();
 
-                var safetyErr = ValidateStepInvocation(exe, materializedArgs);
+                var safetyErr = ValidateStepInvocation(exe, materializedArgs, repoRoot, protectedPaths);
                 if (safetyErr is not null)
                 {
                     outputs.Add(new MarkdownCrystalStepOutput(step.SaveAs, step.Tool, null, false, string.Empty, safetyErr));
@@ -1519,21 +1516,7 @@ public sealed partial class MarkdownCrystalRunner
     }
 
     private static string? FindGitSubcommand(IReadOnlyList<string> args)
-    {
-        for (var i = 0; i < args.Count; i++)
-        {
-            var arg = args[i].Trim();
-            if (arg.Length == 0) continue;
-            if (GitOptionsTakingValue.Contains(arg))
-            {
-                i++; // skip option value
-                continue;
-            }
-            if (arg.StartsWith('-')) continue;
-            return arg;
-        }
-        return null;
-    }
+        => MarkdownCrystalCompiler.FindGitSubcommand(args);
 
     private static bool HasUnresolvedInputPlaceholder(string? text)
         => !string.IsNullOrEmpty(text) && InputPlaceholderRegex().IsMatch(text);
@@ -1544,9 +1527,13 @@ public sealed partial class MarkdownCrystalRunner
     /// clustered POSIX shell <c>-c</c> flags (e.g. <c>-lc</c>, <c>-ec</c>), Windows <c>cmd</c> <c>/c</c>/<c>/k</c>/<c>/r</c>
     /// (including attached forms), PowerShell positional scripts (<c>.ps1</c>), and <c>git -c</c> / <c>git submodule foreach</c>.
     /// </summary>
-    internal static string? ValidateStepInvocation(string fileName, IReadOnlyList<string> argList)
+    internal static string? ValidateStepInvocation(
+        string fileName,
+        IReadOnlyList<string> argList,
+        string? repoRoot = null,
+        IReadOnlyList<string>? protectedPaths = null)
     {
-        var baseErr = CodingCrystalHost.ValidateStructuredShellInvocation(fileName, argList);
+        var baseErr = CodingCrystalHost.ValidateStructuredShellInvocation(fileName, argList, repoRoot, protectedPaths);
         if (baseErr is not null)
             return baseErr;
 
@@ -1728,15 +1715,15 @@ public sealed partial class MarkdownCrystalRunner
         psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
         psi.Environment["GCM_INTERACTIVE"] = "never";
 
-        using var process = new Process { StartInfo = psi };
-        process.Start();
+        using var process = ChildProcessLauncher.Start(psi)
+            ?? throw new InvalidOperationException($"Failed to start '{executable}'.");
         try { process.StandardInput.Close(); } catch { }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(timeout);
 
-        var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-        var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+        var stdoutTask = ReadBoundedAsync(process.StandardOutput, MaxProcessOutputChars, timeoutCts.Token);
+        var stderrTask = ReadBoundedAsync(process.StandardError, MaxProcessOutputChars, timeoutCts.Token);
         try
         {
             await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -1745,12 +1732,53 @@ public sealed partial class MarkdownCrystalRunner
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             try { process.Kill(entireProcessTree: true); } catch { }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); } catch { }
             throw new TimeoutException($"Process '{executable}' timed out after {(int)timeout.TotalSeconds}s.");
         }
         catch (OperationCanceledException)
         {
             try { process.Kill(entireProcessTree: true); } catch { }
+            try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false); } catch { }
             throw;
         }
+    }
+
+    private static async Task<string> ReadBoundedAsync(StreamReader reader, int maxChars, CancellationToken ct)
+    {
+        var sb = new StringBuilder();
+        var buffer = new char[2048];
+        var truncated = false;
+        try
+        {
+            while (true)
+            {
+                var read = await reader.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false);
+                if (read <= 0) break;
+                if (sb.Length < maxChars)
+                {
+                    var remaining = maxChars - sb.Length;
+                    if (read <= remaining)
+                        sb.Append(buffer, 0, read);
+                    else
+                    {
+                        sb.Append(buffer, 0, remaining);
+                        truncated = true;
+                    }
+                }
+                else
+                {
+                    truncated = true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        if (truncated)
+            sb.Append("\n... (output truncated)");
+        return sb.ToString();
     }
 }

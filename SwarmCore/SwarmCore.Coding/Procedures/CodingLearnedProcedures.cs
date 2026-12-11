@@ -12,6 +12,28 @@ using SwarmCore.Missions;
 
 namespace SwarmCore.Coding.Procedures;
 
+public static class CodingProcedureShell
+{
+    public static IReadOnlyList<string> Candidates
+        => OperatingSystem.IsWindows() ? ["pwsh", "powershell"] : ["/bin/sh"];
+
+    public static IReadOnlyList<string> Arguments(string command)
+    {
+        if (!OperatingSystem.IsWindows())
+            return ["-c", command];
+
+        // Preserve native exit codes and PowerShell command failures.
+        var wrapped =
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+            "$global:LASTEXITCODE = 0\n" +
+            $"{command}\n" +
+            "$__ok = $?\n" +
+            "if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE } " +
+            "elseif (-not $__ok) { exit 1 } else { exit 0 }";
+        return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped];
+    }
+}
+
 /// <summary>One parameterized, precondition-checked command step inside a learned coding procedure.</summary>
 public sealed record CodingProcedureStepSpec(
     string Command,

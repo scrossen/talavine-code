@@ -6,6 +6,7 @@ using SwarmCore.Abstractions.Processes;
 using SwarmCore.Abstractions.Security;
 using SwarmCore.Agent.Catalog;
 using SwarmCore.Agent.Procedures;
+using SwarmCore.Coding.Actions;
 using SwarmCore.Coding.Context;
 using SwarmCore.Coding.Permissions;
 using SwarmCore.Coding.Projects;
@@ -373,6 +374,7 @@ public sealed class CodingCrystalHost : ICrystalHost
     private readonly IReadOnlyList<CrystalSideEffect> _sessionAllowedSideEffects;
     private readonly Func<CancellationToken, Task<string?>>? _getGitBranchAsync;
     private readonly Func<string, bool>? _isEnvPresent;
+    private readonly bool _monitorLocalShell;
 
     public CodingCrystalHost(
         string workspaceRoot,
@@ -385,7 +387,8 @@ public sealed class CodingCrystalHost : ICrystalHost
         Func<CancellationToken, Task<string?>>? getGitBranchAsync = null,
         Func<string, bool>? isEnvPresent = null,
         bool userInitiatedConfirmation = false,
-        IReadOnlyList<string>? protectedPaths = null)
+        IReadOnlyList<string>? protectedPaths = null,
+        bool monitorLocalShell = false)
     {
         if (string.IsNullOrWhiteSpace(workspaceRoot))
             throw new ArgumentException("A workspace root is required.", nameof(workspaceRoot));
@@ -413,7 +416,11 @@ public sealed class CodingCrystalHost : ICrystalHost
         ];
         _getGitBranchAsync = getGitBranchAsync;
         _isEnvPresent = isEnvPresent;
+        _monitorLocalShell = monitorLocalShell;
     }
+
+    public bool UsesStepTimeout(string toolId)
+        => !_monitorLocalShell || !CrystalStructuralDiffer.IsShellTool(toolId);
 
     public string VerifierId { get; }
 
@@ -533,7 +540,7 @@ public sealed class CodingCrystalHost : ICrystalHost
                 return Task.FromResult<string?>("Bindings targeting '/fileName' are disallowed in Crystal shell.exec steps; the executable must be static.");
             }
 
-            var structErr = ValidateStructuredShellInvocation(fileName, argList);
+            var structErr = ValidateStructuredShellInvocation(fileName, argList, WorkspaceRoot, _protectedPaths);
             if (structErr is not null)
                 return Task.FromResult<string?>(structErr);
 
@@ -576,7 +583,11 @@ public sealed class CodingCrystalHost : ICrystalHost
         return Task.FromResult<string?>(null);
     }
 
-    internal static string? ValidateStructuredShellInvocation(string fileName, IReadOnlyList<string> argList)
+    internal static string? ValidateStructuredShellInvocation(
+        string fileName,
+        IReadOnlyList<string> argList,
+        string? workspaceRoot = null,
+        IReadOnlyList<string>? protectedPaths = null)
     {
         var synthetic = argList.Count > 0 ? $"{fileName} {string.Join(' ', argList)}" : fileName;
         var err = CodingProcedureSafetyPolicy.ValidateCommand(synthetic);
@@ -603,17 +614,31 @@ public sealed class CodingCrystalHost : ICrystalHost
         }
         else if (exeName is "python" or "python3" or "py" or "python.exe" or "python3.exe" or "py.exe")
         {
-            if (argList.Any(a => a.Equals("-c", StringComparison.OrdinalIgnoreCase)))
-                return "Inline interpreter execution (python -c) is disallowed in Crystal shell.exec steps.";
+            foreach (var raw in argList)
+            {
+                var a = raw.Trim();
+                if (a.Length >= 2 && a[0] == '-' && a[1] != '-' && a[1..].Contains('c', StringComparison.OrdinalIgnoreCase))
+                    return "Inline interpreter execution (python -c) is disallowed in Crystal shell.exec steps.";
+            }
         }
         else if (exeName is "node" or "nodejs" or "node.exe")
         {
-            if (argList.Any(a => a.Equals("-e", StringComparison.OrdinalIgnoreCase)
-                || a.Equals("--eval", StringComparison.OrdinalIgnoreCase)
-                || a.Equals("-p", StringComparison.OrdinalIgnoreCase)
-                || a.Equals("--print", StringComparison.OrdinalIgnoreCase)))
+            foreach (var raw in argList)
             {
-                return "Inline interpreter execution (node -e/--eval/-p) is disallowed in Crystal shell.exec steps.";
+                var a = raw.Trim();
+                if (a.Equals("--eval", StringComparison.OrdinalIgnoreCase)
+                    || a.StartsWith("--eval=", StringComparison.OrdinalIgnoreCase)
+                    || a.Equals("--print", StringComparison.OrdinalIgnoreCase)
+                    || a.StartsWith("--print=", StringComparison.OrdinalIgnoreCase)
+                    || a.Equals("--require", StringComparison.OrdinalIgnoreCase)
+                    || a.StartsWith("--require=", StringComparison.OrdinalIgnoreCase)
+                    || (a.Length >= 2 && a[0] == '-' && a[1] != '-'
+                        && (a[1..].Contains('e', StringComparison.OrdinalIgnoreCase)
+                            || a[1..].Contains('p', StringComparison.OrdinalIgnoreCase)
+                            || a[1..].Contains('r', StringComparison.OrdinalIgnoreCase))))
+                {
+                    return "Inline interpreter execution / module preload (node -e/--eval/-p/-r/--require) is disallowed in Crystal shell.exec steps.";
+                }
             }
         }
         else if (exeName is "git" or "git.exe")
@@ -654,9 +679,73 @@ public sealed class CodingCrystalHost : ICrystalHost
                 {
                     return $"Git config override '{arg}' is disallowed in Crystal shell.exec steps.";
                 }
+
+                // Confine git -C, --git-dir, and --work-tree paths to the workspace root.
+                string? gitPathOpt = null;
+                string? gitPathVal = null;
+                if (arg.Equals("-C", StringComparison.Ordinal)
+                    || arg.Equals("--git-dir", StringComparison.Ordinal)
+                    || arg.Equals("--work-tree", StringComparison.Ordinal))
+                {
+                    if (i + 1 >= argList.Count)
+                        return $"Git option '{arg}' is missing a path argument.";
+                    gitPathOpt = arg;
+                    gitPathVal = argList[++i];
+                }
+                else if (arg.StartsWith("-C", StringComparison.Ordinal) && arg.Length > 2)
+                {
+                    gitPathOpt = "-C";
+                    gitPathVal = arg[2..];
+                }
+                else if (arg.StartsWith("--git-dir=", StringComparison.Ordinal))
+                {
+                    gitPathOpt = "--git-dir";
+                    gitPathVal = arg["--git-dir=".Length..];
+                }
+                else if (arg.StartsWith("--work-tree=", StringComparison.Ordinal))
+                {
+                    gitPathOpt = "--work-tree";
+                    gitPathVal = arg["--work-tree=".Length..];
+                }
+
+                if (gitPathOpt is not null)
+                {
+                    var pathErr = ValidateConfinedGitPathOption(gitPathOpt, gitPathVal ?? "", workspaceRoot, protectedPaths);
+                    if (pathErr is not null)
+                        return pathErr;
+                }
             }
         }
 
+        return null;
+    }
+
+    private static string? ValidateConfinedGitPathOption(
+        string optionName,
+        string candidatePath,
+        string? workspaceRoot,
+        IReadOnlyList<string>? protectedPaths)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath))
+            return $"Git option '{optionName}' path cannot be empty.";
+
+        if (!string.IsNullOrWhiteSpace(workspaceRoot))
+        {
+            if (!SwarmCore.Coding.Crystals.MarkdownCrystalSecurity.TryResolveConfinedPath(
+                    workspaceRoot, candidatePath, protectedPaths, out _, out _, out var err, allowRootItself: true))
+            {
+                return err ?? $"Git option '{optionName}' path '{candidatePath}' escapes the workspace root or targets a protected path.";
+            }
+            return null;
+        }
+
+        var normalized = candidatePath.Trim().Replace('\\', '/');
+        if (Path.IsPathRooted(candidatePath.Trim())
+            || normalized.StartsWith('/')
+            || normalized.Split('/').Any(static s => s == ".."))
+        {
+            return $"Git option '{optionName}' path '{candidatePath}' must stay within the repository root.";
+        }
         return null;
     }
 
@@ -746,11 +835,13 @@ public sealed class CodingCrystalHost : ICrystalHost
     /// </summary>
     public static Func<CrystalToolInvocationRequest, CancellationToken, Task<CrystalToolExecutionResult>> CreateLocalDispatcher(
         string workspaceRoot,
-        CodingProcedureStepExecutor shellExecutor,
-        IReadOnlyList<string>? protectedPaths = null)
+        CodingProcedureStepExecutor? shellExecutor,
+        IReadOnlyList<string>? protectedPaths = null,
+        Action<string>? onProcessOutput = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workspaceRoot);
-        ArgumentNullException.ThrowIfNull(shellExecutor);
+        if (onProcessOutput is null)
+            ArgumentNullException.ThrowIfNull(shellExecutor);
         var normalizedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
         var protectedList = protectedPaths ?? [];
 
@@ -921,12 +1012,23 @@ public sealed class CodingCrystalHost : ICrystalHost
                 if (CrystalStructuralDiffer.TryGetShellCommandProperty(request.Arguments, out _, out var cmd)
                     && !string.IsNullOrWhiteSpace(cmd))
                 {
+                    if (onProcessOutput is not null)
+                    {
+                        var args = CodingProcedureShell.Arguments(cmd);
+                        CrystalToolExecutionResult? result = null;
+                        foreach (var executable in CodingProcedureShell.Candidates)
+                        {
+                            result = await MonitorProcessAsync(executable, args, workDir, onProcessOutput, ct).ConfigureAwait(false);
+                            if (result.WasDispatched) return result;
+                        }
+                        return result!;
+                    }
                     var spec = new CodingProcedureStepSpec(
                         Command: cmd,
                         WorkingDirectory: relWorkDir,
                         ExpectedExitCode: 0,
                         TimeoutSeconds: Math.Clamp(request.TimeoutSeconds, 5, 600));
-                    var outcome = await shellExecutor(spec, workDir, ct).ConfigureAwait(false);
+                    var outcome = await shellExecutor!(spec, workDir, ct).ConfigureAwait(false);
                     return new CrystalToolExecutionResult(
                         RawText: outcome.OutputSnippet,
                         ExitCode: outcome.ExitCode,
@@ -940,6 +1042,8 @@ public sealed class CodingCrystalHost : ICrystalHost
 
                 if (CrystalStructuralDiffer.TryGetStructuredShellInvocation(request.Arguments, out var fileName, out var argList))
                 {
+                    if (onProcessOutput is not null)
+                        return await MonitorProcessAsync(fileName, argList, workDir, onProcessOutput, ct).ConfigureAwait(false);
                     return await ExecuteStructuredProcessAsync(fileName, argList, workDir, request.TimeoutSeconds, ct).ConfigureAwait(false);
                 }
 
@@ -952,6 +1056,30 @@ public sealed class CodingCrystalHost : ICrystalHost
                 HostCompletionVerified: false,
                 FailureMessage: $"Unsupported tool '{request.ToolId}' in local Crystal dispatcher.");
         };
+    }
+
+    private static async Task<CrystalToolExecutionResult> MonitorProcessAsync(
+        string executable,
+        IReadOnlyList<string> arguments,
+        string workingDirectory,
+        Action<string> onOutput,
+        CancellationToken ct)
+    {
+        var env = new Dictionary<string, string> { ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1" };
+        var result = await CodingActionRunner.RunChildProcessAsync(
+            executable, arguments, workingDirectory, env, onOutput, ct, keepOutputTail: true, outputEncoding: Encoding.UTF8).ConfigureAwait(false);
+        var output = CodingCrystalResultAdapter.CombineStdoutStderr(result.Stdout, result.Stderr);
+        if (output.Length > MaxTailChars)
+            output = output[^MaxTailChars..];
+        return new CrystalToolExecutionResult(
+            RawText: CredentialPatterns.Scrub(output, CrystalResultNormalizer.RedactedMarker),
+            ExitCode: result.ExitCode,
+            IsError: !result.Succeeded,
+            WasDispatched: result.ExitCode >= 0,
+            HostCompletionVerified: result.ExitCode >= 0,
+            OutcomeUncertain: false,
+            FailureMessage: result.Succeeded ? null
+                : result.ExitCode < 0 ? result.Stderr : $"Exited with code {result.ExitCode}.");
     }
 
     private static async Task<CrystalToolExecutionResult> ExecuteStructuredProcessAsync(

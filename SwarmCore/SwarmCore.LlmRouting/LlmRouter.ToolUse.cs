@@ -137,7 +137,29 @@ public partial class LlmRouter
         var requestId = Guid.NewGuid().ToString("N")[..8];
         ChatToolUseResponse response;
         IDisposable? localSlot = null;
-        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
+        var (primaryAdmitted, primaryRecoveryLease) = TryAcquireCooldownRecoveryLease(selectedModel, request.Options);
+        using var primaryRecoveryLeaseGuard = primaryRecoveryLease;
+        if (!primaryAdmitted)
+        {
+            var cooldownEx = new LlmRouteTemporarilyUnavailableException(
+                $"Route {selectedModel.Provider}/{selectedModel.Model} is in cooldown or another caller holds its half-open recovery trial.");
+            if (!request.RequireInertTextTransport)
+            {
+                var fallbackResponse = await TryToolUseFallbackAsync(
+                    functionType,
+                    request,
+                    selectedModel,
+                    cooldownEx,
+                    promptSummary,
+                    requestId,
+                    ct).ConfigureAwait(false);
+                if (fallbackResponse is not null)
+                {
+                    return fallbackResponse;
+                }
+            }
+            throw cooldownEx;
+        }
         var primaryExecutionStarted = false;
         try
         {
@@ -203,7 +225,8 @@ public partial class LlmRouter
                     selectedModel,
                     stopwatch.ElapsedMilliseconds,
                     mutatedOptions,
-                    request.RequireInertTextTransport ? "Text request failed." : ex.Message);
+                    request.RequireInertTextTransport ? "Text request failed." : ex.Message,
+                    omitContent: request.RequireInertTextTransport);
             }
             if (request.RequireInertTextTransport) throw;
             // If the provider just said "you're rate-limited / usage cap
@@ -333,10 +356,18 @@ public partial class LlmRouter
         var primaryExecutionStarted = false;
         var primaryTerminalReceiptWritten = false;
         IDisposable? localSlot = null;
-        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
+        var (primaryAdmitted, primaryRecoveryLease) = TryAcquireCooldownRecoveryLease(selectedModel, request.Options);
+        using var primaryRecoveryLeaseGuard = primaryRecoveryLease;
+        if (!primaryAdmitted)
+        {
+            primaryException = new LlmRouteTemporarilyUnavailableException(
+                $"Route {selectedModel.Provider}/{selectedModel.Model} is in cooldown or another caller holds its half-open recovery trial.");
+        }
 
         try
         {
+            if (primaryException is null)
+            {
             if (_localRuntimeManager is not null && OllamaProviderFamily.IsLocalDaemon(selectedModel.Provider))
                 yield return new ModelInferenceProgressEvent("Waiting for a turn on this computer’s AI runtime…");
 
@@ -504,23 +535,24 @@ public partial class LlmRouter
                 yield return ev;
             }
 
-        if (primaryException is null && !primaryTerminalReceiptWritten)
-        {
-            stopwatch.Stop();
-            var protocolError = new InvalidOperationException(
-                $"Tool-use provider {selectedModel.Provider}/{selectedModel.Model} completed its stream without a MessageStoppedEvent.");
-            if (primaryExecutionStarted)
+            if (primaryException is null && !primaryTerminalReceiptWritten)
             {
-                await TrackToolUseErrorAsync(
-                    functionType,
-                    selectedModel,
-                    stopwatch.ElapsedMilliseconds,
-                    mutatedOptions,
-                    protocolError.Message);
-                primaryTerminalReceiptWritten = true;
+                stopwatch.Stop();
+                var protocolError = new InvalidOperationException(
+                    $"Tool-use provider {selectedModel.Provider}/{selectedModel.Model} completed its stream without a MessageStoppedEvent.");
+                if (primaryExecutionStarted)
+                {
+                    await TrackToolUseErrorAsync(
+                        functionType,
+                        selectedModel,
+                        stopwatch.ElapsedMilliseconds,
+                        mutatedOptions,
+                        protocolError.Message);
+                    primaryTerminalReceiptWritten = true;
+                }
+                primaryException = protocolError;
             }
-            primaryException = protocolError;
-        }
+            }
 
         if (primaryException is not null)
         {
@@ -545,7 +577,7 @@ public partial class LlmRouter
             // The streaming fallback owns a fresh local-runtime admission. Release
             // the primary lease before entering it or a local -> local fallback
             // waits forever on the one slot held by this same async iterator.
-            localSlot.Dispose();
+            localSlot?.Dispose();
             localSlot = null;
             await foreach (var fallbackEvent in StreamToolUseFallbackAsync(
                                functionType,
@@ -724,13 +756,28 @@ public partial class LlmRouter
                 fallbackSelection.Provider,
                 fallbackSelection.Model);
 
+            var (fallbackAdmitted, fallbackRecoveryLease) = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
+            using var fallbackRecoveryLeaseGuard = fallbackRecoveryLease;
+            if (!fallbackAdmitted)
+            {
+                throw CreateToolUseFailoverOrTransientException(
+                    functionType,
+                    requestId,
+                    selectedModel,
+                    fallbackSelection,
+                    request.Options,
+                    reason,
+                    new LlmRouteTemporarilyUnavailableException(
+                        $"Tool-use fallback route {fallbackSelection.Provider}/{fallbackSelection.Model} is in cooldown or another caller holds its half-open recovery trial."),
+                    primaryCategory);
+            }
+
             using var fallbackSlot = await AcquireLocalSlotAsync(
                 fallbackSelection.Provider,
                 fallbackSelection.Model,
                 fallbackSelection.Context,
                 fallbackOptions.ExecutionSettings,
                 ct: ct);
-            using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
 
             await AppendExecutionStartedAuditAsync(
                 functionType,
@@ -978,9 +1025,16 @@ public partial class LlmRouter
             yield return new ModelInferenceProgressEvent("Waiting for a turn on this computer’s AI runtime…");
 
         IDisposable fallbackSlot;
+        var (fallbackAdmitted, fallbackRecoveryLease) = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
+        using var fallbackRecoveryLeaseGuard = fallbackRecoveryLease;
         try
         {
             ct.ThrowIfCancellationRequested();
+            if (!fallbackAdmitted)
+            {
+                throw new LlmRouteTemporarilyUnavailableException(
+                    $"Tool-use fallback route {fallbackSelection.Provider}/{fallbackSelection.Model} is in cooldown or another caller holds its half-open recovery trial.");
+            }
             fallbackSlot = await AcquireLocalSlotAsync(
                 fallbackSelection.Provider,
                 fallbackSelection.Model,
@@ -1007,7 +1061,6 @@ public partial class LlmRouter
                 primaryCategory);
         }
         using var fallbackSlotLease = fallbackSlot;
-        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackSelection.Provider, fallbackSelection.Model);
 
         IAsyncEnumerator<ToolUseStreamEvent> enumerator;
         try
@@ -1414,6 +1467,15 @@ public partial class LlmRouter
                 error: qualityError).ConfigureAwait(false);
             if (isDeadAirCompletion)
             {
+                if (!omitContent && ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var deadAirSessionKey))
+                {
+                    _warmRoutes.Invalidate(functionType, deadAirSessionKey, response.Provider, response.Model);
+                    if (!response.Provider.Equals(model.Provider, StringComparison.OrdinalIgnoreCase)
+                        || !response.Model.Equals(model.Model, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _warmRoutes.Invalidate(functionType, deadAirSessionKey, model.Provider, model.Model);
+                    }
+                }
                 _logger.LogWarning(
                     "Tool-use completion from {Provider}/{Model} for {FunctionType} was incomplete ({Reason}); recorded as a quality failure.",
                     response.Provider, response.Model, functionType, qualityError);
@@ -1426,6 +1488,16 @@ public partial class LlmRouter
             }
             else
             {
+                if (!omitContent && ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var warmSessionKey))
+                {
+                    _warmRoutes.RecordSuccess(
+                        functionType,
+                        warmSessionKey,
+                        response.Provider,
+                        response.Model,
+                        inputTokens,
+                        response.Usage?.CachedInputTokens ?? 0);
+                }
                 _knownGoodTracker?.RecordSuccess(functionType, response.Provider, response.Model);
             }
             if (options.UsageCompletionObserver is not null || HasMissionPhysicalBudget || HasBoundedPhysicalTransport)
@@ -1470,7 +1542,8 @@ public partial class LlmRouter
         long responseTimeMs,
         LlmRouterOptions options,
         string errorMessage,
-        bool fallbackUsed = false)
+        bool fallbackUsed = false,
+        bool omitContent = false)
     {
         try
         {
@@ -1497,6 +1570,10 @@ public partial class LlmRouter
                 InteractivityContext = model.Context?.InteractivityKey
             };
             ApplyPaidWireUsage(record);
+            if (!omitContent && ToolUse.PromptCacheKeyPolicy.TryResolve(options, out var failedSessionKey))
+            {
+                _warmRoutes.Invalidate(functionType, failedSessionKey, model.Provider, model.Model);
+            }
             await AppendExecutionAuditAsync(
                 functionType,
                 model,
@@ -1733,6 +1810,37 @@ public partial class LlmRouter
         }
 
         return window;
+    }
+
+    public async Task<int?> GetRouteMaxInputBytesAsync(string provider, string model, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(model))
+        {
+            return null;
+        }
+
+        if (_toolUseRegistry is { } registry
+            && registry.Supports(provider)
+            && registry.Resolve(provider) is IToolUseContextWindowSource runtime)
+        {
+            try
+            {
+                if (await runtime.GetMaxInputBytesAsync(model, ct).ConfigureAwait(false) is int maxBytes and > 0)
+                {
+                    return maxBytes;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Route max input bytes for {Provider}/{Model} is unavailable.", provider, model);
+            }
+        }
+
+        return null;
     }
 
     private async Task<LlmModelSelection> EnsureToolUseSelectionOrFallbackAsync(

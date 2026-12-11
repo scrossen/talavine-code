@@ -1,3 +1,4 @@
+using SwarmCode.Hosting.Improvement;
 using SwarmCore.Coding.SelfImprovement;
 
 namespace SwarmCode.App.Services;
@@ -9,9 +10,16 @@ namespace SwarmCode.App.Services;
 internal sealed class UserBugIntake
 {
     private readonly SelfImprovementReporter _releaseReporter;
+    private readonly SwarmCodeVendorBugReporter? _vendorReporter;
 
-    public UserBugIntake(ISelfImprovementBacklog backlog, Func<SelfImprovementOptions> options)
-        => _releaseReporter = new SelfImprovementReporter(backlog, options);
+    public UserBugIntake(
+        ISelfImprovementBacklog backlog,
+        Func<SelfImprovementOptions> options,
+        SwarmCodeVendorBugReporter? vendorReporter = null)
+    {
+        _releaseReporter = new SelfImprovementReporter(backlog, options);
+        _vendorReporter = vendorReporter;
+    }
 
     public static bool IsCommand(string text)
         => text.StartsWith("/bug", StringComparison.OrdinalIgnoreCase)
@@ -38,6 +46,11 @@ internal sealed class UserBugIntake
             // Debug uses the app reporter so its existing Changed/Wake subscription remains intact.
             // Release uses this private reporter over the same durable backlog and starts no worker.
             var item = await (automaticReporter ?? _releaseReporter).SubmitBugAsync(description, conversationId, ct);
+            if (_vendorReporter is not null)
+            {
+                _vendorReporter.SpoolUserBug(description);
+                _ = Task.Run(() => _vendorReporter.DispatchPendingAsync());
+            }
             return new(UserBugIntakeOutcome.Saved, item, null);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)

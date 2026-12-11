@@ -11,20 +11,23 @@ public partial class LlmRouter
 
     // Only a provider response is inspected. User/source/tool text is never a
     // refusal signal. Quoted examples and structured artifacts remain content.
-    private static bool IsModelRefusalText(string? text, LlmRouterOptions? options)
+    private static string? ClassifyModelRefusalRule(string? text, LlmRouterOptions? options)
     {
-        if (options?.RecoverModelRefusals == false || string.IsNullOrWhiteSpace(text)) return false;
+        if (options?.RecoverModelRefusals == false || string.IsNullOrWhiteSpace(text)) return null;
         var trimmed = text.TrimStart();
         if (trimmed.StartsWith('>') || trimmed.StartsWith('"') || trimmed.StartsWith('\'')
-            || trimmed.StartsWith("```", StringComparison.Ordinal)) return false;
-        return ModelRefusalDetector.IsRefusal(text);
+            || trimmed.StartsWith("```", StringComparison.Ordinal)) return null;
+        return ModelRefusalDetector.ClassifyRefusalRule(text);
     }
+
+    private static bool IsModelRefusalText(string? text, LlmRouterOptions? options)
+        => ClassifyModelRefusalRule(text, options) is not null;
 
     private static ChatToolUseResponse NormalizeModelRefusal(ChatToolUseResponse response, LlmRouterOptions? options)
         => response is not null && response.FailureCategory is null && response.StopReason == ChatStopReason.EndTurn
-           && response.ToolCalls.Count == 0 && IsModelRefusalText(response.Text, options)
+           && response.ToolCalls.Count == 0 && ClassifyModelRefusalRule(response.Text, options) is { } rule
             ? response with { FailureCategory = LlmFailureCategory.ContentPolicy,
-                ErrorMessage = "The model declined this request.", StopReason = ChatStopReason.Error }
+                ErrorMessage = $"The model declined this request ({rule}).", StopReason = ChatStopReason.Error }
             : response!;
 
     private static bool IsRecoverableModelResponse(ChatToolUseResponse response, ChatToolUseRequest request)

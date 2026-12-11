@@ -27,6 +27,9 @@ public sealed partial class WorkspaceSessionCatalog
         await (services?.GetService<IPendingToolCallJournal>() ?? new FilePendingToolCallJournal(_paths)).ClearAsync(id, ct).ConfigureAwait(false);
         await (services?.GetService<IConversationPlanStore>() ?? new FileConversationPlanStore(_paths)).DeleteAsync(id, ct).ConfigureAwait(false);
         await (services?.GetService<ICodingGoalStore>() ?? new Goals.FileCodingGoalStore(_paths)).DeleteConversationAsync(id, ct).ConfigureAwait(false);
+        (services?.GetService<IToolOutputSpillStore>()
+            ?? new FileToolOutputSpillStore(Path.Combine(_paths.RootDirectory, "scratch", "tool-outputs"), new ToolOutputSpillOptions { Enabled = true }))
+            .ClearConversation(id);
         if (!(services?.GetService<AttachmentStore>() ?? new(_paths)).DeleteConversation(id))
             throw new IOException("The task's attachments are still in use. Cleanup will retry when this profile opens.");
         await MutateAsync(current => current.PendingPayloadCleanup.Remove(id), ct).ConfigureAwait(false);

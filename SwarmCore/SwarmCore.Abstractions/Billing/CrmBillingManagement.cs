@@ -22,6 +22,9 @@ public static class CrmBillingActions
     /// <summary>Undo <see cref="CancelAtPeriodEnd"/> before the period ends.</summary>
     public const string Resume = "resume";
 
+    /// <summary>Upgrade a Growth workspace subscription in-place to full per-seat Talavine CRM.</summary>
+    public const string UpgradeToCrm = "upgrade-to-crm";
+
     /// <summary>Operator: end the free trial now. Stripe invoices and charges the card immediately.</summary>
     public const string EndTrial = "end-trial";
 
@@ -36,7 +39,7 @@ public static class CrmBillingActions
     public const string RefundLatestPayment = "refund-latest-payment";
 
     public static IReadOnlyList<string> All { get; } =
-        [Overview, PortalSession, SetSeats, CancelAtPeriodEnd, Resume, EndTrial, CancelNow, RefundLatestPayment];
+        [Overview, PortalSession, SetSeats, CancelAtPeriodEnd, Resume, UpgradeToCrm, EndTrial, CancelNow, RefundLatestPayment];
 
     public static bool IsKnown(string? action) => action is not null && All.Contains(action, StringComparer.Ordinal);
 
@@ -46,7 +49,7 @@ public static class CrmBillingActions
 
     /// <summary>Actions that change the subscription. These carry an idempotency key through to Stripe.</summary>
     public static bool IsMutation(string? action) =>
-        action is SetSeats or CancelAtPeriodEnd or Resume or EndTrial or CancelNow or RefundLatestPayment;
+        action is SetSeats or CancelAtPeriodEnd or Resume or UpgradeToCrm or EndTrial or CancelNow or RefundLatestPayment;
 }
 
 /// <summary>Signed body of <c>POST /api/crm/billing/manage</c>.</summary>
@@ -58,8 +61,11 @@ public sealed class CrmBillingManagementRequest
     public string TenantSlug { get; set; } = string.Empty;
     public string Action { get; set; } = string.Empty;
 
-    /// <summary>New seat count for <see cref="CrmBillingActions.SetSeats"/>.</summary>
+    /// <summary>New seat count for <see cref="CrmBillingActions.SetSeats"/> or <see cref="CrmBillingActions.UpgradeToCrm"/>.</summary>
     public int? Quantity { get; set; }
+
+    /// <summary>Target billing interval ("month" or "year") for <see cref="CrmBillingActions.UpgradeToCrm"/>.</summary>
+    public string? BillingInterval { get; set; }
 
     /// <summary>
     /// For <see cref="CrmBillingActions.RefundLatestPayment"/>: the payment the operator saw and
@@ -109,6 +115,9 @@ public sealed class CrmBillingManagementResponse
 
 public sealed class CrmBillingOverview
 {
+    /// <summary>Active plan code on the workspace signup (for example <see cref="WorkspacePlans.Growth"/> or <see cref="WorkspacePlans.Crm"/>).</summary>
+    public string PlanCode { get; set; } = string.Empty;
+
     /// <summary>Billed in the Stripe sandbox: nothing is ever charged.</summary>
     public bool IsSandbox { get; set; }
 
@@ -184,10 +193,18 @@ public static class CrmBillingManagementRules
             return "Only a platform operator can do that.";
         }
 
-        if (request.Action == CrmBillingActions.SetSeats
+        if ((request.Action == CrmBillingActions.SetSeats || request.Action == CrmBillingActions.UpgradeToCrm)
             && (request.Quantity is not int quantity || quantity < 1 || quantity > MaxSeats))
         {
             return $"Seats must be between 1 and {MaxSeats}.";
+        }
+
+        if (request.Action == CrmBillingActions.UpgradeToCrm
+            && !string.IsNullOrWhiteSpace(request.BillingInterval)
+            && !string.Equals(request.BillingInterval.Trim(), "month", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(request.BillingInterval.Trim(), "year", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Billing interval must be month or year.";
         }
 
         if (request.Action == CrmBillingActions.RefundLatestPayment && string.IsNullOrWhiteSpace(request.ChargeId))

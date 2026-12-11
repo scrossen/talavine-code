@@ -173,6 +173,36 @@ public sealed class ProjectCommandDiscoveryTests
     }
 
     [Fact]
+    public async Task Discovers_dotnet_sln_and_slnx_build_and_test_commands()
+    {
+        using var owned = TestTempDirectory.Create("command-metadata-sln");
+        var root = PhysicalRoot(owned);
+        await File.WriteAllTextAsync(Path.Combine(root, "App.sln"), """
+            Microsoft Visual Studio Solution File, Format Version 12.00
+            Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "App", "App\App.csproj", "{11111111-1111-1111-1111-111111111111}"
+            EndProject
+            """);
+        await File.WriteAllTextAsync(Path.Combine(root, "Desktop.slnx"), """
+            <Solution>
+              <Project Path="Desktop/Desktop.csproj" />
+            </Solution>
+            """);
+        await File.WriteAllTextAsync(Path.Combine(root, "Broken.slnx"), """<NotASolution />""");
+
+        var result = await new ProjectCommandDiscovery().DiscoverAsync(root);
+
+        var buildSln = Assert.Single(result.Candidates, c => c.Purpose == ProjectCommandPurpose.Build && c.SourcePath == "App.sln");
+        Assert.Equal("dotnet", buildSln.Executable);
+        Assert.Equal(new[] { "build", "./App.sln" }, buildSln.Arguments);
+
+        var testSlnx = Assert.Single(result.Candidates, c => c.Purpose == ProjectCommandPurpose.Test && c.SourcePath == "Desktop.slnx");
+        Assert.Equal(ProjectCommandExpectedEvidence.Trx, testSlnx.ExpectedEvidence);
+        Assert.Equal(new[] { "test", "./Desktop.slnx", "--logger", "trx;LogFileName=" + CodingAcceptanceCommand.ReportPathPlaceholder }, testSlnx.Arguments);
+
+        Assert.Contains(result.Issues, i => i.SourcePath == "Broken.slnx" && i.Message.Contains("<Solution>", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Stops_at_metadata_size_and_inventory_limits()
     {
         using var owned = TestTempDirectory.Create("command-metadata-limit");

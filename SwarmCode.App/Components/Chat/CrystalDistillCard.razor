@@ -1,0 +1,176 @@
+@using SwarmCore.Agent.Procedures
+@using SwarmCore.Coding.Actions
+
+@if (Draft is { } d)
+{
+    <section class="sc-action-run" data-crystal-distill-card aria-label="Review distilled Crystal">
+        <div class="sc-action-run__head">
+            <div class="sc-action-run__title-group">
+                <strong class="sc-action-run__name">◆ Review distilled Crystal</strong>
+                <span class="sc-chip">@(d.Definition.Kind == CodingActionKind.Crystal ? "crystal/0.1" : d.Definition.Kind.ToString())</span>
+                @if (d.CrystalMode is { } mode)
+                {
+                    <span class="sc-chip sc-chip--accent">@CrystalWireNames.ToWire(mode)</span>
+                }
+                <span class="sc-chip @(d.Definition.Kind == CodingActionKind.Crystal || d.Definition.Kind == CodingActionKind.Commands ? "sc-chip--ok" : "")">
+                    @(d.CrystalMode == CrystalMode.EvidencePreparation ? "0-token gather + chat synthesis" : (d.Definition.Kind == CodingActionKind.CSharp ? "Hybrid C# Crystal" : "0 tokens"))
+                </span>
+            </div>
+            <div class="sc-action-run__controls">
+                <button type="button" class="sess-btn" disabled="@Busy" @onclick="() => _showDefinition = !_showDefinition">
+                    @(_showDefinition ? "Hide definition" : "Inspect definition")
+                </button>
+                <button type="button" class="sess-btn" disabled="@Busy" @onclick="() => OnDiscard.InvokeAsync()">Discard</button>
+            </div>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(Error))
+        {
+            <p class="sc-action-run__error">@Error</p>
+        }
+
+        <p class="sc-muted">@d.Rationale</p>
+
+        <div class="sc-action-run__inputs">
+            <label class="sc-action-run__field">
+                <span>Name</span>
+                <input class="sc-input" data-distill-name @bind="_name" disabled="@Busy" />
+            </label>
+            <label class="sc-action-run__field">
+                <span>Slash command (/id)</span>
+                <input class="sc-input" data-distill-id @bind="_id" disabled="@Busy" />
+            </label>
+            <label class="sc-action-run__field">
+                <span>Scope</span>
+                <select class="sc-select" data-distill-scope @bind="_scopeValue" disabled="@Busy">
+                    @if (!string.IsNullOrWhiteSpace(RepositoryRoot))
+                    {
+                        <option value="project">This project (.crystals/)</option>
+                    }
+                    <option value="global">Global (all repositories)</option>
+                </select>
+            </label>
+        </div>
+
+        @if (d.DeterministicStepsSummary.Count > 0)
+        {
+            <div class="sc-md-crystal-result__block" data-distill-deterministic>
+                <strong>Deterministic steps (0 tokens)</strong>
+                <ul class="sc-md-crystal-result__list">
+                    @foreach (var item in d.DeterministicStepsSummary)
+                    {
+                        <li>@item</li>
+                    }
+                </ul>
+            </div>
+        }
+
+        @if (d.LlmJudgmentSummary.Count > 0)
+        {
+            <div class="sc-md-crystal-result__block" data-distill-judgment>
+                <strong>Left to LLM judgment</strong>
+                <ul class="sc-md-crystal-result__list">
+                    @foreach (var item in d.LlmJudgmentSummary)
+                    {
+                        <li>@item</li>
+                    }
+                </ul>
+            </div>
+        }
+
+        @if (d.Definition.Parameters.Count > 0)
+        {
+            <div class="sc-row">
+                <span class="sc-muted">Parameters:</span>
+                @foreach (var p in d.Definition.Parameters)
+                {
+                    <span class="sc-chip">@p.Name@(p.Required ? "*" : "")</span>
+                }
+            </div>
+        }
+
+        @if (d.ApprovalSummary.SideEffects.Count > 0 || d.ApprovalSummary.EnvPresentVars.Count > 0)
+        {
+            <div class="sc-row">
+                @if (d.ApprovalSummary.SideEffects.Count > 0)
+                {
+                    <span class="sc-muted">Side effects:</span>
+                    @foreach (var fx in d.ApprovalSummary.SideEffects)
+                    {
+                        <span class="sc-chip">@fx</span>
+                    }
+                }
+                @if (d.ApprovalSummary.EnvPresentVars.Count > 0)
+                {
+                    <span class="sc-muted">Required env:</span>
+                    @foreach (var v in d.ApprovalSummary.EnvPresentVars)
+                    {
+                        <code class="sc-chip">@v</code>
+                    }
+                }
+            </div>
+        }
+
+        @if (!string.IsNullOrWhiteSpace(d.SynthesisGuidance?.Instructions))
+        {
+            <div class="sc-md-crystal-result__block" data-distill-synthesis>
+                <strong>Synthesis instructions (x-synthesis)</strong>
+                <pre class="sc-action-run__output">@d.SynthesisGuidance.Instructions</pre>
+            </div>
+        }
+
+        @if (_showDefinition)
+        {
+            <pre class="sc-action-run__output" data-distill-raw>@(d.Definition.CrystalJson ?? d.Definition.Script ?? string.Join("\n", (d.Definition.Steps ?? []).Select(s => $"{s.Executable} {string.Join(' ', s.Arguments ?? [])}")))</pre>
+        }
+
+        <div class="sc-action-run__prompt">
+            <span class="sc-muted">Crystals are never saved until you confirm.</span>
+            <button type="button" class="sess-btn sess-btn--primary" data-distill-save disabled="@(Busy || string.IsNullOrWhiteSpace(_name) || string.IsNullOrWhiteSpace(_id))" @onclick="SaveAsync">
+                @(Busy ? "Saving…" : "Save Crystal")
+            </button>
+        </div>
+    </section>
+}
+
+@code {
+    [Parameter] public CodingCrystalDistillationDraft? Draft { get; set; }
+    [Parameter] public string? RepositoryRoot { get; set; }
+    [Parameter] public bool Busy { get; set; }
+    [Parameter] public string? Error { get; set; }
+    [Parameter] public EventCallback<(CodingCrystalDistillationDraft Draft, string Name, string Id, CodingActionScope Scope)> OnSave { get; set; }
+    [Parameter] public EventCallback OnDiscard { get; set; }
+
+    private CodingCrystalDistillationDraft? _lastDraft;
+    private string _name = "";
+    private string _id = "";
+    private string _scopeValue = "project";
+    private bool _showDefinition;
+
+    protected override void OnParametersSet()
+    {
+        if (!ReferenceEquals(Draft, _lastDraft))
+        {
+            _lastDraft = Draft;
+            _showDefinition = false;
+            if (Draft is { } d)
+            {
+                _name = d.Definition.Name;
+                _id = d.Definition.Id;
+                _scopeValue = d.Definition.Scope == CodingActionScope.Project && !string.IsNullOrWhiteSpace(RepositoryRoot)
+                    ? "project"
+                    : "global";
+            }
+        }
+    }
+
+    private Task SaveAsync()
+    {
+        if (Draft is null) return Task.CompletedTask;
+        var scope = string.Equals(_scopeValue, "project", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(RepositoryRoot)
+            ? CodingActionScope.Project
+            : CodingActionScope.Global;
+        return OnSave.InvokeAsync((Draft, _name.Trim(), _id.Trim(), scope));
+    }
+}

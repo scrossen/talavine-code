@@ -11,6 +11,7 @@
   <Project Path="SwarmCore/SwarmCore.Chat/SwarmCore.Chat.csproj" />
   <Project Path="SwarmCore/SwarmCore.Coding.Tests/SwarmCore.Coding.Tests.csproj" />
   <Project Path="SwarmCore/SwarmCore.Coding/SwarmCore.Coding.csproj" />
+  <Project Path="SwarmCore/SwarmCore.Diagnostics/SwarmCore.Diagnostics.csproj" />
   <Project Path="SwarmCore/SwarmCore.HarnessLearning/SwarmCore.HarnessLearning.csproj" />
   <Project Path="SwarmCore/SwarmCore.Knowledge/SwarmCore.Knowledge.csproj" />
   <Project Path="SwarmCore/SwarmCore.LlmRouting/SwarmCore.LlmRouting.csproj" />

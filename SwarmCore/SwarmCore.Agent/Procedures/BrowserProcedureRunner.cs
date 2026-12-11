@@ -313,6 +313,8 @@ public sealed class BrowserProcedureRunner(IDurableAgentSessionRunner runner)
 
     /// <summary>Statuses that stop a browser procedure: a host limitation, not a page to retry.</summary>
     public static bool IsTerminal(string status) => status is "LoginTemporarilyLimited" or "VerificationRequired"
+        or "HardwarePasskeyRequired" or "PhonePushMfaRequired" or "CaptchaOrAntiBotChallenge"
+        or "ProviderTemporaryRestriction" or "SpendOrTermsApprovalRequired" or "VerificationCodeUnavailable"
         or "RecoveryBlocked" or "ScopeChanged" or "AccountMismatch" or "OutcomeUncertain"
         or "SiteTermsNeedUserAction" or "SiteTermsChangedNeedUserAction" or "ConsentRequired" or "ConsentChanged"
         or "BindingChangeNeedsNewSession" or "StepLimitReached" or "BindingUnavailable" or "BrowserUnavailable" or "Denied";

@@ -114,6 +114,25 @@ public sealed class AgentRepeatedToolCallGuard(IOptions<RepeatedToolCallOptions>
         "wait_for_message",
     };
 
+    private static readonly HashSet<string> ResponseSizingKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "maxTokens",
+        "pageCharacters",
+        "pageSize",
+        "take",
+        "limit",
+        "maxResults",
+    };
+
+    private static readonly HashSet<string> ContinuationCursorKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "nextCursor",
+        "nextStart",
+        "nextSkip",
+        "nextOffset",
+        "nextPageToken",
+    };
+
     private static readonly JsonSerializerOptions Canonical = new(JsonSerializerDefaults.Web) { WriteIndented = false };
 
     public Task<ToolGuardDecision> InspectAsync(ToolInvocationRequest request, CancellationToken ct = default)
@@ -125,14 +144,19 @@ public sealed class AgentRepeatedToolCallGuard(IOptions<RepeatedToolCallOptions>
         var transcript = request.Transcript;
         if (transcript is null || transcript.Count == 0) return Task.FromResult(ToolGuardDecision.Allow());
 
+        JsonNode? rawInputNode;
         string inputJson;
-        try { inputJson = Normalize(JsonSerializer.SerializeToNode(request.Input, Canonical)); }
+        try
+        {
+            rawInputNode = request.RawInput ?? JsonSerializer.SerializeToNode(request.Input, Canonical);
+            inputJson = Normalize(rawInputNode);
+        }
         catch (Exception ex) when (ex is NotSupportedException or JsonException) { return Task.FromResult(ToolGuardDecision.Allow()); }
 
         if (ShouldGuardRepeatedReadOnlySuccess(request))
         {
             var readOnlyLimit = Math.Min(2, limit);
-            var repeatedReads = CountIdenticalReadOnlySuccesses(transcript, request.ToolId, inputJson, out var priorRedirects);
+            var repeatedReads = CountIdenticalReadOnlySuccesses(transcript, request.ToolId, inputJson, out var priorRedirects, request.ReadOnlyToolIds, rawInputNode);
             if (repeatedReads >= readOnlyLimit)
             {
                 if (priorRedirects > 0)
@@ -170,20 +194,26 @@ public sealed class AgentRepeatedToolCallGuard(IOptions<RepeatedToolCallOptions>
             "or explain the blocker to the user."));
     }
 
+    public static bool IsPollingOrLiveObservationTool(string toolId)
+        => PollingOrLiveObservationToolIds.Contains(toolId);
+
     private static bool ShouldGuardRepeatedReadOnlySuccess(ToolInvocationRequest request)
         => request.EffectiveSideEffect is ToolSideEffect.ReadOnly or ToolSideEffect.ExecutionMetadata
            && !MutatingToolIds.Contains(request.ToolId)
            && !PollingOrLiveObservationToolIds.Contains(request.ToolId);
 
-    private static bool IsPureReadOnlyHistoryTool(string historyToolId, string guardedToolId)
+    private static bool IsPureReadOnlyHistoryTool(string historyToolId, string guardedToolId, IReadOnlySet<string>? readOnlyToolIds)
         => PureReadOnlyToolIds.Contains(historyToolId)
+           || (readOnlyToolIds?.Contains(historyToolId) == true)
            || historyToolId.Equals(guardedToolId, StringComparison.OrdinalIgnoreCase);
 
     public static int CountIdenticalReadOnlySuccesses(
         IReadOnlyList<ChatMessage> transcript,
         string toolId,
         string inputJson,
-        out int priorRedirects)
+        out int priorRedirects,
+        IReadOnlySet<string>? readOnlyToolIds = null,
+        JsonNode? currentRawInput = null)
     {
         var currentTurn = CurrentTurn(transcript);
         HashSet<string>? inFlightTrailingBatchCallIds = null;
@@ -222,30 +252,172 @@ public sealed class AgentRepeatedToolCallGuard(IOptions<RepeatedToolCallOptions>
             if (part is ToolUsePart use) calls[use.Id] = use;
             if (part is not ToolResultPart result || !calls.TryGetValue(result.ToolUseId, out var call)) continue;
 
-            var sameCall = call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase)
-                && Normalize(call.Input) == inputJson;
+            var sameTool = call.Name.Equals(toolId, StringComparison.OrdinalIgnoreCase);
+            var sameExactCall = sameTool && Normalize(call.Input) == inputJson;
 
             if (IsGuardRedirect(result.Content))
             {
-                if (sameCall && IsReadOnlyRepeatRedirect(result.Content)
-                    && inFlightTrailingBatchCallIds?.Contains(result.ToolUseId) != true)
+                if (sameTool
+                    && IsReadOnlyRepeatRedirect(result.Content)
+                    && inFlightTrailingBatchCallIds?.Contains(result.ToolUseId) != true
+                    && (sameExactCall || MatchesWithoutSizingKeys(currentRawInput, call.Input, out _, out _)))
                 {
                     priorRedirects++;
                 }
                 continue;
             }
 
-            if (!IsPureReadOnlyHistoryTool(call.Name, toolId))
+            if (!IsPureReadOnlyHistoryTool(call.Name, toolId, readOnlyToolIds))
             {
                 successes = 0;
                 priorRedirects = 0;
                 continue;
             }
 
-            if (sameCall && !IsFailureResult(result.IsError, result.Content))
+            if (sameTool && !IsFailureResult(result.IsError, result.Content)
+                && (sameExactCall || IsRedundantReadOnlyVariant(currentRawInput, call.Input, result.Content)))
+            {
                 successes++;
+            }
         }
         return successes;
+    }
+
+    private static bool IsRedundantReadOnlyVariant(JsonNode? currentRawInput, JsonNode? priorRawInput, string priorResultContent)
+    {
+        if (!MatchesWithoutSizingKeys(currentRawInput, priorRawInput, out var currentObj, out var priorObj))
+            return false;
+
+        return IsCompleteReadOnlyResult(priorResultContent)
+               || AllCurrentSizingLessOrEqualPrior(currentObj!, priorObj!);
+    }
+
+    private static bool MatchesWithoutSizingKeys(
+        JsonNode? currentRawInput,
+        JsonNode? priorRawInput,
+        out JsonObject? currentObj,
+        out JsonObject? priorObj)
+    {
+        currentObj = currentRawInput as JsonObject;
+        priorObj = priorRawInput as JsonObject;
+        if (currentObj is null || priorObj is null)
+            return false;
+
+        var hasSizingKey = false;
+        foreach (var kv in currentObj)
+        {
+            if (ResponseSizingKeys.Contains(kv.Key))
+            {
+                hasSizingKey = true;
+                break;
+            }
+        }
+        if (!hasSizingKey)
+        {
+            foreach (var kv in priorObj)
+            {
+                if (ResponseSizingKeys.Contains(kv.Key))
+                {
+                    hasSizingKey = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasSizingKey)
+            return false;
+
+        return NormalizeWithoutSizingKeys(currentObj) == NormalizeWithoutSizingKeys(priorObj);
+    }
+
+    private static string NormalizeWithoutSizingKeys(JsonObject obj)
+    {
+        var stripped = new JsonObject();
+        foreach (var kv in obj.OrderBy(k => k.Key, StringComparer.Ordinal))
+        {
+            if (kv.Value is null || ResponseSizingKeys.Contains(kv.Key)) continue;
+            stripped[kv.Key] = JsonNode.Parse(Normalize(kv.Value));
+        }
+        return stripped.ToJsonString(Canonical);
+    }
+
+    private static bool IsCompleteReadOnlyResult(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content) || !content.AsSpan().TrimStart().StartsWith("{"))
+            return false;
+
+        try
+        {
+            if (JsonNode.Parse(content) is not JsonObject obj)
+                return false;
+
+            foreach (var kv in obj)
+            {
+                if (ContinuationCursorKeys.Contains(kv.Key))
+                {
+                    if (kv.Value is null) continue;
+                    if (kv.Value is JsonValue scalar && scalar.TryGetValue<string>(out var str) && string.IsNullOrWhiteSpace(str))
+                        continue;
+                    return false;
+                }
+
+                if (kv.Key.Equals("hasMore", StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue hasMoreVal
+                    && hasMoreVal.TryGetValue<bool>(out var hasMore)
+                    && hasMore)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool AllCurrentSizingLessOrEqualPrior(JsonObject currentObj, JsonObject priorObj)
+    {
+        var checkedAny = false;
+        foreach (var kv in currentObj)
+        {
+            if (!ResponseSizingKeys.Contains(kv.Key) || kv.Value is null)
+                continue;
+
+            if (!TryGetNumericSizing(kv.Value, out var currentSize))
+                return false;
+
+            JsonNode? priorVal = null;
+            foreach (var pkv in priorObj)
+            {
+                if (pkv.Key.Equals(kv.Key, StringComparison.OrdinalIgnoreCase))
+                {
+                    priorVal = pkv.Value;
+                    break;
+                }
+            }
+
+            if (priorVal is null || !TryGetNumericSizing(priorVal, out var priorSize) || currentSize > priorSize)
+                return false;
+
+            checkedAny = true;
+        }
+
+        return checkedAny;
+    }
+
+    private static bool TryGetNumericSizing(JsonNode node, out double value)
+    {
+        if (node is JsonValue jv)
+        {
+            if (jv.TryGetValue<double>(out value)) return true;
+            if (jv.TryGetValue<long>(out var l)) { value = l; return true; }
+            if (jv.TryGetValue<int>(out var i)) { value = i; return true; }
+        }
+        value = 0;
+        return false;
     }
 
     private static int CountEmptySuccesses(IReadOnlyList<ChatMessage> transcript, string toolId, string inputJson)
@@ -356,14 +528,17 @@ public sealed class AgentRepeatedToolCallGuard(IOptions<RepeatedToolCallOptions>
         return false;
     }
 
-    private static string Normalize(JsonNode? node)
+    internal static string Normalize(JsonNode? node)
     {
         if (node is null) return "null";
         if (node is JsonObject obj)
         {
             var sorted = new JsonObject();
             foreach (var kv in obj.OrderBy(k => k.Key, StringComparer.Ordinal))
-                sorted[kv.Key] = kv.Value is null ? null : JsonNode.Parse(Normalize(kv.Value));
+            {
+                if (kv.Value is null) continue;
+                sorted[kv.Key] = JsonNode.Parse(Normalize(kv.Value));
+            }
             return sorted.ToJsonString(Canonical);
         }
         if (node is JsonArray arr)

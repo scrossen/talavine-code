@@ -290,7 +290,24 @@ public sealed class ModelScoutRecommendationRequest
     /// An interactive request for an exact local route with strict proof can wait for
     /// a bounded identity snapshot refresh when no current snapshot exists.</summary>
     public bool MaintainServingInventory { get; init; }
+
+    /// <summary>
+    /// Route that recently served this session and is expected to hold a warm
+    /// prompt/KV cache. Used for tie-breaking and cached-input cost estimation
+    /// within the same demand, context-fit, and queue tier; never overrides privacy,
+    /// context fit, demand escalation, or explicit user constraints.
+    /// </summary>
+    public ModelScoutWarmRoute? WarmRoute { get; init; }
 }
+
+/// <summary>
+/// Recently used route for a session/prefix expected to remain prompt-cache warm.
+/// </summary>
+public sealed record ModelScoutWarmRoute(
+    string Provider,
+    string Model,
+    int EstimatedCachedInputTokens = 0,
+    DateTimeOffset? WarmedAtUtc = null);
 
 /// <summary>
 /// One provider/model candidate and the evidence Scout can use to rank it.

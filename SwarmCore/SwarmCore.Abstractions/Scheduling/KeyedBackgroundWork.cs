@@ -8,8 +8,10 @@ namespace SwarmCore.Abstractions.Scheduling;
 public sealed class KeyedBackgroundWork<TKey>(Action<TKey, Exception> onError) : IAsyncDisposable
     where TKey : notnull
 {
+    private sealed record ActiveWork(CancellationTokenSource Cancellation, TaskCompletionSource Completion);
+
     private readonly object _gate = new();
-    private readonly Dictionary<TKey, TaskCompletionSource> _active = new();
+    private readonly Dictionary<TKey, ActiveWork> _active = new();
     private readonly CancellationTokenSource _shutdown = new();
     private Task? _stop;
 
@@ -23,13 +25,14 @@ public sealed class KeyedBackgroundWork<TKey>(Action<TKey, Exception> onError) :
         lock (_gate)
         {
             if (_stop is not null || ct.IsCancellationRequested || _active.ContainsKey(key)) return false;
+            var keyCts = new CancellationTokenSource();
             var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _active.Add(key, completion);
+            _active.Add(key, new ActiveWork(keyCts, completion));
             // Do not pass a cancellation token to Task.Run: even work cancelled
             // before dispatch must release ownership and complete its receipt.
             _ = Task.Run(async () =>
             {
-                var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+                var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, keyCts.Token, _shutdown.Token);
                 try { await work(lifetime.Token).ConfigureAwait(false); }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
                 catch (Exception ex)
@@ -42,13 +45,42 @@ public sealed class KeyedBackgroundWork<TKey>(Action<TKey, Exception> onError) :
                     lifetime.Dispose();
                     lock (_gate)
                     {
-                        _active.Remove(key);
+                        if (_active.TryGetValue(key, out var current) && ReferenceEquals(current.Completion, completion))
+                        {
+                            _active.Remove(key);
+                        }
                         completion.TrySetResult();
                     }
+                    keyCts.Dispose();
                 }
             });
             return true;
         }
+    }
+
+    public bool TryCancel(TKey key)
+    {
+        ActiveWork? entry;
+        lock (_gate)
+        {
+            if (!_active.TryGetValue(key, out entry)) return false;
+        }
+        try { entry.Cancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+        return true;
+    }
+
+    public async Task<bool> CancelAndWaitAsync(TKey key, CancellationToken ct = default)
+    {
+        ActiveWork? entry;
+        lock (_gate)
+        {
+            if (!_active.TryGetValue(key, out entry)) return false;
+        }
+        try { entry.Cancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+        await entry.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+        return true;
     }
 
     public Task StopAsync()
@@ -56,7 +88,7 @@ public sealed class KeyedBackgroundWork<TKey>(Action<TKey, Exception> onError) :
         lock (_gate)
         {
             if (_stop is not null) return _stop;
-            var active = _active.Values.Select(value => value.Task).ToArray();
+            var active = _active.Values.Select(value => value.Completion.Task).ToArray();
             return _stop = Task.Run(async () =>
             {
                 try { await _shutdown.CancelAsync().ConfigureAwait(false); }

@@ -91,7 +91,21 @@ public sealed record CodingActionLlmOptions(
     string? Model = null,
     int MaxTokens = 1024);
 
-/// <summary>A user-authored, project-shared, or default-installed Talavine Code Action.</summary>
+/// <summary>Optional LLM synthesis guidance extracted from <c>x-synthesis</c> and/or a sibling <c>SKILL.md</c> for <c>evidence_preparation</c> Crystals.</summary>
+public sealed record CrystalSynthesisGuidance(
+    string? Instructions = null,
+    string? SkillPath = null,
+    string? SkillContent = null,
+    string? SourceLabel = null);
+
+/// <summary>Approval inspection metadata surfaced before running an untrusted repository Crystal.</summary>
+public sealed record CrystalApprovalSummary(
+    IReadOnlyList<string> SideEffects,
+    IReadOnlyList<string> EnvPresentVars,
+    string? SynthesisPreview = null,
+    string? SkillPath = null);
+
+/// <summary>A user-authored, project-shared, or default-installed Talavine Code Crystal.</summary>
 public sealed record CodingActionDefinition
 {
     public const string BuildRunTestActionId = "build-run-test";
@@ -112,7 +126,8 @@ public sealed record CodingActionDefinition
     public IReadOnlyList<string> SecretRefs { get; init; } = [];
     public CodingActionLlmOptions? Llm { get; init; }
     public bool AgentCallable { get; init; }
-    public int TimeoutSeconds { get; init; } = 300;
+    // Legacy metadata for portable export and existing definitions. Local runs are monitored.
+    public int TimeoutSeconds { get; init; }
     public string? Icon { get; init; }
     public long Revision { get; init; } = 1;
     public DateTimeOffset CreatedUtc { get; init; } = DateTimeOffset.UtcNow;
@@ -120,25 +135,45 @@ public sealed record CodingActionDefinition
 
     [JsonIgnore] public string? SourcePath { get; init; }
     [JsonIgnore] public bool IsDefaultInstalled { get; init; }
+    [JsonIgnore] public string? SynthesisSkillSha256 { get; init; }
 
-    /// <summary>Stable SHA-256 fingerprint of executable content for repository approval checks.</summary>
+    /// <summary>Stable SHA-256 fingerprint of executable content (plus linked synthesis skill content, if any) for repository approval checks.</summary>
     public string ComputeContentSha256()
     {
         if (Kind == CodingActionKind.Crystal && !string.IsNullOrWhiteSpace(CrystalJson))
         {
+            string baseSha;
             try
             {
                 var node = JsonNode.Parse(CrystalJson, documentOptions: new JsonDocumentOptions { AllowDuplicateProperties = false });
-                if (node is not null)
-                    return CrystalJcsCanonicalizer.Sha256HexLower(node);
+                baseSha = node is not null
+                    ? CrystalJcsCanonicalizer.Sha256HexLower(node)
+                    : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CrystalJson))).ToLowerInvariant();
             }
             catch (Exception ex) when (ex is JsonException or ArgumentException)
             {
                 // Fall back to deterministic UTF-8 SHA-256 of the raw text when malformed.
+                baseSha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CrystalJson))).ToLowerInvariant();
             }
 
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CrystalJson))).ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(SynthesisSkillSha256))
+            {
+                var combined = $"{baseSha}:skill:{SynthesisSkillSha256.Trim().ToLowerInvariant()}";
+                return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(combined))).ToLowerInvariant();
+            }
+            return baseSha;
         }
+
+        var normalizedParameters = Parameters
+            .Select(p => new
+            {
+                Name = p.Name?.Trim() ?? "",
+                Type = string.IsNullOrWhiteSpace(p.Type) ? "string" : p.Type.Trim().ToLowerInvariant(),
+                p.Required,
+                p.DefaultValue,
+                Choices = p.Choices is { Count: > 0 } ? p.Choices.ToArray() : null,
+            })
+            .ToArray();
 
         var payload = JsonSerializer.Serialize(new
         {
@@ -147,6 +182,7 @@ public sealed record CodingActionDefinition
             BuiltInHandler,
             Steps,
             Script,
+            Parameters = normalizedParameters,
             SecretRefs,
             Llm,
             TimeoutSeconds,
@@ -247,6 +283,7 @@ public sealed record CodingActionRunProgress
     public string? BackgroundShellId { get; init; }
     public int LlmCalls { get; init; }
     public DateTimeOffset StartedUtc { get; init; }
+    public DateTimeOffset? LastActivityUtc { get; init; }
     public DateTimeOffset? EndedUtc { get; init; }
     public IReadOnlyList<CodingActionParameter>? MissingParameters { get; init; }
     public string? ApprovalSha256 { get; init; }
@@ -258,6 +295,20 @@ public sealed record CodingActionRunProgress
     public string? FailureCode { get; init; }
     /// <summary>Optional scrubbed <c>crystal/0.1</c> repair packet for agent-assisted repair after drift.</summary>
     public CrystalRepairPacket? RepairPacket { get; init; }
+    /// <summary>True once the user dismissed this finished run or handed it off to an agent.</summary>
+    public bool Dismissed { get; init; }
+    /// <summary>True once this failed run was handed off to an agent via "Fix with Agent" / "Clarify / Repair in chat".</summary>
+    public bool HandedOffToAgent { get; init; }
+    /// <summary>Optional session ID where the agent handoff for this failed run was sent.</summary>
+    public string? HandedOffSessionId { get; init; }
+    /// <summary>Portable <c>crystal/0.1</c> execution mode when running a Crystal.</summary>
+    public CrystalMode? CrystalMode { get; init; }
+    /// <summary>Scrubbed evidence envelope returned by an <c>evidence_preparation</c> Crystal.</summary>
+    public CrystalEvidenceEnvelope? Evidence { get; init; }
+    /// <summary>Approved synthesis guidance (<c>x-synthesis</c> / sibling <c>SKILL.md</c>) for chat handoff.</summary>
+    public CrystalSynthesisGuidance? SynthesisGuidance { get; init; }
+    /// <summary>Declared side effects, environment variables, and synthesis preview surfaced during repo approval.</summary>
+    public CrystalApprovalSummary? ApprovalSummary { get; init; }
 
     public bool IsActive => Status is CodingActionRunStatus.Running or CodingActionRunStatus.BackgroundRunning;
     public TimeSpan Elapsed => (EndedUtc ?? DateTimeOffset.UtcNow) - StartedUtc;
@@ -279,7 +330,11 @@ public sealed record CodingActionRunResult(
     string? ApprovalSha256 = null,
     string? FailureCode = null,
     CrystalRepairPacket? RepairPacket = null,
-    bool NeedsConfirmation = false)
+    bool NeedsConfirmation = false,
+    CrystalMode? CrystalMode = null,
+    CrystalEvidenceEnvelope? Evidence = null,
+    CrystalSynthesisGuidance? SynthesisGuidance = null,
+    CrystalApprovalSummary? ApprovalSummary = null)
 {
     public bool Succeeded => Status is CodingActionRunStatus.Succeeded or CodingActionRunStatus.BackgroundRunning;
 }
@@ -345,7 +400,6 @@ public static partial class CodingActionIds
             new(CodingActionPlacementSurface.Slash, CodingActionCondition.Always, Order: 0),
         ],
         AgentCallable = false,
-        TimeoutSeconds = 300,
         Icon = "▷",
         Revision = 1,
         CreatedUtc = DateTimeOffset.UnixEpoch,

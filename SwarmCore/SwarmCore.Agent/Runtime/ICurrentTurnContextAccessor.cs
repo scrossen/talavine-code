@@ -62,6 +62,8 @@ public sealed record CurrentTurnContext(
     /// <summary>Host-compiled original-request restriction; independent of interactive read authority.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool? ToolsWithheldByUser { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool LocalInferenceOnly { get; init; }
     /// <summary>Exact authored original, distinct from a legacy host wrapper; runtime only.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public string? AuthenticatedOriginalUserMessage { get; init; }

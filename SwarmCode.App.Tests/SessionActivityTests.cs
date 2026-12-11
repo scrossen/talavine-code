@@ -444,4 +444,41 @@ public sealed class SessionActivityTests : BunitContext
             heartbeatAtUtc: checkedAt);
         Assert.Null(finished.Heartbeat);
     }
+
+    [Fact]
+    public void Completed_plan_from_earlier_prompt_is_hidden_during_a_new_running_prompt()
+    {
+        var completedEarlier = new ConversationPlan(
+        [
+            new("Audit code", PlanItemStatus.Completed),
+            new("Run tests", PlanItemStatus.Completed),
+        ], At.UtcDateTime);
+        var newPromptStarted = At.AddMinutes(5).UtcDateTime;
+
+        // Running new prompt hides the already-completed board from the previous prompt.
+        var hidden = completedEarlier.ForDisplay(isRunning: true, jobStartedUtc: newPromptStarted, isAssistanceStage: false);
+        Assert.Equal(0, hidden.Total);
+
+        // Same-turn completed plan (UpdatedUtc >= jobStartedUtc) and review/assistance stage remain visible.
+        Assert.Equal(2, completedEarlier.ForDisplay(isRunning: true, jobStartedUtc: At.UtcDateTime, isAssistanceStage: false).Total);
+        Assert.Equal(2, completedEarlier.ForDisplay(isRunning: true, jobStartedUtc: newPromptStarted, isAssistanceStage: true).Total);
+
+        // Unfinished plan from earlier prompt remains visible.
+        var unfinished = new ConversationPlan(
+        [
+            new("Audit code", PlanItemStatus.Completed),
+            new("Run tests", PlanItemStatus.Pending),
+        ], At.UtcDateTime);
+        Assert.Equal(2, unfinished.ForDisplay(isRunning: true, jobStartedUtc: newPromptStarted, isAssistanceStage: false).Total);
+
+        // Rendering SessionActivity with the filtered empty plan omits the stale steps board and progress bar.
+        var activity = SessionActivityView.Create(true, "Running", null, [], phase: "working", plan: hidden, jobStartedUtc: newPromptStarted);
+        var view = Render<SessionActivity>(p => p
+            .Add(c => c.Inline, true)
+            .Add(c => c.ShowUpdatePreview, false)
+            .Add(c => c.Activity, activity)
+            .Add(c => c.Plan, hidden));
+        Assert.Empty(view.FindAll(".sess-current__step"));
+        Assert.Empty(view.FindAll(".sess-current__steps-summary"));
+    }
 }

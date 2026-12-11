@@ -206,49 +206,79 @@ public static partial class CredentialPatterns
 
     private static string ScrubPatterns(string text, string marker)
     {
+        if (text.Length < 4) return text;
+        var result = text;
+
         // Whole-block shapes first: a PEM body would otherwise be nibbled at by
         // the token patterns and left partially intact.
-        var result = PemPrivateKeyRegex().Replace(text, marker);
+        if (result.Contains("PRIVATE KEY", StringComparison.Ordinal))
+        {
+            result = PemPrivateKeyRegex().Replace(result, marker);
+        }
+
+        var hasSeparator = result.IndexOfAny([':', '=']) >= 0;
 
         // Quoted-property shapes next, so a pasted config section is handled
         // whole before the prose pattern sees its fragments.
-        result = JsonPropertyCredentialRegex().Replace(result, match =>
+        if (hasSeparator && result.Contains('"', StringComparison.Ordinal))
         {
-            if (!IsCredentialProperty(match.Groups["key"].Value)) return match.Value;
-            var value = match.Groups["val"];
-            var offset = value.Index - match.Index;
-            // Replace only the value, never rebuild the surrounding property.
-            var escapedMarker = JsonSerializer.Serialize(marker)[1..^1];
-            return match.Value[..offset] + RedactValue(value.Value, escapedMarker) + match.Value[(offset + value.Length)..];
-        });
-
-        result = AssignedCredentialRegex().Replace(result, match =>
-        {
-            var key = match.Groups["key"].Value;
-            var sep = match.Groups["sep"].Value;
-            var value = match.Groups["dq"].Success ? match.Groups["dq"] : match.Groups["sq"].Success ? match.Groups["sq"] : match.Groups["bare"];
-            // A value holding a protected secret reference keeps the reference (and the text around the value);
-            // only the literal text beside it is redacted.
-            if (value.Value.Contains(ReferenceGuard))
+            result = JsonPropertyCredentialRegex().Replace(result, match =>
             {
-                var start = value.Index - match.Index;
-                return match.Value[..start] + RedactValue(value.Value, marker) + match.Value[(start + value.Length)..];
-            }
-            // Preserve the quoting style so the sentence still reads naturally.
-            if (match.Groups["dq"].Success) return $"{key}{sep}\"{marker}\"";
-            if (match.Groups["sq"].Success) return $"{key}{sep}'{marker}'";
-            return $"{key}{sep}{marker}";
-        });
+                if (!IsCredentialProperty(match.Groups["key"].Value)) return match.Value;
+                var value = match.Groups["val"];
+                var offset = value.Index - match.Index;
+                // Replace only the value, never rebuild the surrounding property.
+                var escapedMarker = JsonSerializer.Serialize(marker)[1..^1];
+                return match.Value[..offset] + RedactValue(value.Value, escapedMarker) + match.Value[(offset + value.Length)..];
+            });
+        }
 
-        result = BearerTokenRegex().Replace(result, match => $"{match.Groups["scheme"].Value} {marker}");
-        result = VendorTokenRegex().Replace(result, marker);
+        if (hasSeparator)
+        {
+            result = AssignedCredentialRegex().Replace(result, match =>
+            {
+                var key = match.Groups["key"].Value;
+                var sep = match.Groups["sep"].Value;
+                var value = match.Groups["dq"].Success ? match.Groups["dq"] : match.Groups["sq"].Success ? match.Groups["sq"] : match.Groups["bare"];
+                // A value holding a protected secret reference keeps the reference (and the text around the value);
+                // only the literal text beside it is redacted.
+                if (value.Value.Contains(ReferenceGuard))
+                {
+                    var start = value.Index - match.Index;
+                    return match.Value[..start] + RedactValue(value.Value, marker) + match.Value[(start + value.Length)..];
+                }
+                // Preserve the quoting style so the sentence still reads naturally.
+                if (match.Groups["dq"].Success) return $"{key}{sep}\"{marker}\"";
+                if (match.Groups["sq"].Success) return $"{key}{sep}'{marker}'";
+                return $"{key}{sep}{marker}";
+            });
+        }
+
+        if (result.Length >= 27 && result.Contains("earer", StringComparison.OrdinalIgnoreCase))
+        {
+            result = BearerTokenRegex().Replace(result, match => $"{match.Groups["scheme"].Value} {marker}");
+        }
+
+        if (result.Length >= 15 && HasVendorTokenPrefix(result))
+        {
+            result = VendorTokenRegex().Replace(result, marker);
+        }
 
         return result;
     }
 
+    private static bool HasVendorTokenPrefix(string text)
+        => text.Contains("sk-", StringComparison.Ordinal)
+        || text.Contains("gh", StringComparison.Ordinal)
+        || text.Contains("xox", StringComparison.Ordinal)
+        || text.Contains("AKIA", StringComparison.Ordinal)
+        || text.Contains("pat-", StringComparison.Ordinal)
+        || text.Contains("AIza", StringComparison.Ordinal);
+
     /// <summary>Whether a structured field identifies a credential value.</summary>
     public static bool IsCredentialProperty(string name)
     {
+        if (!EndsWithCredentialKeyword(name)) return false;
         var compact = Regex.Replace(name, "[ _-]", "").ToLowerInvariant();
         // A token is not necessarily an authentication credential (page cursors,
         // observation identities and token counters are ordinary protocol data).
@@ -256,6 +286,21 @@ public static partial class CredentialPatterns
             return compact is not ("pagetoken" or "nextpagetoken" or "previouspagetoken"
                 or "semanticpagetoken" or "observationtoken" or "cancellationtoken");
         return JsonPropertyCredentialRegex().IsMatch(JsonSerializer.Serialize(name) + ": \"placeholder\"");
+    }
+
+    private static bool EndsWithCredentialKeyword(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length < 3) return false;
+        return name.EndsWith("password", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("passwd", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("pwd", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("secret", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("token", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("apikey", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("api_key", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("api-key", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("api key", StringComparison.OrdinalIgnoreCase)
+            || name.EndsWith("api", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Finds credential values supplied by named CLI options without changing the arguments.</summary>

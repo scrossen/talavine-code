@@ -83,7 +83,8 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
     public static ChildProcessLifetimeContainment Attach(
         Process process,
         string workloadKey,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        int? unixProcessGroupId = null)
     {
         ArgumentNullException.ThrowIfNull(process);
         var normalizedWorkload = NormalizeWorkloadKey(workloadKey);
@@ -111,13 +112,13 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             }
         }
 
-        return Register(process, normalizedWorkload, windowsJob, logger);
+        return Register(process, normalizedWorkload, windowsJob, logger, unixProcessGroupId: unixProcessGroupId);
     }
 
     // A suspended process has not initialized its module list. Its PID and start
-    // time come from the kernel and its image was selected by CreateProcessW.
+    // time come from the kernel and its image was selected by CreateProcessW / posix_spawn.
     internal static ChildProcessLifetimeContainment Register(Process process, string normalizedWorkload,
-        SafeFileHandle? windowsJob, ILogger? logger, string? suspendedImage = null)
+        SafeFileHandle? windowsJob, ILogger? logger, string? suspendedImage = null, int? unixProcessGroupId = null)
     {
         var owner = ExactProcessIdentityInspector.CaptureCurrent();
         var child = suspendedImage is null ? ExactProcessIdentityInspector.CaptureWithStartupRetry(process)
@@ -155,6 +156,7 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             ChildProcessId = child.ProcessId,
             ChildStartedAtUtc = child.StartedAtUtc,
             ChildExecutablePath = child.ExecutablePath,
+            UnixProcessGroupId = unixProcessGroupId is > 0 ? unixProcessGroupId : null,
             CreatedAtUtc = DateTime.UtcNow,
         };
         string? markerPath = null;
@@ -274,6 +276,11 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             var child = childInspection.Process!;
             try
             {
+                if ((OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+                    && marker.UnixProcessGroupId is > 0 and var pgid)
+                {
+                    _ = PosixKill(-pgid, PosixSigkill);
+                }
                 if (!child.HasExited)
                 {
                     child.Kill(entireProcessTree: true);
@@ -283,6 +290,11 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
                     KillWaitTimeout,
                     logger,
                     ct).ConfigureAwait(false);
+                if (exited && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+                    && marker.UnixProcessGroupId is > 0 and var drainPgid)
+                {
+                    exited = WaitUnixProcessGroupEmpty(drainPgid, KillWaitTimeout);
+                }
                 if (!exited)
                 {
                     unverifiable++;
@@ -336,6 +348,20 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             }
             return;
         }
+        if (_drainJob && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            && _marker?.UnixProcessGroupId is > 0 and var drainPgid)
+        {
+            if (_disposed != 0) return;
+            _ = PosixKill(-drainPgid, PosixSigkill);
+            if (!WaitUnixProcessGroupEmpty(drainPgid, TimeSpan.FromSeconds(1))
+                || DelayEmptyJobForTests.Value?.Invoke(_process.Id) == true)
+            {
+                throw new TimeoutException("Still waiting for this command's process group to exit.");
+            }
+            TryDelete(_markerPath!);
+            _disposed = 1;
+            return;
+        }
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
@@ -347,11 +373,21 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
             return;
         }
 
+        if ((OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            && _marker.UnixProcessGroupId is > 0 and var pgid)
+        {
+            _ = PosixKill(-pgid, PosixSigkill);
+        }
         var exited = TryKillExactProcess(ToInstanceIdentity(_marker), _logger);
         _windowsJob?.Dispose();
         if (!exited)
         {
             exited = WaitForExit(_process, KillWaitTimeout);
+        }
+        if (exited && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            && _marker.UnixProcessGroupId is > 0 and var groupToDrain)
+        {
+            exited = WaitUnixProcessGroupEmpty(groupToDrain, KillWaitTimeout);
         }
         if (exited)
         {
@@ -456,7 +492,9 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
         var directory = GetMarkerDirectory(marker.WorkloadKey);
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, $"{marker.MarkerId}.owner.json");
-        AtomicJsonFile.Write(path, marker, JsonOptions);
+        // Commit identity bytes before publishing the marker. A zero-filled
+        // final record after an unclean shutdown blocks every later launch.
+        AtomicJsonFile.WriteDurable(path, marker, JsonOptions);
         return path;
     }
 
@@ -656,8 +694,33 @@ public sealed class ChildProcessLifetimeContainment : IDisposable
         public int ChildProcessId { get; set; }
         public DateTime ChildStartedAtUtc { get; set; }
         public string ChildExecutablePath { get; set; } = string.Empty;
+        public int? UnixProcessGroupId { get; set; }
         public DateTime CreatedAtUtc { get; set; }
     }
+
+    private const int PosixSigkill = 9;
+    private const int PosixEsrch = 3;
+
+    private static bool WaitUnixProcessGroupEmpty(int pgid, TimeSpan timeout)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            if (PosixKill(-pgid, 0) != 0)
+            {
+                if (Marshal.GetLastPInvokeError() == PosixEsrch) return true;
+            }
+            else
+            {
+                _ = PosixKill(-pgid, PosixSigkill);
+            }
+            if (deadline.Elapsed >= timeout) return false;
+            Thread.Sleep(10);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
+    private static extern int PosixKill(int pid, int signal);
 
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const int JobObjectExtendedLimitInformation = 9;

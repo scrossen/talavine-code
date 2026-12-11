@@ -89,16 +89,21 @@ public static class ChildProcessLauncher
     /// directly with PATH resolution.
     /// </summary>
     public static IChildProcess Start(ProcessStartInfo startInfo)
-        => Start(startInfo, allowVisibleWindow: false);
+        => Start(startInfo, allowVisibleWindow: false, isolateProcessGroup: false);
 
     /// <summary>
     /// Starts a child described by <paramref name="startInfo"/>. On Windows,
     /// <paramref name="allowVisibleWindow"/> defaults to <see langword="false"/>
     /// so background child processes never flash console windows; set
     /// <see langword="true"/> only for user-initiated interactive terminals
-    /// such as subscription CLI sign-in.
+    /// such as subscription CLI sign-in. On Apple platforms,
+    /// <paramref name="isolateProcessGroup"/> creates a separate process group
+    /// for callers that own descendant cleanup.
     /// </summary>
-    public static IChildProcess Start(ProcessStartInfo startInfo, bool allowVisibleWindow)
+    public static IChildProcess Start(
+        ProcessStartInfo startInfo,
+        bool allowVisibleWindow = false,
+        bool isolateProcessGroup = false)
     {
         ArgumentNullException.ThrowIfNull(startInfo);
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
@@ -110,7 +115,7 @@ public static class ChildProcessLauncher
                 startInfo.FileName,
                 startInfo.WorkingDirectory,
                 searchPath);
-            return PosixSpawnChildProcess.Start(startInfo, resolvedFileName);
+            return PosixSpawnChildProcess.Start(startInfo, resolvedFileName, isolateProcessGroup);
         }
         return DiagnosticsChildProcess.Start(startInfo, allowVisibleWindow);
     }
@@ -136,6 +141,29 @@ internal sealed class DiagnosticsChildProcess : IChildProcess
     public static DiagnosticsChildProcess Start(ProcessStartInfo startInfo, bool allowVisibleWindow = false)
     {
         PrepareStartInfo(startInfo, OperatingSystem.IsWindows(), allowVisibleWindow);
+        if (OperatingSystem.IsWindows()
+            && WindowsInteractiveConsoleProcess.ShouldUseDetachedConsoleLaunch(
+                startInfo,
+                isWindows: true,
+                allowVisibleWindow))
+        {
+            DiagnosticsChildProcess? detachedWrapper = null;
+            _ = WindowsInteractiveConsoleProcess.Start(
+                startInfo,
+                beforeResume: process =>
+                {
+                    detachedWrapper = new DiagnosticsChildProcess(process);
+                    try
+                    {
+                        process.EnableRaisingEvents = true;
+                    }
+                    catch (PlatformNotSupportedException)
+                    {
+                    }
+                });
+            return detachedWrapper!;
+        }
+
         var process = new Process { StartInfo = startInfo };
         var wrapper = new DiagnosticsChildProcess(process);
         try
@@ -287,6 +315,7 @@ internal sealed class ExitedEventRelay
 internal sealed class PosixSpawnChildProcess : IChildProcess
 {
     private readonly int _pid;
+    private readonly int _processGroupId;
     private readonly ExitedEventRelay _exitedRelay = new();
     private readonly TaskCompletionSource<int> _exit =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -302,11 +331,13 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
 
     private PosixSpawnChildProcess(
         int pid,
+        int processGroupId,
         StreamWriter? standardInput,
         StreamReader? standardOutput,
         StreamReader? standardError)
     {
         _pid = pid;
+        _processGroupId = processGroupId;
         _standardInput = standardInput;
         _standardOutput = standardOutput;
         _standardError = standardError;
@@ -321,7 +352,8 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
 
     public static PosixSpawnChildProcess Start(
         ProcessStartInfo startInfo,
-        string resolvedFileName)
+        string resolvedFileName,
+        bool isolateProcessGroup = false)
     {
         var redirectAny = startInfo.RedirectStandardInput
                           || startInfo.RedirectStandardOutput
@@ -363,10 +395,14 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
             ThrowIfPosixError(
                 posix_spawnattr_setsigmask(ref attributes, ref noSignals),
                 "posix_spawnattr_setsigmask");
+            short spawnFlags = PosixSpawnSetSigDef | PosixSpawnSetSigMask | PosixSpawnCloexecDefault;
+            if (isolateProcessGroup)
+            {
+                ThrowIfPosixError(posix_spawnattr_setpgroup(ref attributes, 0), "posix_spawnattr_setpgroup");
+                spawnFlags |= PosixSpawnSetPgroup;
+            }
             ThrowIfPosixError(
-                posix_spawnattr_setflags(
-                    ref attributes,
-                    PosixSpawnSetSigDef | PosixSpawnSetSigMask | PosixSpawnCloexecDefault),
+                posix_spawnattr_setflags(ref attributes, spawnFlags),
                 "posix_spawnattr_setflags");
 
             AddStdioAction(ref fileActions, stdinPipe?[0], 0);
@@ -403,6 +439,7 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
 
             return new PosixSpawnChildProcess(
                 pid,
+                isolateProcessGroup ? pid : 0,
                 stdinPipe is null
                     ? null
                     : new StreamWriter(
@@ -475,6 +512,10 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
 
     public void Kill(bool entireProcessTree = false)
     {
+        if (entireProcessTree && _processGroupId > 0)
+        {
+            _ = kill(-_processGroupId, Sigkill);
+        }
         if (HasExited) return;
         if (entireProcessTree)
         {
@@ -814,6 +855,7 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
         }
     }
 
+    private const short PosixSpawnSetPgroup = 0x0002;
     private const short PosixSpawnSetSigDef = 0x0004;
     private const short PosixSpawnSetSigMask = 0x0008;
     private const short PosixSpawnCloexecDefault = 0x4000;
@@ -860,6 +902,9 @@ internal sealed class PosixSpawnChildProcess : IChildProcess
 
     [DllImport("libc")]
     private static extern int posix_spawnattr_setflags(ref IntPtr attr, short flags);
+
+    [DllImport("libc")]
+    private static extern int posix_spawnattr_setpgroup(ref IntPtr attr, int pgroup);
 
     [DllImport("libc")]
     private static extern int posix_spawnattr_setsigdefault(ref IntPtr attr, ref uint sigset);

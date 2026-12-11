@@ -30,7 +30,7 @@ internal sealed class OpenAIResponsesProvider(
     internal sealed record Request(string Model, JsonArray Input, bool Stream,
         IReadOnlyList<Function> Tools, string? ToolChoice, int? MaxOutputTokens,
         JsonObject? Reasoning, JsonNode? Text, string? PreviousResponseId = null, bool NativeAsync = false,
-        string? Instructions = null)
+        string? Instructions = null, string? PromptCacheKey = null)
     {
         public bool Store => NativeAsync;
         [JsonIgnore] public bool NativeAsync { get; init; } = NativeAsync;
@@ -482,12 +482,15 @@ internal sealed class OpenAIResponsesProvider(
         else if (textFormat is null && (options.ForceJson || settings?.ContainsKey("response_format") == true))
             textFormat = new JsonObject { ["format"] = new JsonObject { ["type"] = "json_object" } };
         if (request.RequireToolCall && request.Tools.Count == 0) throw new ArgumentException("Required tool choice needs tools.");
+        var promptCacheKey = PromptCacheKeyPolicy.TryResolve(options, out var resolvedCacheKey)
+            ? resolvedCacheKey
+            : null;
         return new(model, input, stream, request.Tools.Select(t => computer is not null && t.Name == computer.ToolName ? new Function(null, null, null) { Type = "computer" } : new Function(
             OpenAIStyleToolUseProvider.SanitizeToolName(t.Name), t.Description,
             OpenAIStyleToolUseProvider.NormalizeParametersSchema(t.InputSchema), nativeAsync && t.AllowsNativeAsync ? true : null)).ToArray(),
             request.DisableToolCalls ? "none" : request.RequireToolCall ? "required" : null, max,
             effort is null ? null : new JsonObject { ["effort"] = effort }, textFormat, request.PreviousResponseId, nativeState,
-            nativeState ? request.SystemPrompt : null);
+            nativeState ? request.SystemPrompt : null, promptCacheKey);
     }
 
     private static JsonObject Message(string role, string type, string text) => new()

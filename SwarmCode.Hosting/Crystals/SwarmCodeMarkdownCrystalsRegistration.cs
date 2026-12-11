@@ -59,9 +59,13 @@ public static class SwarmCodeMarkdownCrystalsRegistration
         Add(Path.Combine(paths.RootDirectory, "goals"));
         Add(paths.MemoryDirectory);
         Add(Path.Combine(paths.RootDirectory, "actions"));
+        Add(Path.Combine(paths.RootDirectory, "crystals"));
+        Add(Path.Combine(paths.RootDirectory, "crystal-revisions"));
         Add(Path.Combine(paths.RootDirectory, "app-procedures"));
         Add(Path.Combine(paths.RootDirectory, "action-placements.json"));
+        Add(Path.Combine(paths.RootDirectory, "crystal-placements.json"));
         Add(Path.Combine(paths.RootDirectory, "action-approvals.json"));
+        Add(Path.Combine(paths.RootDirectory, "workflow-crystal-approvals.json"));
         Add(Path.Combine(paths.RootDirectory, "crystal-approvals.json"));
         Add(paths.SessionsDirectory);
 

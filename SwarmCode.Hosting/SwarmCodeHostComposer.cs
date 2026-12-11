@@ -180,10 +180,20 @@ public static class SwarmCodeHostComposer
         // Personal memory (facts about the user under SWARMCODE_HOME) and repository memory (MEMORY.md index, topic search,
         // reviewable proposals). Registered before AddSwarmCoreCoding so the durable proposal store wins.
         services.AddSwarmCodePersonalMemory(options.DataPaths, configuration);
+        services.TryAddSingleton<SwarmCore.Coding.Outcomes.ITraceOutcomeStore>(_ => new Outcomes.FileTraceOutcomeStore(options.DataPaths));
+        services.TryAddSingleton<SwarmCore.Coding.Outcomes.ITraceOutcomeProposalModel>(sp => new Outcomes.RouterTraceOutcomeProposalModel(sp.GetRequiredService<IServiceScopeFactory>()));
+        SwarmCore.Coding.Outcomes.TraceOutcomeServiceCollectionExtensions.AddSwarmCoreTraceOutcomes(services);
         // Shared SwarmCore Context Engine (live-refreshed markdown, skills, chats, workspace files) with live On/Off switch.
         SwarmCode.Hosting.Context.SwarmCodeContextEngineExtensions.AddSwarmCodeContextEngine(services);
 
         // Durable stores must be registered before AddSwarmCoreCoding, whose defaults are TryAdd in-memory.
+        services.TryAddSingleton<IToolOutputSpillStore>(sp =>
+        {
+            var store = new FileToolOutputSpillStore(
+                Path.Combine(options.DataPaths.RootDirectory, "scratch", "tool-outputs"),
+                new ToolOutputSpillOptions { Enabled = true });
+            return store;
+        });
         services.TryAddSingleton<IConversationStore, FileConversationStore>();
         services.TryAddSingleton<FileAgentSessionStore>();
         services.TryAddSingleton<IAgentSessionStore>(sp => sp.GetRequiredService<FileAgentSessionStore>());
@@ -272,10 +282,13 @@ public static class SwarmCodeHostComposer
             var paths = options.DataPaths;
             foreach (var path in new[] { Path.Combine(paths.RootDirectory, "owned-claims.json"), paths.UserConfigPath, paths.SettingsPath, paths.SecretsDbPath,
                          paths.McpServersPath, Path.Combine(paths.RootDirectory, "preferences.json"), Path.Combine(paths.RootDirectory, "goals"),
-                         Path.Combine(paths.RootDirectory, "memory"), Path.Combine(paths.RootDirectory, "actions"),
-                         Path.Combine(paths.RootDirectory, "app-procedures"),
-                         Path.Combine(paths.RootDirectory, "action-placements.json"), Path.Combine(paths.RootDirectory, "action-approvals.json"),
+                         Path.Combine(paths.RootDirectory, "memory"),
+                         Path.Combine(paths.RootDirectory, "actions"), Path.Combine(paths.RootDirectory, "crystals"),
+                         Path.Combine(paths.RootDirectory, "crystal-revisions"), Path.Combine(paths.RootDirectory, "app-procedures"),
+                         Path.Combine(paths.RootDirectory, "action-placements.json"), Path.Combine(paths.RootDirectory, "crystal-placements.json"),
+                         Path.Combine(paths.RootDirectory, "action-approvals.json"), Path.Combine(paths.RootDirectory, "workflow-crystal-approvals.json"),
                          Path.Combine(paths.RootDirectory, "crystal-approvals.json"),
+                         Path.Combine(paths.RootDirectory, "scratch", "tool-outputs"),
                          paths.SessionsDirectory })
                 if (!sandbox.ProtectedPaths.Contains(path)) sandbox.ProtectedPaths.Add(path);
         });
@@ -288,6 +301,8 @@ public static class SwarmCodeHostComposer
             : coding.AdditionalInstructions.Trim() + Environment.NewLine + SwarmCore.Coding.Interaction.UserQuestionPrompts.Guidance);
         services.AddSwarmCodeModelSources(options.DataPaths, configuration);
         services.AddSwarmCoreModelScout<SwarmCodeModelScoutCandidateSource>();
+        services.Replace(ServiceDescriptor.Singleton<SwarmCore.Coding.Tools.ISpecialistModelResolver, Llm.SwarmCodeSpecialistModelResolver>());
+        services.TryAddSingleton<SwarmCore.Coding.Tools.ISpecialistModelInvoker, Llm.RouterSpecialistModelInvoker>();
         var learningOptions = new SwarmCore.HarnessLearning.HarnessLearningOptions();
         configuration.GetSection("HarnessLearning").Bind(learningOptions);
         SwarmCore.Agent.Learning.HarnessLearningRegistration.AddHarnessLearning(services,

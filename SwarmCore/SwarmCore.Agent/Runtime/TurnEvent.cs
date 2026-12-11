@@ -213,6 +213,8 @@ public enum TurnErrorKind
     CompletionValidation,
     /// <summary>The saved objective could not be claimed; do not replay the user request.</summary>
     RecoveryUnavailable,
+    /// <summary>Route selection was blocked by a policy or quality gate; do not silently hand off to another lane.</summary>
+    RoutePolicyBlocked,
 }
 
 /// <summary>

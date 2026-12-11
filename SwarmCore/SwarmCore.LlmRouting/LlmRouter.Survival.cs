@@ -124,7 +124,8 @@ public partial class LlmRouter
         LlmModelSelection selectedModel,
         LlmRouterOptions? options)
     {
-        if (selectedModel.IsUserPinned
+        if (selectedModel.SelectedByLaneRouter
+            || selectedModel.IsUserPinned
             || options?.DisableFallback == true
             || HasExactValidatedAdmission(selectedModel, options)
             || options?.OverrideProvenance is LlmOverrideProvenance.User
@@ -1160,7 +1161,7 @@ public partial class LlmRouter
                is { } selection)
         {
             var provider = _providerRegistry.GetProvider(selection.Provider)!;
-            var executionSettings = BuildExecutionSettings(options, selection);
+            var executionSettings = BuildExecutionSettings(options, selection, nonStreamingText: !requiresVision);
             var stopwatch = Stopwatch.StartNew();
             var executionStarted = false;
             try

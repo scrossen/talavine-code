@@ -395,6 +395,7 @@ public sealed class CandidateSourceModelScout(
             MaintainCurrentFunctionEvidenceRecovery = request.MaintainCurrentFunctionEvidenceRecovery,
             AllowLiveInventoryRefresh = request.AllowLiveInventoryRefresh,
             MaintainServingInventory = request.MaintainServingInventory,
+            WarmRoute = request.WarmRoute,
         };
     }
 
@@ -435,6 +436,7 @@ public sealed class CandidateSourceModelScout(
         MaintainCurrentFunctionEvidenceRecovery = source.MaintainCurrentFunctionEvidenceRecovery,
         AllowLiveInventoryRefresh = source.AllowLiveInventoryRefresh,
         MaintainServingInventory = source.MaintainServingInventory,
+        WarmRoute = source.WarmRoute,
     };
 
     private async Task AppendRecommendationAuditAsync(

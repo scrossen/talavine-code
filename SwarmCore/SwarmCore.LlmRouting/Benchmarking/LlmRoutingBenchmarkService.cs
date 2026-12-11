@@ -367,6 +367,8 @@ public sealed class LlmRoutingBenchmarkService
                 : new Dictionary<string, object>(source.ExecutionSettings, StringComparer.OrdinalIgnoreCase),
             UserId = source.UserId,
             SessionId = source.SessionId,
+            PromptCacheKey = source.PromptCacheKey,
+            WarmRoute = source.WarmRoute,
             TurnId = source.TurnId,
             ForceRefresh = source.ForceRefresh,
             MaxTokens = source.MaxTokens,

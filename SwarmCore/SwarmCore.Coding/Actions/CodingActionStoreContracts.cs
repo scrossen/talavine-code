@@ -85,14 +85,17 @@ public interface ICodingActionBuiltInHandler
 
 public sealed record CodingActionBuiltInResult(bool Succeeded, string Summary, string? Output = null, string? Error = null);
 
-/// <summary>Result returned by <see cref="ICodingActionCrystalExecutor"/> after running or dry-running a <c>crystal/0.1</c> action.</summary>
+/// <summary>Result returned by <see cref="ICodingActionCrystalExecutor"/> after running or dry-running a <c>crystal/0.1</c> Crystal.</summary>
 public sealed record CodingActionCrystalRunResult(
     bool Succeeded,
     string? Summary = null,
     string? Output = null,
     string? Error = null,
     string? FailureCode = null,
-    CrystalRepairPacket? RepairPacket = null);
+    CrystalRepairPacket? RepairPacket = null,
+    CrystalMode? CrystalMode = null,
+    CrystalEvidenceEnvelope? Evidence = null,
+    CrystalSynthesisGuidance? SynthesisGuidance = null);
 
 /// <summary>Host-neutral executor seam for <see cref="CodingActionKind.Crystal"/> actions via <see cref="CrystalRuntime"/>.</summary>
 public interface ICodingActionCrystalExecutor

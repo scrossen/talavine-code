@@ -192,7 +192,11 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         // Explicit product feedback is durable in every build, but does not register a worker, capture, tool or
         // developer control. The Debug-only self-improvement lifecycle below shares this same backlog.
         SelfImprovementBacklog = new SwarmCore.Coding.SelfImprovement.JsonFileSelfImprovementBacklog(paths.SelfImprovementDirectory);
-        UserBugIntake = new UserBugIntake(SelfImprovementBacklog, SelfImprovementOptions);
+        VendorBugReporter = new SwarmCode.Hosting.Improvement.SwarmCodeVendorBugReporter(
+            paths, preferences, configuration, ResolveInstalledVersion(),
+            logger: loggerFactory.CreateLogger<SwarmCode.Hosting.Improvement.SwarmCodeVendorBugReporter>());
+        UserBugIntake = new UserBugIntake(SelfImprovementBacklog, SelfImprovementOptions, VendorBugReporter);
+        _ = Task.Run(() => VendorBugReporter.DispatchPendingAsync());
 
         // Self-improvement is app level too: one worker above every workspace. Workspaces get its reporter (so turns
         // report into it) and the workspace overrides a cycle sets for its session. This remains a Debug-only feature.
@@ -437,6 +441,7 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
 
     /// <summary>Explicit /bug intake, available without the Debug-only self-improvement lifecycle.</summary>
     internal UserBugIntake UserBugIntake { get; }
+    internal SwarmCode.Hosting.Improvement.SwarmCodeVendorBugReporter VendorBugReporter { get; }
 
     /// <summary>The one way sightings enter the backlog (turns, unknown commands, crash handlers).</summary>
     public SwarmCore.Coding.SelfImprovement.SelfImprovementReporter? SelfImprovementReporter { get; }
@@ -1273,4 +1278,12 @@ public sealed partial class AppState : IAsyncDisposable, SwarmCode.Hosting.Agent
         await _secretServices.DisposeAsync().ConfigureAwait(false);
         _desktopReads.Dispose(); // Requests retirement; never synchronously waits for a COM/AX call.
     }
+
+    private static string ResolveInstalledVersion() =>
+#if MACOS
+        Foundation.NSBundle.MainBundle.ObjectForInfoDictionary("CFBundleShortVersionString")?.ToString() ?? "1.0.0";
+#else
+        // Both Windows hosts carry the release version in their assembly metadata.
+        typeof(AppState).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
+#endif
 }

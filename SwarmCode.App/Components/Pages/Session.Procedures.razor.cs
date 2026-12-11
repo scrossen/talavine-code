@@ -874,7 +874,7 @@ public partial class Session
         {
             var saved = await App.PromoteProcedureToActionAsync(crystal, CodingActionScope.Project, repositoryRoot: scopeRoot);
             if (_disposed || generation != _attachGeneration) return;
-            AddNote("info", $"Pinned '{saved.Name}' (/{saved.Id}) to your Actions sidebar and slash commands.");
+            AddNote("info", $"Pinned '{saved.Name}' (/{saved.Id}) to your Crystals sidebar and slash commands.");
         }
         catch (Exception ex)
         {

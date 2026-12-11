@@ -79,6 +79,25 @@ public static class ModelScoutEffortPolicy
         ModelScoutEffortVariantEvidence? variant)
         => variant?.CapabilityScore ?? candidate.CapabilityScore;
 
+    public static bool MatchesWarmRoute(ModelScoutWarmRoute? warm, ModelScoutCandidate candidate)
+    {
+        if (warm is null || candidate is null)
+            return false;
+        if (!candidate.Provider.Equals(warm.Provider, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var candidateBase = StripEffortSuffix(candidate.Model);
+        var warmBase = StripEffortSuffix(warm.Model);
+        return candidate.Model.Equals(warm.Model, StringComparison.OrdinalIgnoreCase)
+               || candidateBase.Equals(warmBase, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string StripEffortSuffix(string model)
+    {
+        var at = model.LastIndexOf('@');
+        return at > 0 ? model[..at] : model;
+    }
+
     public static decimal? EffectiveCost(
         ModelScoutRecommendationRequest request,
         ModelScoutCandidate candidate,
@@ -86,6 +105,22 @@ public static class ModelScoutEffortPolicy
     {
         if (candidate.IsLocal || candidate.IsSubscription)
             return 0m;
+
+        if (request.WarmRoute is { EstimatedCachedInputTokens: > 0 } warm
+            && (request.EstimatedInputTokens > 0 || request.EstimatedOutputTokens > 0)
+            && MatchesWarmRoute(warm, candidate)
+            && candidate.InputCostPer1K is { } warmInCost
+            && candidate.OutputCostPer1K is { } warmOutCost)
+        {
+            var cacheMultiplier = ResolveCacheReadMultiplier(candidate.Provider, candidate.Model);
+            var totalInput = Math.Max(0, request.EstimatedInputTokens);
+            var cachedInput = Math.Min(totalInput, warm.EstimatedCachedInputTokens);
+            var uncachedInput = totalInput - cachedInput;
+            var outputMultiplier = variant?.ReasoningOutputMultiplier is > 0m and var rm ? rm : 1m;
+            return (uncachedInput / 1000m) * warmInCost
+                   + (cachedInput / 1000m) * warmInCost * cacheMultiplier
+                   + (Math.Max(0, request.EstimatedOutputTokens) * outputMultiplier / 1000m) * warmOutCost;
+        }
 
         if (variant?.EstimatedCostUsd is { } variantCost)
             return variantCost;
@@ -103,6 +138,24 @@ public static class ModelScoutEffortPolicy
         }
 
         return candidate.EstimatedCostUsd;
+    }
+
+    private static decimal ResolveCacheReadMultiplier(string provider, string model)
+    {
+        var baseModel = StripEffortSuffix(model);
+        var multiplier = Pricing.ModelPricingScheduleEvaluator.FallbackCacheReadMultiplier;
+        if (ProviderPackCatalog.TryGetModelFacts(provider, baseModel, out var facts)
+            && facts?.CacheReadMultiplier is { } modelMult)
+        {
+            multiplier = modelMult;
+        }
+        else if (ProviderPackCatalog.TryGet(provider, out var pack)
+                 && pack?.DirectApi?.DefaultCacheReadMultiplier is { } packMult)
+        {
+            multiplier = packMult;
+        }
+
+        return Math.Clamp(multiplier, 0m, 1m);
     }
 
     public static int EffectiveEstimatedOutputTokens(

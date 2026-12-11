@@ -680,6 +680,16 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IInertTextTra
                || host.Equals("api.x.ai", StringComparison.OrdinalIgnoreCase);
     }
 
+    private bool IsOpenAIProvider()
+        => _providerName.Equals("OpenAI", StringComparison.OrdinalIgnoreCase)
+           || (Uri.TryCreate(_chatCompletionsUrl, UriKind.Absolute, out var uri)
+               && uri.Host.Equals("api.openai.com", StringComparison.OrdinalIgnoreCase));
+
+    private bool IsOpenRouterProvider()
+        => _providerName.Equals("OpenRouter", StringComparison.OrdinalIgnoreCase)
+           || (Uri.TryCreate(_chatCompletionsUrl, UriKind.Absolute, out var uri)
+               && uri.Host.Equals("openrouter.ai", StringComparison.OrdinalIgnoreCase));
+
     private async Task EnsureLocalOnlyBoundaryAsync(
         ChatToolUseRequest request,
         string model,
@@ -1018,6 +1028,18 @@ public sealed class OpenAIStyleToolUseProvider : IToolUseProvider, IInertTextTra
         if (stream && ShouldRequestStreamUsage())
         {
             payload["stream_options"] = new JsonObject { ["include_usage"] = true };
+        }
+
+        if (!request.RequireInertTextTransport && PromptCacheKeyPolicy.TryResolve(request.Options, out var cacheKey))
+        {
+            if (IsOpenAIProvider())
+            {
+                payload.TryAdd("prompt_cache_key", cacheKey);
+            }
+            else if (IsOpenRouterProvider())
+            {
+                payload.TryAdd("session_id", cacheKey);
+            }
         }
 
         if (ollamaReasoning is { } reasoning)

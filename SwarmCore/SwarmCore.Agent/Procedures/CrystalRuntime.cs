@@ -107,6 +107,9 @@ public interface ICrystalHost
         CrystalToolInvocationRequest request,
         CancellationToken ct = default);
 
+    /// <summary>Whether the runtime applies the portable deadline to this tool. A monitoring host may own cancellation instead.</summary>
+    bool UsesStepTimeout(string toolId) => true;
+
     /// <summary>Optional observability/fault-injection hook invoked immediately after Phase 1 <c>BeforeDispatch</c> CAS commits.</summary>
     Task OnAfterIntentCheckpointAsync(string stepId, string invocationId, CancellationToken ct = default)
         => Task.CompletedTask;
@@ -950,7 +953,6 @@ public sealed class CrystalRuntime
                 await host.OnAfterIntentCheckpointAsync(step.Id, invocationId, ct).ConfigureAwait(false);
             }
 
-            // Dispatch tool with step.TimeoutSeconds
             CrystalToolExecutionResult result;
             var request = new CrystalToolInvocationRequest(
                 StepId: step.Id,
@@ -961,13 +963,15 @@ public sealed class CrystalRuntime
                 EffectiveSideEffect: effectiveSideEffect,
                 TimeoutSeconds: step.TimeoutSeconds);
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(step.TimeoutSeconds));
+            using var timeoutCts = host.UsesStepTimeout(step.ToolId)
+                ? CancellationTokenSource.CreateLinkedTokenSource(ct)
+                : null;
+            timeoutCts?.CancelAfter(TimeSpan.FromSeconds(step.TimeoutSeconds));
             try
             {
-                result = await host.DispatchToolAsync(request, timeoutCts.Token).ConfigureAwait(false);
+                result = await host.DispatchToolAsync(request, timeoutCts?.Token ?? ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeoutCts?.IsCancellationRequested == true)
             {
                 result = new CrystalToolExecutionResult(
                     IsError: true,
@@ -1208,18 +1212,23 @@ public sealed class CrystalRuntime
         }
         else if (state.IntentCheckpointId is { } cpId)
         {
-            // Clean failure with NO earlier committed mutation -> transition pending outcome_uncertain checkpoint cleanly
+            // Clean failure with NO earlier committed mutation -> transition pending outcome_uncertain checkpoint cleanly.
+            // During LearnAndVerify (!state.IsReplay), if a prior healthy active revision existed, restore it
+            // instead of invalidating a working active revision when an unverified candidate fails before mutating.
             var transitionCode = failureCode;
+            var restorePriorActive = !state.IsReplay && state.StartingActiveRevisionId is { } prevId ? prevId : (Guid?)null;
             var replacement = state.History with
             {
                 Version = state.History.Version + 1,
-                ActiveRevisionId = null,
+                ActiveRevisionId = restorePriorActive,
                 Revisions = state.History.Revisions.Select(r =>
                     r.Id == cpId
                         ? r with { FailureCode = transitionCode }
-                        : state.StartingActiveRevisionId is { } startId && r.Id == startId && r.FailureCode == "outcome_uncertain"
-                            ? r with { State = AgentProcedureRevisionState.Rejected, FailureCode = transitionCode }
-                            : r).ToArray(),
+                        : restorePriorActive is { } priorId && r.Id == priorId
+                            ? r with { State = AgentProcedureRevisionState.Active, FailureCode = null }
+                            : state.StartingActiveRevisionId is { } startId && r.Id == startId && r.FailureCode == "outcome_uncertain"
+                                ? r with { State = AgentProcedureRevisionState.Rejected, FailureCode = transitionCode }
+                                : r).ToArray(),
             };
             if (!await _store.CompareExchangeAsync(state.Key, state.History.Version, replacement, ct).ConfigureAwait(false))
             {

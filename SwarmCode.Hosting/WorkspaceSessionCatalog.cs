@@ -20,6 +20,8 @@ public sealed record WorkspaceSessionInfo(
 
     /// <summary>Temporary session: personal memory is neither read nor written for its turns.</summary>
     public bool Temporary { get; init; }
+    public bool IsPinned { get; init; }
+    public DateTime? PinnedUtc { get; init; }
     public long AssistanceRevision { get; init; }
     public bool LocalInferenceOnly { get; init; }
     public bool InheritedLocalInferenceOnly { get; init; }
@@ -287,6 +289,13 @@ public sealed partial class WorkspaceSessionCatalog
 
     public Task RenameAsync(string id, string title, CancellationToken ct = default)
         => Update(id, s => s with { Title = string.IsNullOrWhiteSpace(title) ? s.Title : title.Trim() }, ct);
+
+    public Task SetPinnedAsync(string id, bool pinned, CancellationToken ct = default)
+        => Update(id, s => s with
+        {
+            IsPinned = pinned,
+            PinnedUtc = pinned ? (s.PinnedUtc ?? DateTime.UtcNow) : null,
+        }, ct);
 
     /// <summary>Records activity; also sets the lane when supplied. The first user message becomes the title when the title is still the default.</summary>
     public Task TouchAsync(string id, string? laneName = null, string? titleHint = null, CancellationToken ct = default)

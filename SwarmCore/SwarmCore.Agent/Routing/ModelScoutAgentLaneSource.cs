@@ -5,6 +5,7 @@ using SwarmCore.Abstractions.LlmRouting;
 using SwarmCore.Agent.Runtime;
 using SwarmCore.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
+using SwarmCore.LlmRouting.Routing;
 
 namespace SwarmCore.Agent.Routing;
 
@@ -111,12 +112,14 @@ public sealed class ModelScoutAgentLaneSource(
         var hasExplicitPair = !string.IsNullOrWhiteSpace(request.ProviderOverride)
                               && !string.IsNullOrWhiteSpace(request.ModelOverride);
         var strictRequestPin = request.DisableRouteFallback && hasExplicitPair;
+        var explicitHealthyUserRoute = false;
         if (hasExplicitPair)
         {
             var p = request.ProviderOverride!.Trim();
             var m = request.ModelOverride!.Trim();
             var disabledReason = strictRequestPin ? null : await CheckProviderUnavailableReasonAsync(p).ConfigureAwait(false);
             var isPin = request.DisableRouteFallback || request.RouteOverrideProvenance == LlmOverrideProvenance.User;
+            explicitHealthyUserRoute = isPin && disabledReason is null;
             TryAddLane(new AgentLane(SelectedRouteLane, p, m)
             {
                 ReasoningEffort = request.ReasoningEffort,
@@ -186,9 +189,104 @@ public sealed class ModelScoutAgentLaneSource(
             }
         }
 
-        // 3. Model Scout ranked candidates
+        // 3. Model Scout v2 lane selector (preferred), falling back to legacy IModelScout if v2 services aren't registered.
         var scoutCount = 0;
-        if (services.GetService<IModelScout>() is { } scout)
+        var suppressProviderFallbackDiscovery = false;
+        var laneSelector = services.GetService<ILaneRouteSelector>();
+        var catalogProvider = services.GetService<IModelCatalogProvider>();
+        var inventoryBuilder = services.GetService<ILaneInventorySnapshotBuilder>();
+
+        if (!explicitHealthyUserRoute
+            && laneSelector is not null
+            && catalogProvider is not null
+            && inventoryBuilder is not null)
+        {
+            var interactivity = request.RoutingInteractivity
+                                ?? (request.UnattendedAgentTurn ? LlmInteractivity.Background : LlmInteractivity.UserWaiting);
+            using var scoutTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            if (interactivity == LlmInteractivity.UserWaiting && opts.InteractiveScoutTimeout > TimeSpan.Zero)
+            {
+                scoutTimeoutCts.CancelAfter(opts.InteractiveScoutTimeout);
+            }
+            var scoutCt = scoutTimeoutCts.Token;
+
+            try
+            {
+                var laneStore = services.GetService<ILlmLanePreferenceStore>();
+                var laneSettings = laneStore is not null
+                    ? await laneStore.GetAsync(scoutCt).ConfigureAwait(false)
+                    : new LlmLaneSettingsSnapshot();
+                var isFrontierRequired = request.RoutingDemand?.Complexity == LlmTaskComplexity.HighStakes
+                                         || request.RoutingDemand?.Surface == LlmWorkSurface.EvidenceWorkspace;
+                var lane = FunctionLaneMap.Resolve(routingFunction, request.RoutingDemand, isFrontierRequired);
+                var laneOverride = laneSettings.GetOverride(lane);
+
+                if (!laneSettings.AutomaticModeEnabled && laneOverride is null)
+                {
+                    suppressProviderFallbackDiscovery = true;
+                }
+                else
+                {
+                    var inventory = await inventoryBuilder.BuildAsync(scoutCt).ConfigureAwait(false);
+                    var requiresVision = request.EffectiveImages.Count > 0
+                                         && (request.ImageDescriptions is null || request.ImageDescriptions.Count == 0);
+                    var v2Result = laneSelector.Select(
+                        new LaneRouteSelectionRequest
+                        {
+                            Lane = lane,
+                            ExplicitOverride = laneOverride,
+                            ExplicitOverrideIsUserChatPick = laneOverride is not null,
+                            RequireFrontier = isFrontierRequired || lane == LlmWorkLane.Deep,
+                            AllowDegradedOnce = false,
+                            RequiresTools = !request.HostToolsWithheld,
+                            RequiresVision = requiresVision,
+                            MaxCandidates = Math.Max(2, opts.MaxScoutLanes),
+                        },
+                        catalogProvider.Current,
+                        inventory);
+
+                    if (v2Result.FailureKind is LaneRouteFailureKind.FrontierGateBlocked
+                        or LaneRouteFailureKind.ProviderDisabled)
+                    {
+                        suppressProviderFallbackDiscovery = true;
+                    }
+
+                    if (v2Result.IsSuccess)
+                    {
+                        foreach (var candidate in v2Result.Candidates)
+                        {
+                            var p = candidate.Provider;
+                            var m = candidate.Model;
+                            var disabledReason = await CheckProviderUnavailableReasonAsync(p).ConfigureAwait(false);
+                            var isVenice = p.Equals("Venice", StringComparison.OrdinalIgnoreCase);
+                            scoutCount++;
+                            TryAddLane(new AgentLane(ScoutLanePrefix + scoutCount, p, m)
+                            {
+                                Description = $"Model Scout v2 ({FunctionLaneMap.DisplayName(lane)} #{scoutCount})",
+                                Priority = isVenice ? 90 + scoutCount : 10 + scoutCount,
+                                PreferOnDecline = isVenice || IsReducedRefusalProvider(p, m),
+                                ReducedRefusal = IsReducedRefusalProvider(p, m),
+                                DisabledReason = disabledReason,
+                                HealthKey = $"route:{p}/{m}",
+                            });
+                            if (scoutCount >= Math.Max(1, opts.MaxScoutLanes)) break;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && scoutTimeoutCts.IsCancellationRequested)
+            {
+                logger?.LogWarning(
+                    "Model Scout v2 lane selection timed out after {TimeoutSeconds:0.##}s for {Conversation}; falling back to healthy configured providers.",
+                    opts.InteractiveScoutTimeout.TotalSeconds,
+                    request.ConversationId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogDebug(ex, "Model Scout v2 could not select lanes for {Conversation}; falling back to healthy configured providers.", request.ConversationId);
+            }
+        }
+        else if (!explicitHealthyUserRoute && services.GetService<IModelScout>() is { } scout)
         {
             var scoutAllowed = true;
             if (services.GetService<IModelScoutRoutingGate>() is { } gate)
@@ -199,12 +297,19 @@ public sealed class ModelScoutAgentLaneSource(
 
             if (scoutAllowed)
             {
+                var interactivity = request.RoutingInteractivity
+                                    ?? (request.UnattendedAgentTurn ? LlmInteractivity.Background : LlmInteractivity.UserWaiting);
+                using var scoutTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                if (interactivity == LlmInteractivity.UserWaiting && opts.InteractiveScoutTimeout > TimeSpan.Zero)
+                {
+                    scoutTimeoutCts.CancelAfter(opts.InteractiveScoutTimeout);
+                }
+                var scoutCt = scoutTimeoutCts.Token;
+
                 try
                 {
                     var requiresVision = request.EffectiveImages.Count > 0
                                          && (request.ImageDescriptions is null || request.ImageDescriptions.Count == 0);
-                    var interactivity = request.RoutingInteractivity
-                                        ?? (request.UnattendedAgentTurn ? LlmInteractivity.Background : LlmInteractivity.UserWaiting);
                     var decision = await scout.RecommendAsync(new ModelScoutRecommendationRequest
                     {
                         ModelRequest = request.ModelRequest?.Snapshot(),
@@ -221,7 +326,7 @@ public sealed class ModelScoutAgentLaneSource(
                         EstimatedOutputTokens = 2_000,
                         AuditSessionId = request.ConversationId,
                         PersistAudit = true,
-                    }, ct).ConfigureAwait(false);
+                    }, scoutCt).ConfigureAwait(false);
 
                     var ranked = decision.Selected is { IsEligible: true } selected
                         ? new[] { selected }.Concat(decision.Candidates.Where(c => c.IsEligible && !ReferenceEquals(c, selected)))
@@ -246,6 +351,13 @@ public sealed class ModelScoutAgentLaneSource(
                         if (scoutCount >= Math.Max(1, opts.MaxScoutLanes)) break;
                     }
                 }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested && scoutTimeoutCts.IsCancellationRequested)
+                {
+                    logger?.LogWarning(
+                        "Model Scout lane ranking timed out after {TimeoutSeconds:0.##}s for {Conversation}; falling back to healthy configured providers.",
+                        opts.InteractiveScoutTimeout.TotalSeconds,
+                        request.ConversationId);
+                }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     logger?.LogDebug(ex, "Model Scout could not rank lanes for {Conversation}; falling back to healthy configured providers.", request.ConversationId);
@@ -254,7 +366,7 @@ public sealed class ModelScoutAgentLaneSource(
         }
 
         // 4. Healthy configured provider fallbacks (also guarantees Venice decline fallback is wired if configured)
-        if (opts.EnableProviderFallbackDiscovery && settingsProvider is not null)
+        if (!suppressProviderFallbackDiscovery && opts.EnableProviderFallbackDiscovery && settingsProvider is not null)
         {
             try
             {

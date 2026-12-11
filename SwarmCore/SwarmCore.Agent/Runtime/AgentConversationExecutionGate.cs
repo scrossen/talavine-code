@@ -16,6 +16,28 @@ public sealed class AgentConversationExecutionGate
     private readonly object _sync = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 
+    public bool TryAcquire(string conversationId, out IAsyncDisposable? lease)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(conversationId);
+        Entry entry;
+        lock (_sync)
+        {
+            if (!_entries.TryGetValue(conversationId, out entry!))
+                _entries.Add(conversationId, entry = new());
+            entry.Users++;
+        }
+
+        if (entry.Gate.Wait(0))
+        {
+            lease = new Lease(this, conversationId, entry);
+            return true;
+        }
+
+        Release(conversationId, entry, acquired: false);
+        lease = null;
+        return false;
+    }
+
     public async ValueTask<IAsyncDisposable> AcquireAsync(string conversationId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(conversationId);

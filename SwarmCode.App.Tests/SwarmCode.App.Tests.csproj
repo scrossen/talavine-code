@@ -26,7 +26,8 @@
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/OpenInEditorButton.razor" Link="Components/Shared/OpenInEditorButton.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Shared/Spinner.razor" Link="Components/Shared/Spinner.razor" ComponentNamespace="SwarmCode.App.Components.Shared" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/AttachmentIntake.razor" Link="Components/Chat/AttachmentIntake.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
-    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/ActionRunCard.razor" Link="Components/Chat/ActionRunCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/CrystalRunCard.razor" Link="Components/Chat/CrystalRunCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
+    <SessionComponentSource Include="../SwarmCode.App/Components/Chat/CrystalDistillCard.razor" Link="Components/Chat/CrystalDistillCard.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/ArtifactPanel.razor" Link="Components/Chat/ArtifactPanel.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <SessionComponentSource Include="../SwarmCode.App/Components/Chat/BackgroundShellStrip.razor" Link="Components/Chat/BackgroundShellStrip.razor" ComponentNamespace="SwarmCode.App.Components.Chat" />
     <Compile Include="../SwarmCode.App/Components/Chat/BackgroundShellStrip.razor.cs" Link="Production/BackgroundShellStrip.razor.cs" />
@@ -83,7 +84,7 @@
     <Compile Include="../SwarmCode.App/Services/WorkspaceChangesSource.cs" Link="Services/WorkspaceChangesSource.cs" />
     <Compile Include="../SwarmCode.App/Services/TaskPreviewDraft.cs" Link="Services/TaskPreviewDraft.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.cs" Link="Services/AppState.cs" />
-    <Compile Include="../SwarmCode.App/Services/AppState.Actions.cs" Link="Services/AppState.Actions.cs" />
+    <Compile Include="../SwarmCode.App/Services/AppState.WorkflowCrystals.cs" Link="Services/AppState.WorkflowCrystals.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.Crystals.cs" Link="Services/AppState.Crystals.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.WebChat.cs" Link="Services/AppState.WebChat.cs" />
     <Compile Include="../SwarmCode.App/Services/AppState.CliSetup.cs" Link="Services/AppState.CliSetup.cs" />
@@ -101,7 +102,7 @@
     <RazorComponent Include="../SwarmCode.App/Components/Pages/Supervisor.razor" Link="Components/Supervisor.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Pages/AiOverview.razor" Link="Components/AiOverview.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Pages/MyApps.razor" Link="Components/MyApps.razor" />
-    <RazorComponent Include="../SwarmCode.App/Components/Pages/Actions.razor" Link="Components/Actions.razor" />
+    <RazorComponent Include="../SwarmCode.App/Components/Pages/Crystals.razor" Link="Components/Crystals.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/SetupCard.razor" Link="Components/SetupCard.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/AskBar.razor" Link="Components/AskBar.razor" />
     <RazorComponent Include="../SwarmCode.App/Components/Shared/BuildModelPicker.razor" Link="Components/BuildModelPicker.razor" />

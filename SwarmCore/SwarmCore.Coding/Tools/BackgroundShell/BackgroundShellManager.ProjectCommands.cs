@@ -35,7 +35,7 @@ public sealed partial class BackgroundShellManager
     {
         RequireOwner(binding.TaskId);
         reviewed.RequireRunnable();
-        BackgroundShellOwnership.RequireProcessTreeContainment(OperatingSystem.IsWindows());
+        BackgroundShellOwnership.RequireProcessTreeContainment(BackgroundShellOwnership.IsProcessTreeContainmentSupported);
         if (MissionPrimitiveFence.IsMission) throw new InvalidOperationException("Mission work cannot run a user command.");
         var definition = reviewed.Definition with
         {
@@ -148,7 +148,7 @@ public sealed partial class BackgroundShellManager
             ConfigureProjectExecutable(start, input.ArgumentList ?? []);
             var identity = ShellExecTool.DescribeHostProcess(start, secrets, sensitiveLines);
             await ValidateLaunchAsync(startToken.Token).ConfigureAwait(false);
-            using var child = WindowsRedirectedCommand.Create(start, _ownership?.Key(binding.TaskId) ?? "coding-background-shell", _logger);
+            using var child = ContainedRedirectedCommand.Create(start, _ownership?.Key(binding.TaskId) ?? "coding-background-shell", _logger);
             var drain = Task.Run(() => shell.DrainProject(child.Output, identity.Scrub));
             bool timedOut = false;
             int code = -1;
@@ -171,7 +171,7 @@ public sealed partial class BackgroundShellManager
                 Prune(binding.TaskId, options.RetainFinishedPerConversation);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(command.TimeoutSeconds));
-                try { await child.Process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); code = child.Process.ExitCode; }
+                try { await child.WaitForExitAsync(timeout.Token).ConfigureAwait(false); code = child.ExitCode; }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested) { timedOut = true; }
             }
             finally
@@ -213,6 +213,25 @@ public sealed partial class BackgroundShellManager
         start.Environment.TryGetValue("PATHEXT", out var extensions);
         var search = EditorEnvironment.Current() with { PathVariable = path, PathExt = extensions };
         var resolved = EditorCommandResolver.FindOnPath(file, search);
+        if (resolved is null && (OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) && file.IndexOfAny(['/', '\\']) < 0)
+        {
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var macPaths = new List<string>();
+            if (!string.IsNullOrWhiteSpace(home)) macPaths.Add(Path.Combine(home, ".dotnet"));
+            macPaths.Add("/usr/local/share/dotnet");
+            macPaths.Add("/opt/homebrew/bin");
+            macPaths.Add("/usr/local/bin");
+            var expandedPath = string.IsNullOrWhiteSpace(path)
+                ? string.Join(Path.PathSeparator, macPaths)
+                : path + Path.PathSeparator + string.Join(Path.PathSeparator, macPaths);
+            resolved = EditorCommandResolver.FindOnPath(file, search with { PathVariable = expandedPath });
+            if (resolved is not null && Path.GetDirectoryName(resolved) is { Length: > 0 } dir)
+            {
+                start.Environment["PATH"] = string.IsNullOrWhiteSpace(path)
+                    ? dir
+                    : dir + Path.PathSeparator + path;
+            }
+        }
         if (resolved is null || !Path.IsPathFullyQualified(resolved)) throw new InvalidOperationException("The configured executable was not found.");
         return resolved;
     }

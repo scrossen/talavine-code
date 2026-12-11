@@ -14,6 +14,39 @@ public sealed class FileMarkdownCrystalStoreTests : IDisposable
     private readonly string _dataRoot = Directory.CreateTempSubdirectory("md-crystal-data-").FullName;
     private readonly string _repoRoot = Directory.CreateTempSubdirectory("md-crystal-repo-").FullName;
 
+    [Fact]
+    public async Task Repeated_same_size_same_timestamp_edits_refresh_only_the_changed_persisted_guides()
+    {
+        var stamp = DateTime.UtcNow.AddHours(-1);
+        const int guideCount = 24;
+        for (var generation = 0; generation < 4; generation++)
+        {
+            var runner = new MarkdownCrystalRunner(new FileMarkdownCrystalStore(_dataRoot),
+                new DefaultMarkdownCrystalPolicyProvider(true));
+            for (var guide = 0; guide < guideCount; guide++)
+            {
+                var file = $"guide-{guide:D2}.md";
+                var epoch = guide % 2 == 0 ? generation : 0;
+                var value = $"relay-{guide:D2}-{epoch}";
+                if (generation == 0 || guide % 2 == 0)
+                {
+                    var path = Path.Combine(_repoRoot, file);
+                    await File.WriteAllTextAsync(path, $"# Build guide\n\n```yaml\nuplink: {value}\n```\n");
+                    File.SetLastWriteTimeUtc(path, stamp);
+                }
+                var result = await runner.QueryKnowledgeOnlyAsync(new MarkdownCrystalRunRequest
+                {
+                    RepositoryRoot = _repoRoot, MarkdownFile = file, Query = "uplink", PersistIfCompiled = true,
+                });
+                Assert.True(result.Ok, result.Error);
+                Assert.Equal(value, Assert.Single(result.MatchedTopics).Detail);
+                Assert.Equal(generation == 0, result.CompiledOnFirstUse);
+                Assert.Equal(generation > 0 && guide % 2 == 0, result.RecompiledBecauseStale);
+                Assert.Equal(0, result.LlmTokens);
+            }
+        }
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dataRoot, recursive: true); } catch { }

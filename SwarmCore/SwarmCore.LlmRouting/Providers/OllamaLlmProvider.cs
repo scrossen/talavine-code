@@ -10,6 +10,7 @@ using SwarmCore.LlmRouting;
 using SwarmCore.LlmRouting.Configuration;
 using SwarmCore.LlmRouting.Services;
 using SwarmCore.LlmRouting.LocalRuntime;
+using SwarmCore.LlmRouting.ToolUse;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -52,10 +53,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     private readonly ConcurrentDictionary<string, DateTime> _cpuGrammarRecoveryUntil =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly TimeSpan CpuGrammarRecoveryLifetime = TimeSpan.FromMinutes(10);
-    // Windows this adapter grew because a request did not fit, by model. Every
-    // request for that model keeps the window: a request without num_ctx makes
-    // Ollama reload the model back at its default, then the next large request
-    // reloads it again.
+    // A local grant carries a resize retry and covers cold starts. The daemon's
+    // live runner takes precedence on new requests, including across hosts.
     private readonly ConcurrentDictionary<string, ContextWindowGrant> _contextWindowGrants =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTime> _contextWindowGrowthBlockedUntil =
@@ -384,7 +383,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 ApplyExecutionSettings(request, executionSettings);
                 var usingCpuGrammarRecovery = ApplyRememberedCpuGrammarRecovery(node, request, executionSettings)
                     || cpuGrammarRecoveryAttempted;
-                ApplyContextWindow(request, preflight.SafeInitialContextWindowTokens);
+                ApplyContextWindow(request, await ResolveRequestWindowAsync(node, effectiveModel,
+                    preflight.SafeInitialContextWindowTokens, contextWindowResized, requestCancellation).ConfigureAwait(false));
 
                 var json = JsonSerializer.Serialize(request);
                 if (physicalBudget is not null && !physicalBudget.TryConsume())
@@ -950,7 +950,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                 ApplyExecutionSettings(request, executionSettings);
                 var usingCpuGrammarRecovery = ApplyRememberedCpuGrammarRecovery(node, request, executionSettings)
                     || cpuGrammarRecoveryAttempted;
-                ApplyContextWindow(request, preflight.SafeInitialContextWindowTokens);
+                ApplyContextWindow(request, await ResolveRequestWindowAsync(node, effectiveModel,
+                    preflight.SafeInitialContextWindowTokens, contextWindowResized, requestCancellation).ConfigureAwait(false));
                 var json = JsonSerializer.Serialize(request);
                 if (physicalBudget is not null && !physicalBudget.TryConsume())
                     return CreateErrorResponse(effectiveModel, "Physical inference request limit exhausted; no retry was submitted.", (int)stopwatch.ElapsedMilliseconds);
@@ -1886,7 +1887,11 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
             };
             // Load at the window its requests will use; otherwise the next
             // request reloads it.
-            if (TryGetContextWindowGrant(model, out var window))
+            var preflight = await RunPreflightAsync(lease.Node, model, ct).ConfigureAwait(false);
+            if (preflight.IsBlocked)
+                return;
+            if (await ResolveRequestWindowAsync(lease.Node, model, preflight.SafeInitialContextWindowTokens,
+                    retryingWindow: false, ct).ConfigureAwait(false) is int window)
             {
                 request["options"] = new Dictionary<string, object> { ["num_ctx"] = window };
             }
@@ -2936,23 +2941,31 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         return true;
     }
 
-    /// <summary>
-    /// Every native chat request forbids truncation, so a prompt longer than
-    /// the runner's window comes back as a sized error rather than being cut
-    /// down to whatever fits. A model whose window this adapter grew keeps it.
-    /// </summary>
-    private void ApplyContextWindow(OllamaChatRequest request, int? safeInitialWindow = null)
+    private async Task<int?> ResolveRequestWindowAsync(OllamaNodeState node, string model,
+        int? safeInitialWindow, bool retryingWindow, CancellationToken ct)
     {
-        request.Truncate = false;
-        if (TryGetContextWindowGrant(request.Model, out var window))
+        // A retry must use the just-granted window (or the safe default after
+        // a memory failure), even if /api/ps still shows the previous runner.
+        if (!retryingWindow && !IsContextWindowGrowthBlocked(model)
+            && !OllamaModelLocalityPolicy.IsCloudBacked(model)
+            && Uri.TryCreate(node.Endpoint.TrimEnd('/') + "/", UriKind.Absolute, out var apiRoot))
         {
-            request.Options["num_ctx"] = window;
+            using var client = CreateHttpClient(endpoint: node.Endpoint);
+            if (await OllamaRuntimeContextWindow.ReadLoadedAsync(client, apiRoot, model, _logger, ct)
+                    .ConfigureAwait(false) is int loadedWindow)
+                return loadedWindow;
         }
-        else if (safeInitialWindow is int cap
-                 && cap > 0
-                 && !request.Options.ContainsKey("num_ctx"))
+
+        return TryGetContextWindowGrant(model, out var window) ? window : safeInitialWindow;
+    }
+
+    private static void ApplyContextWindow(OllamaChatRequest request, int? window)
+    {
+        // Let the runtime reject oversized prompts so we can retry them whole.
+        request.Truncate = false;
+        if (window is > 0)
         {
-            request.Options["num_ctx"] = cap;
+            request.Options["num_ctx"] = window.Value;
         }
     }
 

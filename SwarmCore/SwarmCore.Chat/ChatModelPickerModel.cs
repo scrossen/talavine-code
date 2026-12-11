@@ -52,7 +52,8 @@ public sealed record ChatModelPickerItem(
     decimal? InputCostPerMTok = null,
     decimal? OutputCostPerMTok = null,
     string? Tier = null,
-    string? ProviderKey = null)
+    string? ProviderKey = null,
+    bool CanEnableProvider = false)
 {
     public bool IsSelectable => Availability != ChatModelAvailability.Unavailable;
 }
@@ -64,7 +65,8 @@ public sealed record ChatModelPickerUnavailableProvider(
     string Provider,
     string DisplayName,
     string Reason,
-    DateTime? CooldownUntilUtc);
+    DateTime? CooldownUntilUtc,
+    bool CanEnable = false);
 
 /// <summary>
 /// Grouped section rendered inside the shared chat model picker.
@@ -133,6 +135,12 @@ public static class ChatModelPickerModel
         if (string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(model))
         {
             return false;
+        }
+
+        if (SubscriptionCliCatalog.IsSubscriptionCliProvider(provider)
+            && model.Trim().EndsWith(":default", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
         }
 
         var normalizedCandidate = ModelDefaults.NormalizeModelId(provider, model);

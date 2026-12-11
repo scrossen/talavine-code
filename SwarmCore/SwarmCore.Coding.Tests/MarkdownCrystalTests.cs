@@ -115,7 +115,7 @@ public sealed class MarkdownCrystalTests
         var repoRoot = FindSwarmMarshalRepoRoot();
         var doc = MarkdownCrystalCompiler.CompileFile(repoRoot, "MEMORY.md");
 
-        Assert.Equal("0.2", doc.Crystal);
+        Assert.Equal(MarkdownCrystalKinds.SchemaVersion, doc.Crystal);
         Assert.Equal("memory", doc.Name);
         Assert.Equal(MarkdownCrystalKinds.Knowledge, doc.Kind);
         Assert.False(doc.Writes);
@@ -1270,6 +1270,27 @@ public sealed class MarkdownCrystalTests
                 Assert.NotNull(MarkdownCrystalRunner.ValidateStepInvocation(exe, args));
             }
             Assert.Null(MarkdownCrystalRunner.ValidateStepInvocation("git", ["-C", "subdir", "status", "--short"]));
+
+            // 3b. git -C <dir> <mutating subcommand> sets Writes = true, and validator blocks path escapes & attached interpreter flags.
+            File.WriteAllText(Path.Combine(root, "git-dashc.md"), "# Git -C Commit\n\n```bash\ngit -C . commit -m test\n```\n");
+            var dashCDoc = MarkdownCrystalCompiler.CompileFile(root, "git-dashc.md");
+            Assert.True(dashCDoc.Writes, "Expected 'git -C . commit' to set Writes = true.");
+
+            foreach (var (exe, args) in new (string, string[])[]
+                     {
+                         ("python", ["-Bc", "print(1)"]),
+                         ("python3", ["-cprint(1)"]),
+                         ("node", ["--eval=process.exit(0)"]),
+                         ("node", ["-r", "fs"]),
+                         ("node", ["--require=fs"]),
+                         ("git", ["-C", "../outside", "status"]),
+                         ("git", ["--git-dir=../outside/.git", "status"]),
+                         ("git", ["--work-tree", "../outside", "status"]),
+                     })
+            {
+                Assert.NotNull(MarkdownCrystalRunner.ValidateStepInvocation(exe, args, root));
+            }
+            Assert.Null(MarkdownCrystalRunner.ValidateStepInvocation("git", ["-C", ".", "status", "--short"], root));
 
             // 4. Input validation: leading '/', shell metachars, unsafe DefaultValue, unresolved placeholder, sensitive path input.
             File.WriteAllText(Path.Combine(root, "param.md"), """

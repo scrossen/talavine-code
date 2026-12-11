@@ -10,12 +10,17 @@ using SwarmCore.Missions;
 
 namespace SwarmCore.Coding.Crystals;
 
-/// <summary>Canonical constants for built-in Markdown Crystals (v0.2).</summary>
+/// <summary>Canonical constants for built-in Doc / Knowledge Markdown Crystals (<c>markdown-crystal/0.2</c>).</summary>
 public static class MarkdownCrystalKinds
 {
-    public const string SchemaVersion = "0.2";
+    public const string SchemaVersion = "markdown-crystal/0.2";
+    public const string LegacySchemaVersion = "0.2";
     public const string Knowledge = "knowledge";
     public const string Steps = "steps";
+
+    public static bool IsSupportedSchemaVersion(string? version)
+        => string.Equals(version, SchemaVersion, StringComparison.OrdinalIgnoreCase)
+           || string.Equals(version, LegacySchemaVersion, StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Provenance metadata linking a compiled Crystal back to its exact source Markdown file on disk.</summary>

@@ -37,7 +37,7 @@ export function initialize(root, id) {
     };
     const close = event => {
         if (!root.isConnected || !event.target.closest('[data-model-close]')) return;
-        panel.hidePopover();
+        if (panel && panel.matches(':popover-open')) panel.hidePopover();
         trigger.focus({ preventScroll: true });
     };
     trigger.setAttribute('aria-controls', panel.id);
@@ -58,13 +58,14 @@ export function initialize(root, id) {
 }
 export function dispose(id) { instances.get(id)?.(); instances.delete(id); }
 export function close(root) {
-    if (root?.isConnected) root.querySelector('[popover]')?.hidePopover();
+    const panel = root?.isConnected ? root.querySelector('[popover]') : null;
+    if (panel && panel.matches(':popover-open')) panel.hidePopover();
 }
 export function open(root) {
     if (!root?.isConnected) return;
     const panel = root.querySelector('[popover]');
     const details = panel.querySelector('details');
     if (details) details.open = true;
-    panel.showPopover();
+    if (!panel.matches(':popover-open')) panel.showPopover();
     panel.querySelector('input[type=search], input[type=text], select, input, button:not([data-model-close])')?.focus();
 }

@@ -45,7 +45,24 @@ public partial class LlmRouter
             }
         }
 
-        using var primaryRecoveryLease = TryAcquireCooldownRecoveryLease(selectedModel.Provider, selectedModel.Model);
+        var (primaryAdmitted, primaryRecoveryLease) = TryAcquireCooldownRecoveryLease(selectedModel, options);
+        using var primaryRecoveryLeaseGuard = primaryRecoveryLease;
+        if (!primaryAdmitted)
+        {
+            if (CanAttemptRuntimeFallback(selectedModel, options))
+            {
+                _logger.LogInformation(
+                    "Skipping streaming {Provider}/{Model} for {FunctionType}: cooldown active or half-open recovery trial in flight; trying fallback.",
+                    selectedModel.Provider, selectedModel.Model, functionType);
+                return await HandleStreamingFallbackAsync(
+                    functionType, cleanedPrompt, selectedModel, onChunk, stopwatch, options, "rate_limit",
+                    LlmFailureCategory.RateLimit).ConfigureAwait(false);
+            }
+
+            throw new LlmRouteTemporarilyUnavailableException(
+                $"Route {selectedModel.Provider}/{selectedModel.Model} is in cooldown or another caller holds its half-open recovery trial.");
+        }
+
         try
         {
             _logger.LogInformation("🤖 LlmRouter: Streaming from {Provider}/{Model} for {FunctionType}",
@@ -309,6 +326,10 @@ public partial class LlmRouter
             throw;
         }
         catch (FallbackDisabledException)
+        {
+            throw;
+        }
+        catch (LlmRouteTemporarilyUnavailableException)
         {
             throw;
         }
@@ -576,13 +597,20 @@ public partial class LlmRouter
         }
 
         var streamFallbackSelection = attemptedFallback;
+        var (fallbackAdmitted, fallbackRecoveryLease) = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
+        using var fallbackRecoveryLeaseGuard = fallbackRecoveryLease;
+        if (!fallbackAdmitted)
+        {
+            throw new FallbackExecutionException(
+                $"Streaming fallback route {fallbackProvider}/{fallbackModel} is in cooldown or another caller holds its half-open recovery trial.");
+        }
+
         var executionSettings = BuildExecutionSettings(options, streamFallbackSelection);
         using var fallbackSlot = await AcquireLocalSlotAsync(
             fallbackProvider,
             fallbackModel,
             selectedModel.Context,
             executionSettings);
-        using var fallbackRecoveryLease = TryAcquireCooldownRecoveryLease(fallbackProvider, fallbackModel);
         LlmResponse? response;
         var fallbackUsesStreaming = provider.SupportsStreaming;
         var fallbackChunkDelivered = false;
@@ -752,6 +780,10 @@ public partial class LlmRouter
             throw;
         }
         catch (FallbackDisabledException)
+        {
+            throw;
+        }
+        catch (LlmRouteTemporarilyUnavailableException)
         {
             throw;
         }

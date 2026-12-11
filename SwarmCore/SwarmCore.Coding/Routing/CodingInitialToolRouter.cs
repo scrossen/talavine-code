@@ -20,12 +20,13 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
         HarnessDeclineTool.ToolId, CodingSkillTools.ReadToolId,
     };
 
-    private static readonly HashSet<string> ActionIds = new(CodingActionTools.AllToolIds, StringComparer.Ordinal);
+    private static readonly HashSet<string> CrystalIds = new(CodingActionTools.AllToolIds, StringComparer.Ordinal);
 
-    private static bool MentionsActions(string? text)
+    private static bool MentionsCrystals(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        return text.Contains("action", StringComparison.OrdinalIgnoreCase)
+        return text.Contains("crystal", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("crystallize", StringComparison.OrdinalIgnoreCase)
             || text.Contains("pin ", StringComparison.OrdinalIgnoreCase)
             || text.Contains("unpin", StringComparison.OrdinalIgnoreCase)
             || text.Contains("sidebar", StringComparison.OrdinalIgnoreCase)
@@ -44,11 +45,11 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
             && t.EngineRoles.HasFlag(ToolEngineRoles.ToolDiscovery)))
             return AgentToolRoutingResult.Unchanged(candidates, "all profile tools initially available");
 
-        var includeActions = MentionsActions(request.UserMessage);
+        var includeCrystals = MentionsCrystals(request.UserMessage);
         var mentionsMarkdown = request.UserMessage?.Contains(".md", StringComparison.OrdinalIgnoreCase) == true
             || request.UserMessage?.Contains(".markdown", StringComparison.OrdinalIgnoreCase) == true;
         var selected = candidates
-            .Where(t => InitialIds.Contains(t.ToolId) || (includeActions && ActionIds.Contains(t.ToolId))
+            .Where(t => InitialIds.Contains(t.ToolId) || (includeCrystals && CrystalIds.Contains(t.ToolId))
                 || (mentionsMarkdown && t.ToolId == MarkdownCrystalTools.QueryMdToolId))
             .OrderBy(t => t.ToolId, StringComparer.Ordinal)
             .ToArray();
@@ -57,7 +58,7 @@ internal sealed class CodingInitialToolRouter : IAgentToolRouter
             Tools = selected,
             Metadata = new ToolRoutingMetadata
             {
-                Applied = true, Reason = includeActions ? "coding + actions tools selected" : "additional coding tools available through catalog search",
+                Applied = true, Reason = includeCrystals ? "coding + crystals tools selected" : "additional coding tools available through catalog search",
                 SelectedCount = selected.Length, CandidateCount = candidates.Count,
                 SelectedToolIds = selected.Select(t => t.ToolId).ToArray(),
                 AllowToolResultFinalAnswer = false,

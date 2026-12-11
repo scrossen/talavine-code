@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using SwarmCore.Abstractions.Ontology;
 
 namespace SwarmCore.Agent.Catalog;
 
@@ -159,6 +160,12 @@ public sealed record ToolDescriptor
     public bool SupportsProcedureEvidencePreparation { get; init; }
 
     /// <summary>
+    /// Optional ontology action binding declaring the target object type, allowed states,
+    /// identifier/version parameters, and mutated fields for state-aware filtering and rule enforcement.
+    /// </summary>
+    public ObjectActionBinding? ActionBinding { get; init; }
+
+    /// <summary>
     /// The side effect that should gate a specific invocation, honoring
     /// <see cref="ResolveSideEffect"/> when present.
     /// </summary>
@@ -182,7 +189,8 @@ public sealed record ToolDescriptor
         ToolDataAccessClass dataAccess = ToolDataAccessClass.None,
         bool enforcesMissionResourceBoundary = false,
         bool remoteProfileAvailable = false,
-        Func<TIn, bool>? transmitsComposedData = null)
+        Func<TIn, bool>? transmitsComposedData = null,
+        ObjectActionBinding? actionBinding = null)
     {
         return new ToolDescriptor
         {
@@ -197,6 +205,7 @@ public sealed record ToolDescriptor
             DataAccess = dataAccess,
             EnforcesMissionResourceBoundary = enforcesMissionResourceBoundary,
             RemoteProfileAvailable = remoteProfileAvailable,
+            ActionBinding = actionBinding,
             InputSchema = ToolSchemaGenerator.Generate(typeof(TIn)),
             Invoke = async (input, ct) =>
             {

@@ -119,4 +119,27 @@ public interface ICrmReadConnector
     Task<CrmReadResult<CrmBusinessCycleSummary>> GetBusinessCycleAsync(
         CrmConnection connection, CancellationToken ct = default)
         => Task.FromResult(CrmReadResult<CrmBusinessCycleSummary>.Fail("Business cycle counts are not supported by this connector."));
+
+    /// <summary>
+    /// Lists the CRM tenant's ontology object types (<c>GET api/crm/ontology/types</c>),
+    /// including built-in schemas and installed SDK extension schemas visible to the caller.
+    /// </summary>
+    Task<CrmReadResult<CrmOntologyTypesResponse>> GetOntologyTypesAsync(
+        CrmConnection connection, string? scope = null, CancellationToken ct = default)
+        => Task.FromResult(CrmReadResult<CrmOntologyTypesResponse>.Fail("Ontology types are not supported by this connector."));
+
+    /// <summary>
+    /// Hydrates one exact CRM object view (<c>GET api/crm/ontology/object</c>) under the caller's visibility.
+    /// </summary>
+    Task<CrmReadResult<CrmOntologyObjectResponse>> GetOntologyObjectAsync(
+        CrmConnection connection, string typeId, string recordId, CancellationToken ct = default)
+        => Task.FromResult(CrmReadResult<CrmOntologyObjectResponse>.Fail("Ontology object lookup is not supported by this connector."));
+
+    /// <summary>
+    /// Resolves one exact CRM client by normalized email or E.164 phone (<c>POST api/crm/ontology/resolve-client</c>)
+    /// using <c>ClientIdentity</c> exact joins. Never fuzzy-merges ambiguous contacts.
+    /// </summary>
+    Task<CrmReadResult<CrmClientResolveResponse>> ResolveClientObjectsAsync(
+        CrmConnection connection, CrmClientResolveRequest request, CancellationToken ct = default)
+        => Task.FromResult(CrmReadResult<CrmClientResolveResponse>.Fail("Client ontology resolution is not supported by this connector."));
 }

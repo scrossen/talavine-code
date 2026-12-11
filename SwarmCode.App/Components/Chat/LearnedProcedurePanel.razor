@@ -226,9 +226,9 @@
                                             class="sess-btn"
                                             data-crystal-pin-action="@c.Slug"
                                             disabled="@Busy"
-                                            title="Pin this verified Crystal as a 0-token Action in the sidebar and slash menu"
+                                            title="Pin this verified Crystal to the sidebar and slash menu"
                                             @onclick="() => OnPinCrystalAsAction.InvokeAsync(c)">
-                                        Pin as Action
+                                        Pin to Crystals
                                     </button>
                                 }
                                 @if (c.ActiveRevisionId is not null && OnExportCrystal.HasDelegate)

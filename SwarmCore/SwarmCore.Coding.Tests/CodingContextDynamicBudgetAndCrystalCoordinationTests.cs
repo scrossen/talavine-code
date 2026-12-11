@@ -52,12 +52,14 @@ public sealed class CodingContextDynamicBudgetAndCrystalCoordinationTests
         var docsDir = Path.Combine(repo.Path, "docs");
         Directory.CreateDirectory(docsDir);
 
-        for (var i = 1; i <= 8; i++)
+        // Numeric-only differences intentionally collapse as boilerplate. Use independent specs.
+        string[] stages = ["decode", "balance", "reconcile", "replay", "snapshot", "validate", "compact", "publish"];
+        foreach (var stage in stages)
         {
-            var body = $"# ZephyrPipeline Spec {i}\n\n"
-                + $"- ZephyrPipeline stage {i} validates ledger checksums, retry backoff, and quarantine handling. "
-                + string.Join(' ', Enumerable.Range(1, 60).Select(k => $"ZephyrPipeline rule {i}.{k} enforces deterministic checkpoint state."));
-            await File.WriteAllTextAsync(Path.Combine(docsDir, $"zephyr-{i}.md"), body);
+            var body = $"# ZephyrPipeline {stage} spec\n\n"
+                + $"- ZephyrPipeline stage {stage} validates ledger checksums, retry backoff, and quarantine handling. "
+                + string.Join(' ', Enumerable.Range(1, 60).Select(k => $"ZephyrPipeline rule {stage}.{k} enforces deterministic checkpoint state."));
+            await File.WriteAllTextAsync(Path.Combine(docsDir, $"zephyr-{stage}.md"), body);
         }
 
         var codingOpts = Options.Create(new CodingOptions { RepositoryRoot = repo.Path });
@@ -89,6 +91,11 @@ public sealed class CodingContextDynamicBudgetAndCrystalCoordinationTests
         var rendered = KnowledgeContextPackFormatter.ToPromptBlock(pack, "coding-context-pack");
         Assert.True(rendered.Length <= pack.Policy.MaxWireTokens * 4);
         Assert.Contains("crystals.query_md", rendered, StringComparison.Ordinal);
+        foreach (var omitted in pack.OverflowManifest)
+        {
+            Assert.DoesNotContain(pack.Items, item => item.Id == omitted.Id);
+            Assert.Contains(omitted.Path!, rendered, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

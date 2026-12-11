@@ -4,6 +4,9 @@
     <!-- Application and shared projects target the .NET 11 GA SDK/runtime. -->
     <TalavineTargetNetVersion>11.0</TalavineTargetNetVersion>
 
+    <!-- Stage the selected Windows app while its references keep their own output directories. -->
+    <BaseOutputPath Condition="'$(TalavineWindowsDebugOutputRoot)' != '' and '$(MSBuildProjectFullPath)' == '$(TalavineWindowsDebugProject)'">$(TalavineWindowsDebugOutputRoot)</BaseOutputPath>
+
     <!--
       Mac Catalyst target selection. The development and stable names are kept
       so release tooling can still select either explicitly; both currently

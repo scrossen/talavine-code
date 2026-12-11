@@ -141,4 +141,48 @@ public sealed class ImprovementRepairProcessorTests
         Assert.Equal(ImprovementStage.Validated, (await processor.RunOneAsync("worker", default, 1))!.Stage);
         Assert.Equal(1, executor.Calls);
     }
+
+    [Fact]
+    public async Task DuplicateFingerprintIsSkippedWhileValidatedOrActivelyClaimed()
+    {
+        var fingerprint = new string('f', 64);
+        var ticket1 = new ImprovementTicket(1, "TKT-1",
+            new("Crash 1", fingerprint, "Pass", "Fail", "Steps", "Test", "Talavine", "1.0.1"),
+            ImprovementStage.Validated);
+        var ticket2 = new ImprovementTicket(2, "TKT-2",
+            new("Crash 2", fingerprint, "Pass", "Fail", "Steps", "Test", "Talavine", "1.0.1"),
+            ImprovementStage.Reported);
+
+        var queue = new MultiTicketQueue([ticket1, ticket2]);
+        var executor = new Executor(new(true, true, true, new string('b', 40), "proof"));
+        var processor = new ImprovementRepairProcessor(queue, executor);
+
+        Assert.Null(await processor.RunOneAsync("worker", default));
+        Assert.Equal(0, executor.Calls);
+    }
+
+    [Fact]
+    public async Task ValidatedProofForwardsBranchAndPullRequestUrl()
+    {
+        var queue = new Queue(ImprovementStage.Fixing);
+        var commit = new string('c', 40);
+        var executor = new Executor(new(true, true, true, commit, "proof",
+            "codex/improvement-1-fix", "https://github.com/example/talavine/pull/99"));
+
+        var result = await new ImprovementRepairProcessor(queue, executor).RunOneAsync("worker", default);
+        Assert.NotNull(result);
+        Assert.Equal(ImprovementStage.Validated, result!.Stage);
+        Assert.Equal("codex/improvement-1-fix", result.BranchName);
+        Assert.Equal("https://github.com/example/talavine/pull/99", result.PullRequestUrl);
+    }
+
+    private sealed class MultiTicketQueue(IReadOnlyList<ImprovementTicket> initial) : IImprovementRepairQueue
+    {
+        private readonly List<ImprovementTicket> _tickets = [.. initial];
+        public Task<IReadOnlyList<ImprovementTicket>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<ImprovementTicket>>(_tickets);
+        public Task<ImprovementTicket> ClaimAsync(ImprovementTicket ticket, string owner, CancellationToken ct)
+            => Task.FromResult(ticket with { Revision = ticket.Revision + 1, ClaimOwner = owner, ClaimExpiresAt = DateTimeOffset.UtcNow.AddMinutes(120) });
+        public Task<ImprovementTicket> AdvanceAsync(ImprovementTicket ticket, ImprovementAdvance change, CancellationToken ct)
+            => Task.FromResult(ImprovementTicketPolicy.Advance(ticket, change));
+    }
 }

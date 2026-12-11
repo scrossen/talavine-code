@@ -51,6 +51,15 @@ public interface IToolUseContextWindowSource
     /// it. Fails soft: an unreachable runtime or unrecognized report is null.
     /// </summary>
     Task<int?> GetContextWindowTokensAsync(string model, CancellationToken ct = default);
+
+    /// <summary>
+    /// Optional hard input-only wire byte ceiling for this request on the
+    /// runtime (e.g. a CLI stdin pipe limit where output and reasoning tokens
+    /// do not consume input bytes). Null when bounded by a combined context
+    /// window instead.
+    /// </summary>
+    Task<int?> GetMaxInputBytesAsync(string model, CancellationToken ct = default)
+        => Task.FromResult<int?>(null);
 }
 
 /// <summary>

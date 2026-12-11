@@ -55,20 +55,48 @@ public static class EvidenceTraversal
             && passage.Start >= 0 && passage.End >= passage.Start && passage.End <= original.Length
             && original[passage.Start..passage.End] == passage.Text;
 
-    /// <summary>Reduce a response page to the host's measured wire capacity.
+    /// <summary>Reduce a response page to the host's measured wire capacity using binary search.
     /// The caller must derive its continuation from the returned item count.</summary>
     public static T FitPage<T>(int requestedCount, Func<int, T> create, Func<T, int> measure, int capacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(requestedCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        var count = requestedCount;
-        while (true)
+        ArgumentNullException.ThrowIfNull(create);
+        ArgumentNullException.ThrowIfNull(measure);
+
+        if (requestedCount == 0)
         {
-            var page = create(count);
-            if (measure(page) <= capacity) return page;
-            if (count <= 1) throw new InvalidOperationException("One inventory item exceeds the response capacity; no items were omitted. Inspect that item's metadata locally.");
-            count /= 2;
+            var empty = create(0);
+            if (measure(empty) <= capacity) return empty;
+            throw new InvalidOperationException("One inventory item exceeds the response capacity; no items were omitted. Inspect that item's metadata locally.");
         }
+
+        var full = create(requestedCount);
+        if (measure(full) <= capacity) return full;
+        if (requestedCount == 1)
+            throw new InvalidOperationException("One inventory item exceeds the response capacity; no items were omitted. Inspect that item's metadata locally.");
+
+        var best = create(1);
+        if (measure(best) > capacity)
+            throw new InvalidOperationException("One inventory item exceeds the response capacity; no items were omitted. Inspect that item's metadata locally.");
+
+        var low = 1;
+        var high = requestedCount - 1;
+        while (low < high)
+        {
+            var mid = low + (high - low + 1) / 2;
+            var candidate = create(mid);
+            if (measure(candidate) <= capacity)
+            {
+                best = candidate;
+                low = mid;
+            }
+            else
+            {
+                high = mid - 1;
+            }
+        }
+        return best;
     }
 
     /// <summary>Fit one transport response without changing total source coverage.

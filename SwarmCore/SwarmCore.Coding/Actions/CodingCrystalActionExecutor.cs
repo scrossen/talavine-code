@@ -1,10 +1,7 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using SwarmCore.Abstractions.Processes;
 using SwarmCore.Abstractions.Security;
 using SwarmCore.Agent.Procedures;
 using SwarmCore.Coding.Permissions;
@@ -25,7 +22,7 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
 
     private readonly Func<IAgentProcedureStore?> _procedureStoreProvider;
     private readonly InMemoryCrystalProcedureStore _fallbackStore = new();
-    private readonly CodingProcedureStepExecutor _shellExecutor;
+    private readonly CodingProcedureStepExecutor? _shellExecutor;
     private readonly Func<string, CancellationToken, Task<CodingPermissionPolicy>>? _permissionPolicyResolver;
     private readonly Func<IReadOnlyList<string>> _protectedPathsProvider;
     private readonly Func<string, IReadOnlyList<CrystalToolDescriptor>>? _toolsProvider;
@@ -57,7 +54,7 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
         Func<string, Func<CrystalToolInvocationRequest, CancellationToken, Task<CrystalToolExecutionResult>>>? dispatcherFactory = null)
     {
         _procedureStoreProvider = procedureStoreProvider ?? (() => null);
-        _shellExecutor = shellExecutor ?? ExecuteShellStepAsync;
+        _shellExecutor = shellExecutor;
         _permissionPolicyResolver = permissionPolicyResolver;
         _protectedPathsProvider = protectedPathsProvider ?? (() => []);
         _toolsProvider = toolsProvider;
@@ -118,13 +115,17 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
             ? _toolsProvider(normalizedWorkRoot)
             : CodingCrystalHost.CreateBuiltInToolDescriptors();
 
-        var innerDispatcher = _dispatcherFactory is not null
-            ? _dispatcherFactory(normalizedWorkRoot)
-            : CodingCrystalHost.CreateLocalDispatcher(normalizedWorkRoot, _shellExecutor, protectedPaths);
-
         var stepNumber = 0;
         var totalSteps = doc.Steps.Count;
         var streamedAnyOutput = false;
+        var monitorLocalShell = _dispatcherFactory is null && _shellExecutor is null;
+        var innerDispatcher = _dispatcherFactory is not null
+            ? _dispatcherFactory(normalizedWorkRoot)
+            : CodingCrystalHost.CreateLocalDispatcher(normalizedWorkRoot, _shellExecutor, protectedPaths,
+                monitorLocalShell ? StreamProcessOutput : null);
+
+        void StreamProcessOutput(string text)
+            => onOutput(CredentialPatterns.Scrub(text, CrystalResultNormalizer.RedactedMarker));
 
         async Task<CrystalToolExecutionResult> StreamingDispatcherAsync(CrystalToolInvocationRequest inv, CancellationToken stepCt)
         {
@@ -132,6 +133,8 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
             onStep($"Step {idx}/{totalSteps}: {inv.StepId} ({inv.ToolId})");
 
             var res = await innerDispatcher(inv, stepCt).ConfigureAwait(false);
+            if (monitorLocalShell && CrystalStructuralDiffer.IsShellTool(inv.ToolId))
+                return res;
             var snippet = CrystalResultNormalizer.ScrubTailSnippet(res.RawText, maxChars: 2000);
             if (!string.IsNullOrWhiteSpace(snippet))
             {
@@ -157,7 +160,8 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
             permissionPolicy: permissionPolicy,
             userInitiatedConfirmation: request.IsUserInitiated,
             protectedPaths: protectedPaths,
-            getGitBranchAsync: branchCt => ProbeGitBranchAsync(normalizedWorkRoot, branchCt));
+            getGitBranchAsync: branchCt => ProbeGitBranchAsync(normalizedWorkRoot, branchCt),
+            monitorLocalShell: monitorLocalShell);
 
         if (request.DryRun)
         {
@@ -177,6 +181,29 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
 
         if (run.Succeeded)
         {
+            CrystalSynthesisGuidance? synthesisGuidance = null;
+            if (doc.Mode == CrystalMode.EvidencePreparation)
+            {
+                if (!CodingActionCrystalBridge.TryExtractSynthesisGuidance(
+                        doc,
+                        action.SourcePath,
+                        normalizedWorkRoot,
+                        protectedPaths,
+                        out synthesisGuidance,
+                        out _,
+                        out var synthError))
+                {
+                    var code = synthError is not null && synthError.Contains("secret", StringComparison.OrdinalIgnoreCase)
+                        ? "secret_detected"
+                        : "invalid_synthesis_skill";
+                    return new CodingActionCrystalRunResult(
+                        Succeeded: false,
+                        Error: CrystalResultNormalizer.ScrubMessage(synthError) ?? "Crystal synthesis guidance failed validation.",
+                        FailureCode: code,
+                        CrystalMode: doc.Mode);
+                }
+            }
+
             if (run.Evidence is { Evidence.Count: > 0 } evidence && !streamedAnyOutput)
             {
                 foreach (var item in evidence.Evidence)
@@ -192,7 +219,10 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
 
             return new CodingActionCrystalRunResult(
                 Succeeded: true,
-                Summary: summary);
+                Summary: summary,
+                CrystalMode: doc.Mode,
+                Evidence: run.Evidence,
+                SynthesisGuidance: synthesisGuidance);
         }
 
         if (!streamedAnyOutput && run.Outcomes is { Count: > 0 })
@@ -246,7 +276,8 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
 
         return new CodingActionCrystalRunResult(
             Succeeded: true,
-            Summary: preFlight.Completion?.Summary ?? $"Dry run Pre-Flight passed for {doc.Name} ({doc.Steps.Count} step(s), 0 dispatches).");
+            Summary: preFlight.Completion?.Summary ?? $"Dry run Pre-Flight passed for {doc.Name} ({doc.Steps.Count} step(s), 0 dispatches).",
+            CrystalMode: doc.Mode);
     }
 
     private static bool HasMatchingActiveRevision(AgentProcedureHistory? history, CrystalDocument doc)
@@ -320,95 +351,6 @@ public sealed class CodingCrystalActionExecutor : ICodingActionCrystalExecutor
     {
         var (exit, stdout, _) = await GitProcess.RunAsync(workingRoot, ["rev-parse", "--abbrev-ref", "HEAD"], TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
         return exit == 0 && !string.IsNullOrWhiteSpace(stdout) ? stdout.Trim() : null;
-    }
-
-    /// <summary>
-    /// Self-contained fallback shell step executor inside <c>SwarmCore.Coding</c> when a host
-    /// does not supply a custom <see cref="CodingProcedureStepExecutor"/>.
-    /// </summary>
-    private static async Task<CodingProcedureStepOutcome> ExecuteShellStepAsync(
-        CodingProcedureStepSpec step,
-        string workingDirectory,
-        CancellationToken ct)
-    {
-        var sw = Stopwatch.StartNew();
-        var (exe, args) = CodingActionShell.ResolvePlatformShell(step.Command);
-        var psi = new ProcessStartInfo
-        {
-            FileName = exe,
-            WorkingDirectory = workingDirectory,
-            RedirectStandardInput = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
-        psi.Environment["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1";
-
-        IChildProcess proc;
-        try
-        {
-            proc = ChildProcessLauncher.Start(psi) ?? throw new InvalidOperationException($"Could not start '{exe}'.");
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or FileNotFoundException)
-        {
-            sw.Stop();
-            return new CodingProcedureStepOutcome(step.Command, step.WorkingDirectory, -1, false, ex.Message, sw.Elapsed, false, ex.Message);
-        }
-
-        using (proc)
-        {
-            try { proc.StandardInput.Close(); } catch { }
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(step.TimeoutSeconds, 5, 600)));
-
-            var outTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
-            var errTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
-
-            try
-            {
-                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-                var stdout = await outTask.ConfigureAwait(false);
-                var stderr = await errTask.ConfigureAwait(false);
-                sw.Stop();
-
-                var combined = CodingCrystalResultAdapter.CombineStdoutStderr(stdout, stderr);
-                var scrubbed = CrystalResultNormalizer.ScrubOutputTail(combined);
-                var passed = proc.ExitCode == step.ExpectedExitCode;
-                return new CodingProcedureStepOutcome(
-                    step.Command,
-                    step.WorkingDirectory,
-                    proc.ExitCode,
-                    TimedOut: false,
-                    OutputSnippet: scrubbed,
-                    Elapsed: sw.Elapsed,
-                    Passed: passed,
-                    FailureMessage: passed ? null : $"Exited with code {proc.ExitCode}.");
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                sw.Stop();
-                return new CodingProcedureStepOutcome(
-                    step.Command,
-                    step.WorkingDirectory,
-                    -2,
-                    TimedOut: true,
-                    OutputSnippet: $"Timed out after {step.TimeoutSeconds}s.",
-                    Elapsed: sw.Elapsed,
-                    Passed: false,
-                    FailureMessage: $"Timed out after {step.TimeoutSeconds}s.");
-            }
-            catch (OperationCanceledException)
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                throw;
-            }
-        }
     }
 
     private sealed class InMemoryCrystalProcedureStore : IAgentProcedureStore

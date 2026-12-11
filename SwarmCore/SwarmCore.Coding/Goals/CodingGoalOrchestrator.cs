@@ -33,6 +33,7 @@ public sealed class CodingGoalOrchestrator
     private readonly ICodingGoalBlockerObserver? _blockers;
     private readonly ICodingGoalHostLifetime? _hostLifetime;
     private readonly ICodingGoalRuntimeHandoff? _runtimeHandoff;
+    private readonly SwarmCore.Coding.Outcomes.ITraceOutcomeRecorder? _outcomeRecorder;
 
     public CodingGoalOrchestrator(ICodingTurnOrchestrator inner, ICodingGoalStore store,
         IContinualObjectiveAcceptanceService acceptance, CodingGoalRuntimeState? runtime = null,
@@ -40,7 +41,8 @@ public sealed class CodingGoalOrchestrator
         ICapabilityCatalog? tools = null, ICodingGoalReceiptVerifier? receiptVerifier = null,
         SwarmCore.Agent.Communication.IGoalMailbox? mailbox = null,
         IEnumerable<ICodingGoalOutcomeInspector>? outcomeInspectors = null, ICodingGoalBlockerObserver? blockers = null,
-        ICodingGoalHostLifetime? hostLifetime = null, ICodingGoalRuntimeHandoff? runtimeHandoff = null)
+        ICodingGoalHostLifetime? hostLifetime = null, ICodingGoalRuntimeHandoff? runtimeHandoff = null,
+        SwarmCore.Coding.Outcomes.ITraceOutcomeRecorder? outcomeRecorder = null)
     {
         _inner = inner; _store = store; _acceptance = acceptance;
         _runtime = runtime ?? new(); _time = time ?? TimeProvider.System;
@@ -53,6 +55,7 @@ public sealed class CodingGoalOrchestrator
         _blockers = blockers;
         _hostLifetime = hostLifetime;
         _runtimeHandoff = runtimeHandoff;
+        _outcomeRecorder = outcomeRecorder;
     }
 
     public async Task<ContinualObjectiveSnapshot> StartAsync(CodingTurnRequest request, CancellationToken ct = default)
@@ -166,7 +169,7 @@ public sealed class CodingGoalOrchestrator
         var owner = "coding-goal:" + Guid.NewGuid().ToString("N");
         var machine = new ContinualObjectiveStateMachine(_time, _options);
         var executor = new Executor(_inner, request, events, _time, _store, _policy, _nativeReceipts, _receiptVerifier, _goalMailbox, _outcomeInspectors, !_acceptance.RequiresRetainedVerificationCandidate);
-        var processor = new ContinualObjectiveProcessor(_store, machine, new Acceptance(_acceptance, executor),
+        var processor = new ContinualObjectiveProcessor(_store, machine, new Acceptance(_acceptance, executor, _outcomeRecorder, request.Workspace?.RepositoryRoot),
             new Registry(executor), new Activity(), _sanitizer, new ContinualObjectiveContinuationPromptBuilder(),
             new ContinualObjectiveExecutionControl(), _time, _options);
         string? lastVisibleState = null;
@@ -244,7 +247,11 @@ public sealed class CodingGoalOrchestrator
     private sealed class Activity : IContinualObjectiveActivitySink
     { public Task PublishAsync(ContinualObjectiveActivity activity, CancellationToken ct = default) => Task.CompletedTask; }
 
-    private sealed class Acceptance(IContinualObjectiveAcceptanceService inner, Executor executor) : IContinualObjectiveAcceptanceService
+    private sealed class Acceptance(
+        IContinualObjectiveAcceptanceService inner,
+        Executor executor,
+        SwarmCore.Coding.Outcomes.ITraceOutcomeRecorder? outcomeRecorder = null,
+        string? workspaceRoot = null) : IContinualObjectiveAcceptanceService
     {
         public bool RequiresRetainedVerificationCandidate => inner.RequiresRetainedVerificationCandidate;
         public bool RequiresExecutionCheckpoint => true;
@@ -253,14 +260,50 @@ public sealed class CodingGoalOrchestrator
             if (await executor.CheckCompletionAsync(request.Objective, ct).ConfigureAwait(false) is { } prerequisite) return prerequisite;
             if (executor.NeedsInput is { } reason) return new(ContinualAcceptanceOutcome.NeedsUserHelp, reason);
             if (executor.AcceptanceResult is { Status: CodingAcceptanceStatus.Failed } failed)
-                return new(executor.HostCompletion.IsBound ? ContinualAcceptanceOutcome.NeedsUserHelp : ContinualAcceptanceOutcome.Retry,
-                    failed.Summary + "\n" + string.Join("\n", failed.Checks.Where(check => !check.Passed).Select(check => check.Evidence)));
+            {
+                var failDetail = failed.Summary + "\n" + string.Join("\n", failed.Checks.Where(check => !check.Passed).Select(check => check.Evidence));
+                await RecordGoalOutcomeAsync(request, SwarmCore.Coding.Outcomes.TraceOutcomeKind.GoalFailed, failDetail, ct).ConfigureAwait(false);
+                return new(executor.HostCompletion.IsBound ? ContinualAcceptanceOutcome.NeedsUserHelp : ContinualAcceptanceOutcome.Retry, failDetail);
+            }
             if (await executor.HostCompletion.AcceptAsync(request, ct).ConfigureAwait(false) is { } hosted)
                 return hosted.Outcome == ContinualAcceptanceOutcome.Delivered
                     ? await executor.CheckCompletionAsync(request.Objective, ct).ConfigureAwait(false) ?? hosted : hosted;
             var verdict = await CodingGoalAcceptancePolicy.EvaluateAsync(inner, request, ct).ConfigureAwait(false);
-            return verdict.Outcome == ContinualAcceptanceOutcome.Delivered
-                ? await executor.CheckCompletionAsync(request.Objective, ct).ConfigureAwait(false) ?? verdict : verdict;
+            if (verdict.Outcome == ContinualAcceptanceOutcome.Delivered)
+                return await executor.CheckCompletionAsync(request.Objective, ct).ConfigureAwait(false) ?? verdict;
+            if (verdict.Outcome == ContinualAcceptanceOutcome.Retry && request.Objective is not null)
+            {
+                var loop = GoalVerificationLoopPolicy.Assess(request.Objective);
+                if (loop.ShouldParkForAttention)
+                {
+                    var detail = string.IsNullOrWhiteSpace(verdict.Reason)
+                        ? loop.AttentionReason!
+                        : loop.AttentionReason + "\n" + verdict.Reason;
+                    await RecordGoalOutcomeAsync(request, SwarmCore.Coding.Outcomes.TraceOutcomeKind.GoalVerificationLoop, detail, ct).ConfigureAwait(false);
+                    return new(ContinualAcceptanceOutcome.NeedsUserHelp, detail);
+                }
+                if (request.Objective.AttemptCount >= 3)
+                    await RecordGoalOutcomeAsync(request, SwarmCore.Coding.Outcomes.TraceOutcomeKind.GoalRetry, verdict.Reason ?? "Acceptance requested retry.", ct).ConfigureAwait(false);
+            }
+            return verdict;
+        }
+
+        private async Task RecordGoalOutcomeAsync(
+            ContinualAcceptanceRequest request,
+            SwarmCore.Coding.Outcomes.TraceOutcomeKind kind,
+            string reason,
+            CancellationToken ct)
+        {
+            if (outcomeRecorder is null || request.Objective is not { } objective) return;
+            var repoRoot = CodingGoalPayload.Read(objective).RepositoryRoot ?? workspaceRoot;
+            if (string.IsNullOrWhiteSpace(repoRoot)) return;
+            var steps = request.Receipts
+                .Where(r => r.Attempt == objective.AttemptCount && r.State == ContinualToolReceiptState.Completed)
+                .TakeLast(16)
+                .Select(r => new SwarmCore.Coding.Outcomes.TraceToolStep(r.ToolName, r.IsError, r.IsError ? r.Result : null))
+                .ToArray();
+            await outcomeRecorder.RecordAsync(new SwarmCore.Coding.Outcomes.TraceOutcomeInput(
+                repoRoot, objective.ConversationId, kind, objective.ObjectiveSummary, reason, steps), ct).ConfigureAwait(false);
         }
     }
 
@@ -460,7 +503,8 @@ public sealed class CodingGoalOrchestrator
                     + "\n\nExact operations requiring host inspection (do not replay):\n"
                     + string.Join("\n", unresolved.Select(receipt => $"Attempt {receipt.Attempt}; call {receipt.ToolCallId}; {receipt.ToolName}; input={receipt.InputJson}; state={receipt.State}; dispatched={receipt.WasDispatched}; error={receipt.IsError}; completed={receipt.CompletedAtUtc:O}; retained result={receipt.Result}")))
                     : objective.AttemptCount <= 1 ? Frame(original.UserMessage)
-                    : Frame(execution.ContinuationPrompt + FullObjective(objective) + HostResolutionContext(objective)),
+                    : Frame(execution.ContinuationPrompt + FullObjective(objective) + HostResolutionContext(objective)
+                        + (GoalVerificationLoopPolicy.Assess(objective).ContinuationGuidance ?? "")),
                 AuthenticatedOriginalUserMessage = objective.ObjectiveText,
                 IsContinuation = original.IsContinuation || objective.AttemptCount > 1,
                 // Acceptance inspects the whole goal's retained effects. Later verification turns
@@ -519,6 +563,7 @@ public sealed class CodingGoalOrchestrator
                         var completed = saved with { Sequence = ++sequence, State = ContinualToolReceiptState.Completed,
                             Result = finished.Result, IsError = finished.IsError, CompletedAtUtc = time.GetUtcNow(),
                             ElapsedMs = (long)finished.Elapsed.TotalMilliseconds, WasDispatched = finished.WasDispatched,
+                            WorkspaceChangeObserved = finished.WorkspaceChangeObserved,
                             LocalProcessCompleted = finished.LocalProcessCompleted,
                             SideEffect = finished.SideEffect is null ? saved.SideEffect : Effect(finished.SideEffect) };
                         observations.Add(completed);

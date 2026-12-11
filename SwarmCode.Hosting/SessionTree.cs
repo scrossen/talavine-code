@@ -61,7 +61,10 @@ public static class SessionTree
             return below;
         }
 
-        foreach (var top in tops.OrderByDescending(t => Latest(t, 0))) Walk(top, 0, visible: true);
+        foreach (var top in tops
+            .OrderByDescending(t => t.IsPinned)
+            .ThenByDescending(t => t.IsPinned ? (t.PinnedUtc ?? Latest(t, 0)) : DateTime.MinValue)
+            .ThenByDescending(t => Latest(t, 0))) Walk(top, 0, visible: true);
         // A damaged index with a parent cycle has no top for those sessions; list them rather than lose them.
         foreach (var rest in sessions.Where(s => !seen.Contains(s.Id)).OrderByDescending(s => s.LastActivityUtc)) Walk(rest, 0, visible: true);
         return rows;

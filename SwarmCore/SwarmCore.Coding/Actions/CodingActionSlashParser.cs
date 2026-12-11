@@ -3,7 +3,7 @@ using SwarmCore.Coding.Extensions;
 namespace SwarmCore.Coding.Actions;
 
 /// <summary>
-/// Parses <c>/action-id [key=value ...]</c> or positional arguments for zero-token slash invocation
+/// Parses <c>/crystal-id [key=value ...]</c> or positional arguments for zero-token slash invocation
 /// shared by Desktop and CLI hosts.
 /// </summary>
 public static class CodingActionSlashParser

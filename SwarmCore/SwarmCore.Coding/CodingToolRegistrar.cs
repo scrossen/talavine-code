@@ -65,6 +65,14 @@ public sealed class CodingToolRegistrar(IServiceProvider services) : IHostedServ
             foreach (var tool in Projects.CheckoutPreparationTools.Create(preparation, services.GetRequiredService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>(),
                 services.GetRequiredService<Permissions.ActiveCodingPermissions>(), services.GetRequiredService<ActiveCodingWorkspaces>()))
                 catalog.Register(tool);
+        if (services.GetService<SwarmCore.Agent.ToolUseEngine.IToolOutputSpillStore>() is { Options.Enabled: true } spillStore
+            && services.GetService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>() is { } spillTurns)
+            catalog.Register(SwarmCore.Agent.ToolUseEngine.ToolOutputSpillTools.CreateInspectTool(spillStore, () => spillTurns.Current?.ConversationId));
+        if (services.GetService<SwarmCore.Agent.ToolUseEngine.ModelCompactionCoordinator>() is { } compactionCoordinator
+            && services.GetService<SwarmCore.Agent.Runtime.ICurrentTurnContextAccessor>() is { } compactionTurns)
+            catalog.Register(SwarmCore.Agent.ToolUseEngine.ModelCompactionTools.CreateCheckpointTool(compactionCoordinator, () => compactionTurns.Current?.ConversationId));
+        if (services.GetService<Tools.SpecialistModelTool>() is { } specialistModel)
+            catalog.Register(specialistModel.Descriptor);
         // Element-level desktop control (desktop.*) only while computer access is on. Reads are read-only; act, input
         // and command declare an external side effect, so the turn's permission policy and broker decide them.
         if (services.GetService<Microsoft.Extensions.Options.IOptions<Computer.CodingComputerOptions>>()?.Value.Enabled == true

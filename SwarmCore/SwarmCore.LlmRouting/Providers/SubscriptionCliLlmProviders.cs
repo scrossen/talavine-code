@@ -123,10 +123,10 @@ public sealed record SubscriptionCliProcessResult(
 
 internal sealed class SubscriptionCliSafeStopException : InvalidOperationException
 {
-    public SubscriptionCliSafeStopException()
-        : base(
-            "A subscription CLI left by an earlier process could not be stopped safely. " +
-            "Retry after the previous process exits.")
+    public SubscriptionCliSafeStopException(bool ownershipCheckFailed = false)
+        : base(ownershipCheckFailed
+            ? "The CLI process ownership check could not be completed."
+            : "Another app process is using the subscription CLI.")
     {
     }
 }
@@ -453,7 +453,7 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
                 ForegroundPendingSignal.Raise(workloadKey);
             }
 
-            throw new SubscriptionCliSafeStopException();
+            throw new SubscriptionCliSafeStopException(ownershipCheckFailed: !orphanSweep.Succeeded);
         }
 
         SubscriptionCliImageHostProtocol.RequireRequest(request);
@@ -637,6 +637,9 @@ public sealed class DefaultSubscriptionCliProcessRunner : ISubscriptionCliProces
         catch
         {
             // A malformed control response must not leave an interactive child waiting on stdin.
+            // Cancel the I/O token before reaping so inherited grandchild stdio handles cannot
+            // hold stdoutTask/stderrTask open past process termination.
+            try { timeoutCts.Cancel(); } catch { }
             await ChildProcessReaper.KillProcessTreeAndWaitAsync(process, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             try { await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false); } catch { }
             throw;
@@ -1118,6 +1121,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
 
         var anyProbeCompleted = false;
         var anyLaunchInfrastructureBlocked = false;
+        SubscriptionCliSafeStopException? blockedByOwnership = null;
         var anyLocallyAuthenticatedExecutableFailed = false;
         var localOnlyCandidates = new List<string>();
         Stopwatch? compatibilitySweep = null;
@@ -1241,6 +1245,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
 
                 case SubscriptionCliLoginProbeStatus.InfrastructureBlocked:
                     anyLaunchInfrastructureBlocked = true;
+                    blockedByOwnership ??= probe.Failure as SubscriptionCliSafeStopException;
                     LogInfrastructureBlockedProbe(probe.Failure);
                     break;
 
@@ -1267,7 +1272,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             // local-only candidates (e.g. standalone gemini when agy is
             // present) would cache the wrong CLI for the process lifetime.
             BeginLaunchDeclineBackoff();
-            return (null, LaunchDeclinedMessage);
+            return (null, DescribeLaunchDecline(blockedByOwnership));
         }
 
         var blockedByPreferredAntigravity =
@@ -1306,7 +1311,10 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
     /// non-penalizing, fallback-eligible. Keep the two in sync.
     /// </summary>
     private string LaunchDeclinedMessage =>
-        $"{ProviderName} CLI launch was declined: another app process is using the subscription CLI. The call can be retried.";
+        $"{ProviderName} CLI launch was declined. The CLI was temporarily unavailable. Retry the request.";
+
+    private string DescribeLaunchDecline(SubscriptionCliSafeStopException? reason) =>
+        reason is null ? LaunchDeclinedMessage : $"{ProviderName} CLI launch was declined. {reason.Message} Retry the request.";
 
     private void LogSafeStopFailure(SubscriptionCliSafeStopException exception)
     {
@@ -1315,8 +1323,8 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         {
             Logger.LogDebug(
                 exception,
-                "{Provider} subscription login-status probe was blocked by the safe-stop guard; repeated stacks will be suppressed until the earlier CLI process exits",
-                ProviderName);
+                "{Provider} subscription login-status probe was blocked by the safe-stop guard. {GuardReason} Further repeated stacks will be suppressed",
+                ProviderName, exception.Message);
             return;
         }
 
@@ -1327,9 +1335,10 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         if ((failureCount & (failureCount - 1)) == 0)
         {
             Logger.LogInformation(
-                "{Provider} subscription CLI safe-stop guard remains active after {FailureCount} blocked candidate probes; {SuppressedCount} repeated exception stack(s) suppressed",
+                "{Provider} subscription CLI safe-stop guard remains active after {FailureCount} blocked candidate probes. {GuardReason} {SuppressedCount} repeated exception stack(s) suppressed",
                 ProviderName,
                 failureCount,
+                exception.Message,
                 suppressed);
         }
     }
@@ -1427,6 +1436,12 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             executionSettings[CliImageAttachmentLease.PathsSetting] = imageFiles.Paths;
         }
         var normalizedModel = NormalizeCliModel(model);
+        await EnsureModelCatalogForRequestAsync(
+                readiness.Executable,
+                normalizedModel,
+                executionSettings,
+                requestCancellation)
+            .ConfigureAwait(false);
         var request = BuildRequest(
                 readiness.Executable,
                 prompt,
@@ -1479,7 +1494,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
                 ex,
                 "{Provider} CLI inference launch was declined by the cross-process co-run guard",
                 ProviderName);
-            return FailedResponse(model, stopwatch, LaunchDeclinedMessage);
+            return FailedResponse(model, stopwatch, DescribeLaunchDecline(ex as SubscriptionCliSafeStopException));
         }
         catch (TimeoutException ex)
         {
@@ -1643,7 +1658,7 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
             ErrorMessage = message
         };
 
-    private static void TryDeleteOutputFile(string? path)
+    protected static void TryDeleteOutputFile(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -1658,6 +1673,25 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         {
             // Best-effort cleanup only. The original provider result remains
             // authoritative even when an external process still holds the file.
+        }
+    }
+
+    private protected static void PruneStaleScratchFilesBestEffort(string directory, string searchPattern)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+            {
+                SwarmCore.Abstractions.IO.ManagedScratch.PruneFiles(
+                    directory,
+                    searchPattern,
+                    keepNewest: 0,
+                    maxAge: TimeSpan.FromHours(24));
+            }
+        }
+        catch
+        {
+            // Best-effort stale-file sweep; never block an active CLI request.
         }
     }
 
@@ -1832,6 +1866,12 @@ public abstract class SubscriptionCliLlmProviderBase : ILlmProvider, ILlmModelCa
         string model,
         Dictionary<string, object>? executionSettings = null) =>
         throw new NotSupportedException($"{ProviderName} subscription CLI provider does not support embeddings.");
+
+    protected virtual Task EnsureModelCatalogForRequestAsync(
+        string executable,
+        string? normalizedCliModel,
+        Dictionary<string, object>? executionSettings,
+        CancellationToken ct) => Task.CompletedTask;
 
     protected abstract SubscriptionCliProcessRequest BuildRequest(
         string executable,
@@ -2428,6 +2468,8 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
     private readonly Func<(bool IsAuthenticated, string? Detail)> _subscriptionSessionProbe;
     private IReadOnlyList<string> _discoveredAgyModelSlugs = [];
     private IReadOnlyList<string> _discoveredStandaloneModelSlugs = [];
+    private readonly SemaphoreSlim _agyCatalogDiscoveryLock = new(1, 1);
+    private int _agyCatalogDiscoveryAttempted;
 
     public GeminiCliLlmProvider(
         IOptions<SubscriptionCliProviderOptions> options,
@@ -2495,12 +2537,30 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
             return standaloneCatalog;
         }
 
+        var slugs = await DiscoverAgyModelSlugsAsync(
+                readiness.Executable,
+                TimeSpan.FromSeconds(15),
+                cancellationToken)
+            .ConfigureAwait(false);
+        if (slugs.Count == 0)
+        {
+            throw new InvalidOperationException("The installed Antigravity CLI did not return any models. Run `agy` to verify sign-in.");
+        }
+
+        return AntigravityCliProtocol.ParseModelCatalog(string.Join('\n', slugs.Select(s => $"{s}\t{s}")), Pack.ModelPrefix);
+    }
+
+    private async Task<IReadOnlyList<string>> DiscoverAgyModelSlugsAsync(
+        string executable,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
         var request = new SubscriptionCliProcessRequest(
-            readiness.Executable,
+            executable,
             ["models"],
             StandardInput: null,
             WorkingDirectory: Path.GetTempPath(),
-            Timeout: TimeSpan.FromSeconds(15),
+            Timeout: timeout,
             ProviderName: ProviderName,
             Operation: SubscriptionCliProcessOperation.ModelDiscovery,
             Priority: SubscriptionCliProcessPriority.Foreground);
@@ -2513,15 +2573,68 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
         if (slugs.Count > 0)
         {
             Volatile.Write(ref _discoveredAgyModelSlugs, slugs);
+            Interlocked.Exchange(ref _agyCatalogDiscoveryAttempted, 1);
         }
 
-        var catalog = AntigravityCliProtocol.ParseModelCatalog(result.StandardOutput, Pack.ModelPrefix);
-        if (catalog.Models.Count == 0)
+        return slugs;
+    }
+
+    protected override async Task EnsureModelCatalogForRequestAsync(
+        string executable,
+        string? normalizedCliModel,
+        Dictionary<string, object>? executionSettings,
+        CancellationToken ct)
+    {
+        if (!AntigravityCliProtocol.IsAntigravityExecutable(executable)) return;
+        if (Volatile.Read(ref _discoveredAgyModelSlugs).Count > 0) return;
+
+        var needsSlugLookup = ResolveRequestedReasoningEffort(executionSettings) is not null
+            || string.Equals(normalizedCliModel, "pro", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(normalizedCliModel, "flash", StringComparison.OrdinalIgnoreCase);
+        if (!needsSlugLookup) return;
+        if (Volatile.Read(ref _agyCatalogDiscoveryAttempted) != 0) return;
+
+        await _agyCatalogDiscoveryLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            throw new InvalidOperationException("The installed Antigravity CLI did not return any models. Run `agy` to verify sign-in.");
+            if (Volatile.Read(ref _discoveredAgyModelSlugs).Count > 0
+                || Interlocked.Exchange(ref _agyCatalogDiscoveryAttempted, 1) != 0)
+            {
+                return;
+            }
+
+            await DiscoverAgyModelSlugsAsync(executable, TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Best-effort Antigravity CLI model slug discovery skipped.");
+        }
+        finally
+        {
+            _agyCatalogDiscoveryLock.Release();
+        }
+    }
+
+    internal static string? ResolveRequestedReasoningEffort(IReadOnlyDictionary<string, object>? executionSettings)
+    {
+        if (executionSettings is null) return null;
+        if (executionSettings.TryGetValue("reasoning_effort", out var explicitEffort)
+            && AntigravityCliProtocol.NormalizeEffortTier(explicitEffort?.ToString()) is { } normalizedExplicit)
+        {
+            return normalizedExplicit;
         }
 
-        return catalog;
+        if (executionSettings.TryGetValue(LlmReservedExecutionSettings.ToolGatheringReasoningEffort, out var gatheringEffort)
+            && AntigravityCliProtocol.NormalizeEffortTier(gatheringEffort?.ToString()) is { } normalizedGathering)
+        {
+            return normalizedGathering;
+        }
+
+        return null;
     }
 
     private const string StandaloneDenyAllPolicyToml =
@@ -2556,9 +2669,19 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
     {
         if (AntigravityCliProtocol.IsAntigravityExecutable(executable))
         {
+            var requestedEffort = ResolveRequestedReasoningEffort(executionSettings);
             var resolvedModel = AntigravityCliProtocol.ResolveModelArgument(
                 normalizedCliModel,
-                Volatile.Read(ref _discoveredAgyModelSlugs));
+                Volatile.Read(ref _discoveredAgyModelSlugs),
+                requestedEffort);
+            if (requestedEffort is not null && resolvedModel is not null)
+            {
+                Logger.LogInformation(
+                    "Antigravity CLI resolved {RouterModel} with effort '{Effort}' to '--model {ResolvedModel}'.",
+                    routerModel,
+                    requestedEffort,
+                    resolvedModel);
+            }
             var agyArgs = AntigravityCliProtocol.BuildPrintArguments(resolvedModel);
             return new SubscriptionCliProcessRequest(
                 executable,
@@ -2569,50 +2692,60 @@ public sealed class GeminiCliLlmProvider : SubscriptionCliLlmProviderBase
         }
 
         var workingDirectory = GetWorkingDirectory(executionSettings);
+        var scratchDirectory = GetWorkingDirectory();
         string? policyPath = null;
-        if (CliPack.InferenceArguments.Any(argument => string.Equals(argument, "{policyPath}", StringComparison.Ordinal)))
+        try
         {
-            policyPath = WriteStandaloneContainmentPolicy(workingDirectory);
-        }
-
-        var args = CliPack.InferenceArguments
-            .Select(argument => argument switch
+            if (CliPack.InferenceArguments.Any(argument => string.Equals(argument, "{policyPath}", StringComparison.Ordinal)))
             {
-                "{prompt}" => prompt,
-                "{policyPath}" => policyPath!,
-                _ => argument,
-            })
-            .ToList();
+                PruneStaleScratchFilesBestEffort(scratchDirectory, "swarmcore-gemini-policy-*.toml");
+                policyPath = WriteStandaloneContainmentPolicy(scratchDirectory);
+            }
 
-        // Gemini CLI owns the moving model aliases (`pro`, `flash`, `auto`).
-        // Passing aliases lets installed CLI versions resolve the right
-        // current model instead of us baking stale concrete model IDs.
-        var model = string.IsNullOrWhiteSpace(normalizedCliModel) ? null : normalizedCliModel;
+            var args = CliPack.InferenceArguments
+                .Select(argument => argument switch
+                {
+                    "{prompt}" => prompt,
+                    "{policyPath}" => policyPath!,
+                    _ => argument,
+                })
+                .ToList();
 
-        if (!string.IsNullOrWhiteSpace(model))
-        {
-            args.Add(CliPack.ModelArgument);
-            args.Add(model);
+            // Gemini CLI owns the moving model aliases (`pro`, `flash`, `auto`).
+            // Passing aliases lets installed CLI versions resolve the right
+            // current model instead of us baking stale concrete model IDs.
+            var model = string.IsNullOrWhiteSpace(normalizedCliModel) ? null : normalizedCliModel;
+
+            if (!string.IsNullOrWhiteSpace(model))
+            {
+                args.Add(CliPack.ModelArgument);
+                args.Add(model);
+            }
+
+            var passesPromptAsArg = CliPack.InferenceArguments.Any(argument =>
+                string.Equals(argument, "{prompt}", StringComparison.Ordinal));
+
+            return new SubscriptionCliProcessRequest(
+                executable,
+                args,
+                StandardInput: passesPromptAsArg ? null : prompt,
+                WorkingDirectory: workingDirectory,
+                Timeout: GetTimeout(executionSettings))
+            {
+                ContainmentFilePath = policyPath,
+            };
         }
-
-        var passesPromptAsArg = CliPack.InferenceArguments.Any(argument =>
-            string.Equals(argument, "{prompt}", StringComparison.Ordinal));
-
-        return new SubscriptionCliProcessRequest(
-            executable,
-            args,
-            StandardInput: passesPromptAsArg ? null : prompt,
-            WorkingDirectory: workingDirectory,
-            Timeout: GetTimeout(executionSettings))
+        catch
         {
-            ContainmentFilePath = policyPath,
-        };
+            TryDeleteOutputFile(policyPath);
+            throw;
+        }
     }
 
-    private static string WriteStandaloneContainmentPolicy(string workingDirectory)
+    private static string WriteStandaloneContainmentPolicy(string scratchDirectory)
     {
-        var directory = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
-            ? workingDirectory
+        var directory = !string.IsNullOrWhiteSpace(scratchDirectory) && Directory.Exists(scratchDirectory)
+            ? scratchDirectory
             : Path.GetTempPath();
         var policyPath = Path.Combine(directory, $"swarmcore-gemini-policy-{Guid.NewGuid():N}.toml");
         File.WriteAllText(policyPath, StandaloneDenyAllPolicyToml, System.Text.Encoding.UTF8);
@@ -2898,41 +3031,66 @@ public sealed class GrokCliLlmProvider : SubscriptionCliLlmProviderBase
         Dictionary<string, object>? executionSettings)
     {
         var workingDirectory = GetWorkingDirectory();
-        var promptPath = WritePromptFile(workingDirectory, prompt);
-        var args = CliPack.InferenceArguments
-            .Select(argument => argument == "{promptPath}" ? promptPath : argument)
-            .ToList();
-
-        if (!string.IsNullOrWhiteSpace(normalizedCliModel))
+        PruneStaleScratchFilesBestEffort(workingDirectory, "swarmcore-grok-prompt-*.txt");
+        string? promptPath = null;
+        try
         {
-            args.Add(CliPack.ModelArgument);
-            args.Add(normalizedCliModel);
+            promptPath = WritePromptFile(workingDirectory, prompt);
+            var args = CliPack.InferenceArguments
+                .Select(argument => argument == "{promptPath}" ? promptPath : argument)
+                .ToList();
+
+            if (!string.IsNullOrWhiteSpace(normalizedCliModel))
+            {
+                args.Add(CliPack.ModelArgument);
+                args.Add(normalizedCliModel);
+            }
+
+            return new SubscriptionCliProcessRequest(
+                executable,
+                args,
+                StandardInput: null,
+                WorkingDirectory: workingDirectory,
+                Timeout: GetTimeout(executionSettings))
+            {
+                // Owned and deleted in finally by OutputFileCleanupLease on every exit path.
+                ContainmentFilePath = promptPath,
+            };
         }
-
-        return new SubscriptionCliProcessRequest(
-            executable,
-            args,
-            StandardInput: null,
-            WorkingDirectory: workingDirectory,
-            Timeout: GetTimeout(executionSettings))
+        catch
         {
-            // Owned and deleted in finally by OutputFileCleanupLease on every exit path.
-            ContainmentFilePath = promptPath,
-        };
+            TryDeleteOutputFile(promptPath);
+            throw;
+        }
     }
 
-    private static string WritePromptFile(string workingDirectory, string prompt)
+    private static string WritePromptFile(string scratchDirectory, string prompt)
     {
-        var directory = !string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory)
-            ? workingDirectory
+        var directory = !string.IsNullOrWhiteSpace(scratchDirectory) && Directory.Exists(scratchDirectory)
+            ? scratchDirectory
             : Path.GetTempPath();
         var path = Path.Combine(directory, $"swarmcore-grok-prompt-{Guid.NewGuid():N}.txt");
-        File.WriteAllText(path, prompt, new UTF8Encoding(false));
         if (!OperatingSystem.IsWindows())
         {
-            try { File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
-            catch { /* best effort on filesystems without POSIX permissions */ }
+            try
+            {
+                using var stream = new FileStream(path, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
+                });
+                using var writer = new StreamWriter(stream, new UTF8Encoding(false));
+                writer.Write(prompt);
+                return path;
+            }
+            catch (PlatformNotSupportedException)
+            {
+                // Fallback only on filesystems/platforms that reject UnixCreateMode.
+            }
         }
+        File.WriteAllText(path, prompt, new UTF8Encoding(false));
         return path;
     }
 

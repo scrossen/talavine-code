@@ -66,16 +66,8 @@ internal static partial class OllamaRuntimeContextWindow
             using var http = apiRoot.IsLoopback
                 ? httpClientFactory.CreateClient(OllamaLlmProvider.VerifiedLocalClient)
                 : httpClientFactory.CreateClient();
-            using (var loaded = await http.GetAsync(new Uri(apiRoot, "api/ps"), timeout.Token).ConfigureAwait(false))
-            {
-                if (loaded.IsSuccessStatusCode
-                    && ParseLoadedContextLength(
-                        await loaded.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false),
-                        model) is int running)
-                {
-                    return running;
-                }
-            }
+            if (await ReadLoadedCoreAsync(http, apiRoot, model, timeout.Token).ConfigureAwait(false) is int running)
+                return running;
 
             using var request = new StringContent(
                 JsonSerializer.Serialize(new { model }),
@@ -97,6 +89,34 @@ internal static partial class OllamaRuntimeContextWindow
             logger.LogDebug(ex, "Ollama at {Endpoint} did not report a context window for {Model}.", apiRoot, model);
             return null;
         }
+    }
+
+    internal static async Task<int?> ReadLoadedAsync(
+        HttpClient http, Uri apiRoot, string model, ILogger logger, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(ProbeTimeout);
+        try
+        {
+            return await ReadLoadedCoreAsync(http, apiRoot, model, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            logger.LogDebug(ex, "Ollama at {Endpoint} did not report a loaded context window for {Model}.", apiRoot, model);
+            return null;
+        }
+    }
+
+    private static async Task<int?> ReadLoadedCoreAsync(HttpClient http, Uri apiRoot, string model, CancellationToken ct)
+    {
+        using var response = await http.GetAsync(new Uri(apiRoot, "api/ps"), ct).ConfigureAwait(false);
+        return response.IsSuccessStatusCode
+            ? ParseLoadedContextLength(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false), model)
+            : null;
     }
 
     /// <summary>

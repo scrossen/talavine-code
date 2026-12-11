@@ -24,6 +24,15 @@ public sealed class MillionVerifierProspectingProvider(HttpClient client) : Pros
         MaxPageSize: 1,
         SupportedCriteria: ["Email"]);
 
+    public async Task<int> GetAvailableCreditsAsync(string credential, CancellationToken ct)
+    {
+        var url = Query(Endpoint + "credits", ("api", credential));
+        var root = await SendAsync(HttpMethod.Get, url, credential, header: null, ct: ct).ConfigureAwait(false);
+        if (root is { ValueKind: JsonValueKind.Object } data && data.TryGetProperty("credits", out var credits)
+            && credits.TryGetInt32Safe() is int balance && balance >= 0) return balance;
+        throw new ProspectProviderException(Metadata.Id, ProspectProviderError.Authentication);
+    }
+
     public async Task<ProspectEmailResult> VerifyEmailAsync(string email, string credential, CancellationToken ct = default)
     {
         var normalized = SafeEmail(email?.Trim())

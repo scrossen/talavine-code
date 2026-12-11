@@ -92,6 +92,31 @@ public static class OllamaServingTuningPolicy
     private const double MaxHeadroomGb = 24.0;
     private static readonly int[] ContextTiers = [131072, 65536, 32768, 16384, 8192, 4096];
 
+    public static OllamaEmbeddingPlacement? GetEmbeddingPlacement(long gpuBytes, long chatArtifactBytes,
+        long embeddingArtifactBytes, int embeddingLayers, int hostRamBudgetGb, int processors)
+    {
+        if (gpuBytes <= 0 || chatArtifactBytes <= 0 || embeddingArtifactBytes <= 0 || embeddingLayers < 2
+            || hostRamBudgetGb < Math.Ceiling(embeddingArtifactBytes / BytesPerGiB) + 4)
+            return null;
+
+        // Full placement needs room for the desktop and both runners' buffers.
+        var fullPlacementBudget = gpuBytes - chatArtifactBytes - (1.5 + 0.7 + 0.65) * BytesPerGiB;
+        if (fullPlacementBudget <= 0 || fullPlacementBudget >= embeddingArtifactBytes)
+            return null;
+
+        // A mixed placement also needs headroom while chat processes a long
+        // prompt. Fitting both idle runners alone can leave the GPU paging.
+        var weightsBudget = Math.Max(0, fullPlacementBudget - BytesPerGiB);
+
+        // Round down to a small set of stable tiers, so modest hardware or
+        // metadata differences cannot create a different runner every call.
+        var layers = (int)(weightsBudget * embeddingLayers / embeddingArtifactBytes);
+        layers = Math.Min(16, layers / 4 * 4);
+        return layers > 0 && layers < embeddingLayers
+            ? new OllamaEmbeddingPlacement(layers, Math.Clamp(processors / 2, 1, 8))
+            : null;
+    }
+
     public static OllamaServingTuningPlan ComputePlan(OllamaServingHardwareBudget budget)
     {
         ArgumentNullException.ThrowIfNull(budget);

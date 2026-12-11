@@ -68,6 +68,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
     private static readonly TimeSpan RequestMetadataTimeout = TimeSpan.FromSeconds(10);
     private readonly ILlmRouteContextWindowObservations? _contextWindows;
     private readonly IOllamaRuntimePreflight? _runtimePreflight;
+    private readonly IOllamaEmbeddingPlacementPolicy? _embeddingPlacement;
 
     private const int MaxRetryAttempts = 2; // 3 total attempts
     private const string RuntimeUnreachableMessage =
@@ -112,7 +113,8 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         ILocalLlmRuntimeManager? localRuntimeManager = null,
         ILlmRouteContextWindowObservations? contextWindows = null,
         IOllamaArtifactAdmission? artifactAdmission = null,
-        IOllamaRuntimePreflight? runtimePreflight = null)
+        IOllamaRuntimePreflight? runtimePreflight = null,
+        IOllamaEmbeddingPlacementPolicy? embeddingPlacement = null)
     {
         _logger = logger;
         _httpClientFactory = httpClientFactory;
@@ -121,6 +123,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
         _contextWindows = contextWindows;
         _artifactAdmission = artifactAdmission;
         _runtimePreflight = runtimePreflight;
+        _embeddingPlacement = embeddingPlacement;
         _nodes = BuildNodeStates(_options);
 
         // Provider construction is a routine startup diagnostic. Information-level
@@ -1484,6 +1487,17 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
 
                 using var artifact = await AdmitArtifactAsync(node, effectiveModel, requestCancellation).ConfigureAwait(false);
                 using var client = CreateHttpClient(ResolveEmbeddingTimeout(executionSettings), verifiedLocal: artifact?.RequiredDigest is not null, endpoint: node.Endpoint);
+                var placement = _embeddingPlacement is not null && expectedArtifactDigest is not null
+                    && OllamaProviderFamily.IsLocalDaemon(ProviderName)
+                    ? await _embeddingPlacement.ResolveAsync(node.Endpoint, effectiveModel, expectedArtifactDigest,
+                        requestCancellation).ConfigureAwait(false)
+                    : null;
+                var embeddingOptions = new OllamaEmbeddingOptions
+                {
+                    NumContext = EmbeddingModelDefaults.OllamaContextWindowTokens,
+                    NumGpu = placement?.GpuLayers,
+                    NumThread = placement?.CpuThreads,
+                };
 
                 // Ollama 0.4+ exposes the supported embeddings API at
                 // /api/embed with an `input` field and an `embeddings` array.
@@ -1496,10 +1510,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                     Model = effectiveModel,
                     Input = requestText,
                     KeepAlive = ResolveKeepAlive(executionSettings, fallback: "20m"),
-                    Options = new OllamaEmbeddingOptions
-                    {
-                        NumContext = EmbeddingModelDefaults.OllamaContextWindowTokens,
-                    },
+                    Options = embeddingOptions,
                 };
 
                 var json = JsonSerializer.Serialize(request);
@@ -1521,10 +1532,7 @@ public partial class OllamaLlmProvider : ILlmProvider, ILlmModelCatalogProvider,
                         Model = effectiveModel,
                         Prompt = requestText,
                         KeepAlive = ResolveKeepAlive(executionSettings, fallback: "20m"),
-                        Options = new OllamaEmbeddingOptions
-                        {
-                            NumContext = EmbeddingModelDefaults.OllamaContextWindowTokens,
-                        },
+                        Options = embeddingOptions,
                     });
                     await VerifyAdmittedArtifactAsync(artifact, node, effectiveModel, requestCancellation).ConfigureAwait(false);
                     using var legacyResponse = await client.PostAsync(
@@ -3732,6 +3740,14 @@ internal sealed class OllamaEmbeddingOptions
 {
     [JsonPropertyName("num_ctx")]
     public int NumContext { get; set; }
+
+    [JsonPropertyName("num_gpu")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? NumGpu { get; set; }
+
+    [JsonPropertyName("num_thread")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? NumThread { get; set; }
 }
 
 internal class OllamaEmbeddingResponse

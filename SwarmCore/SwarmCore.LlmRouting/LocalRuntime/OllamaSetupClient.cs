@@ -11,6 +11,7 @@ namespace SwarmCore.LlmRouting.LocalRuntime;
 public sealed record OllamaInstalledModel(string Name, string Digest, long SizeBytes, IReadOnlyList<string> Capabilities, bool IsOnDevice = false)
 {
     public bool HasInstalledWeights { get; init; }
+    public int? LayerCount { get; init; }
     public bool SupportsTools => Capabilities.Contains("tools", StringComparer.OrdinalIgnoreCase);
     public bool SupportsVision => Capabilities.Contains("vision", StringComparer.OrdinalIgnoreCase);
 }
@@ -70,6 +71,7 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
             var capabilities = Strings(item, "capabilities");
             var onDevice = false;
             var installedWeights = false;
+            int? layerCount = null;
                 // Show is also the locality authority: a cloud model can be copied to an arbitrary alias.
                 try
                 {
@@ -82,9 +84,16 @@ public sealed partial class OllamaSetupClient(IHttpClientFactory http)
                     onDevice = OllamaModelLocalityPolicy.HasAuthoritativeOnDeviceEvidence(name, recognized, remoteHost)
                         && !(show.RootElement.TryGetProperty("remote_model", out var remoteModel) && !string.IsNullOrWhiteSpace(remoteModel.GetString()));
                     installedWeights = show.RootElement.TryGetProperty("model_info", out var info) && OllamaModelLocalityPolicy.HasInstalledWeights(info);
+                    if (info.ValueKind == JsonValueKind.Object
+                        && info.TryGetProperty("general.architecture", out var architecture)
+                        && architecture.ValueKind == JsonValueKind.String
+                        && info.TryGetProperty(architecture.GetString() + ".block_count", out var blocks)
+                        && blocks.ValueKind == JsonValueKind.Number && blocks.TryGetInt32(out var count) && count > 0)
+                        layerCount = count;
                 }
                 catch (HttpRequestException) { }
-                return new OllamaInstalledModel(name, item.GetProperty("digest").GetString()!, Number(item, "size"), capabilities, onDevice) { HasInstalledWeights = installedWeights };
+            return new OllamaInstalledModel(name, item.GetProperty("digest").GetString()!, Number(item, "size"), capabilities, onDevice)
+                { HasInstalledWeights = installedWeights, LayerCount = layerCount };
             }
             finally { slots.Release(); }
         })).ConfigureAwait(false);

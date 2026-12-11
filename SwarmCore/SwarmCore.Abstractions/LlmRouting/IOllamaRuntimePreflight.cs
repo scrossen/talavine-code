@@ -54,3 +54,12 @@ public interface IOllamaRuntimePreflight
 
     void InvalidateCache();
 }
+
+public sealed record OllamaEmbeddingPlacement(int GpuLayers, int CpuThreads);
+
+/// <summary>Host-owned placement for an exact embedding artifact on a local daemon.</summary>
+public interface IOllamaEmbeddingPlacementPolicy
+{
+    Task<OllamaEmbeddingPlacement?> ResolveAsync(string endpoint, string model, string artifactDigest,
+        CancellationToken ct = default);
+}
